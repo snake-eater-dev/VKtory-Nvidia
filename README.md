@@ -2,6 +2,8 @@
 
 AI model used: Gemini 4 Neon Extra High
 
+No tests has been made yet. Expect personal tests in 3 days
+
 # VKtory
 
 VKtory runs an Xbox Series title on Linux under Wine/Proton, with a **direct Vulkan backend**
