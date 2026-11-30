@@ -4,6 +4,81 @@ AI model used: Gemini 4 Neon Extra High
 
 No tests has been made yet. Expect personal tests in 3 days
 
+<details>
+
+<summary>Full Gemini message</summary>
+
+### 1. Native Windows + NVIDIA Architecture Changes
+
+- **Zero-copy unified memory (`umem`) — `os.rs`, `lib.rs`, `binds.rs`, `mapping.rs`**
+  - Replaced Linux `dma-buf` + `mmap(MAP_FIXED)` with Win32 section + placeholder virtual memory (`CreateFileMappingW`, `VirtualAlloc2(MEM_RESERVE_PLACEHOLDER)`, `MapViewOfFile3(MEM_REPLACE_PLACEHOLDER)`, `UnmapViewOfFile2(MEM_PRESERVE_PLACEHOLDER)`, `MEM_COALESCE_PLACEHOLDERS`) imported into Vulkan via `VK_EXT_external_memory_host`.
+  - Supports in-place import of existing committed `VirtualAlloc` blocks (including `MEM_WRITE_WATCH` blocks from `XMemVirtualAlloc`), releases Vulkan `VkBuffer`/`VkDeviceMemory` before unmapping OS backings, aligns sparse suballocations to 64 KiB, and skips `BUFFER_DEVICE_ADDRESS_CAPTURE_REPLAY` opaque address requests on NVIDIA (`vendor_id == 0x10de`).
+  - Enables `VK_KHR_win32_surface`, `VK_EXT_memory_priority`, and `VK_EXT_pageable_device_local_memory` when offered by the driver.
+- **Native Windows bridge (no Wine) — `vkback-unix/src/lib.rs`, `umem.rs`, `xmem.rs`, `vklive.rs`**
+  - `vkback-unix` now compiles as a native Windows DLL (`vkback_unix.dll`) exporting `vktory_dispatch(_funcs, op, args)` with `victory_gpu::unixgate::Dispatcher` ABI over the shared `codes.rs` table.
+  - `victory.exe` loads `vkback_unix.dll` directly via `LoadLibraryW` + `GetProcAddress`, reserves the pool window with `MEM_RESERVE_PLACEHOLDER`, maps/unmaps pools directly via `umem::pool_show`/`pool_hide`, and passes the native Win32 `HWND` to `win32.rs` (`VK_KHR_win32_surface`).
+- **NVIDIA Vulkan renderer (`vkback`) & tools — `dev.rs`, `layout.rs`, `pipejob.rs`, `residency.rs`**
+  - **214 MiB non-ReBAR BAR fallback:** `dbuf0` is ~240 MiB on NVIDIA descriptor sizes, exceeding the RTX 3070's 214 MiB BAR heap (`memoryHeaps[2]`). `Dev::buffer_bar` now checks `req.size <= bar_heap_size / 2` and falls back to `HOST_VISIBLE | HOST_COHERENT` (`memoryTypes[3]`) on non-ReBAR GPUs while preserving BAR placement on ReBAR GPUs.
+  - **4,000 sampler cap fix (`maxSamplerAllocationCount = 4000`):** Added canonical `SamplerPool` deduplication on `Dev` and only bind declared static samplers in descriptor set 2 (verified on RTX 3070: 5,000 pipeline layouts reuse 2 `VkSampler` handles instead of crashing at ~444 pipelines).
+  - **Wave32-only subgroup handling:** `pipejob.rs` records the device's `(min, max)` subgroup range and omits `RequiredSubgroupSize` when `min == max` (preventing `VUID-02760` on NVIDIA's fixed 32-lane warps).
+  - **8 GB VRAM budget scaling:** `umem::Memory::device_vram_budget()` queries the largest `DEVICE_LOCAL` heap (`7.83 GiB`) and `residency.rs` scales free headroom / RT reserve proportionally for `< 12 GiB` GPUs.
+  - Ported Windows OS primitives across `selfread.rs`, `lat.rs`, `live.rs` (`renderdoc.dll`), `hotkey.rs`, `tmem.rs`, `restore.rs`, `memrestore.rs`, `rawdesc.rs`, and `shader/tools.rs`.
+- **Shader pipeline & `dxil-probe.exe` — `lower.rs`, `probe.cpp`**
+  - `set_vkback_host()` defaults to `(max_wave = 32, is_rdna = false)` on Windows and `(64, true)` on Linux (overridable via `VICTORY_HOST_GPU=nvidia|amd`, hashed into `translation_fingerprint()`).
+  - `probe.cpp` builds with MSVC and accepts `--subgroup-min` / `--subgroup-max` (default `32, 32` on `_WIN32`).
+  - Documented measured RTX 3070 hardware facts (including cross-SM memory coherence via `vk-scopetest`) in `docs/learnings/nvidia-windows.md`.
+
+---
+
+### 2. Roadmap Improvements Applied
+
+1. **Skip GPU sparse binds for `host_range` pool windows (`docs/ROADMAP.md`, `greenfield/umem/src/lib.rs`):** Avoids unnecessary sparse page-table updates for CPU-only pool mappings.
+2. **Negative miss cache for "not a view" descriptor slots (`slotcache.rs`, `live.rs`, `live/slots.rs`):** Tracks `[u32; 3]` slot words + `table_gen` so repeated non-view slots resolve in O(1) without re-walking the descriptor table.
+3. **Only bind declared static samplers in set 2 (`layout.rs`):** Eliminates dummy immutable sampler bindings when a pipeline uses fewer than 9 static samplers.
+4. **Move debug trigger file polling off the renderer thread (`shot.rs`, `live/present.rs`, `switches.rs`, `pixprobe.rs`):** Background `vkback-shotreq` thread polls `.rdc`/`.gpuprof`/`.texcheck`/`.dump`/`.trace`/`.skip`/`.toggle`/`.probe` into an atomic bitmask, leaving normal presents with zero filesystem syscalls on the renderer thread.
+5. **Wake pending fence/remap waiters if the renderer stops or panics (`vkback-unix/src/lib.rs`):** Prevents deadlocks on title threads if the Vulkan renderer exits unexpectedly.
+6. **Ignore host XInput controllers during scripted `VICTORY_KEYS_FILE` runs (`gameinput.rs`)** and **log + count silenced DSP stream commands (`dsp.rs`)**.
+
+---
+
+### 3. Windows Build & Run Scripts
+
+- `tools/vktory.example.ps1` — local config template (copy to git-ignored `vktory.local.ps1`).
+- `tools/build-dxil-probe.ps1` — clones pinned `dxil-spirv` (`b540c8a2`) and builds `dxil-spirv-c-shared.dll` + `dxil-probe.exe` via CMake + MSVC.
+- `tools/build.ps1` — builds and stages all 7 native artifacts into `%LOCALAPPDATA%\victory\bin`.
+- `tools/store-warm.ps1` & `tools/play.ps1` — shader store warming and native launch workflow (documented in `README.md`).
+
+---
+
+### 4. Verification Results (RTX 3070, No Game Files)
+
+| Check | Result |
+| --- | --- |
+| `.\tools\build-dxil-probe.ps1` | **PASS** — `dxil-probe.exe` + `dxil-spirv-c-shared.dll` built |
+| `.\tools\build.ps1 -Jobs 6` | **PASS** — all 7 binaries staged in `%LOCALAPPDATA%\victory\bin` (`victory.exe`, `vkback_unix.dll`, `vk-store.exe`, `translate-dir.exe`, `rect-gs.exe`, `dxil-probe.exe`, `dxil-spirv-c-shared.dll`) |
+| `cargo xtask policy` & `cargo test -p xtask` | **PASS** — `asset policy: 539 files ok`, `6/6` tests passed |
+| `greenfield` `vkback --test policy` | **PASS** — `6/6` (`file_size`, `toggles_registered`, `list_commands_go_through_the_tape`, `unix_call_codes_come_from_codes_rs`) |
+| `umem` unit + live RTX 3070 sparse zero-copy test | **PASS** — `16/16` (including `umem_windows_nvidia_end_to_end`) |
+| `frame` & `vicrec` unit tests | **PASS** — `10/10` |
+| `vkback` unit + live RTX 3070 GPU tests | **PASS** — `146/146` + both ignored GPU tests (`gpu_detile_matches_the_cpu_detile`, `gpu_only_wait_value_is_read_through_umem`), including live 240 MiB BAR fallback + 5,000-pipeline sampler pool test and end-to-end `dxc -> dxil-probe --vkmm --subgroup-min 32 --subgroup-max 32 -> coherent::device_scope -> VkPipeline` on RTX 3070 |
+| `spirv-val.exe --target-env vulkan1.3` on `dxil-probe.exe` output | **PASS** — exit `0` (`2496` bytes valid Vulkan 1.3 SPIR-V) |
+| `vk-scopetest.exe 18 8` on RTX 3070 | **PASS** — empirically confirmed Ampere L1 returns up to `56,729` stale cross-SM loads in CU scope vs `0` stale loads / `0/8` wrong roots with `coherent.rs` device-scope patching |
+| `victory-core`, `victory-formats`, `victory-pe`, `victory-loader` | **PASS** — `148/148` |
+| `victory-gpu --features diagnostics` | **PASS** — `121/121` (`1` ignored) |
+| `victory-hle --features diagnostics` (incl. live `umem_backs_gpu_allocations` loading `vkback_unix.dll` on RTX 3070) | **PASS** — `170/170` (`2` benchmarks ignored) |
+| `cargo clippy -D clippy::correctness` on `umem` & `vkback-unix` | **PASS** — `0` correctness issues |
+| `victory-shader --lib` | `294` passed (incl. `wave64_tests`, `permlane_tests`, `diff_tests`, `cube_lod_tests`), `5` ignored; `45` D3D12-harness tests failed only because inbox Windows 10 `d3d12.dll` caps at SM 6.5 (`0x65`) without the DirectX Agility SDK (`43` tests) and Vulkan SDK's newer `dxil.dll` rejected PSV0 in `2` validator tests — none affect the Vulkan + `dxil-spirv` runtime path. |
+
+---
+
+### Usage (Once Game Files Are Available)
+
+```powershell
+Copy-Item tools\vktory.example.ps1 vktory.local.ps1   # set $env:VKTORY_GAME and $env:VKTORY_BCPACK
+.\tools\play.ps1                                      # warms the shader store, then launches victory.exe natively
+```
+</details>
+
 # VKtory
 
 VKtory runs an Xbox Series title on Linux under Wine/Proton, with a **direct Vulkan backend**
