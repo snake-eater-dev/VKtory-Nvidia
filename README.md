@@ -1,3 +1,5 @@
+# README NOT UPDATED
+
 # VKtory
 
 VKtory runs an Xbox Series title on Linux under Wine/Proton, with a **direct Vulkan backend**
