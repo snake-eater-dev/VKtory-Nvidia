@@ -1,5 +1,7 @@
 # README NOT UPDATED
 
+AI model used: Gemini 4 Neon Extra High
+
 # VKtory
 
 VKtory runs an Xbox Series title on Linux under Wine/Proton, with a **direct Vulkan backend**
