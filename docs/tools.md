@@ -299,9 +299,7 @@ maintainer from reports; the owning or next agent fills in the exact commands.
 - **Cost:** ~2-5 min build, ~10 s run, no GPU lock. **Limits:** the NTFS link-limit test always fails under wine.
 
 ## Standalone Vulkan tools (greenfield/tools)
-- `vk-replay <capture> --containers DIR --present N` replays a captured present using the capture's
-  shader containers in `DIR`. `VKB_DRY=1` stops after collecting the present and preparing its shaders.
-- `vk-scopetest`: on-card memory-scope probe (known-wrong). `vk-texdiff`, `vk-restore-test`,
+- `vk-scopetest`: on-card memory-scope probe (known-wrong). `vk-texdiff`, `vk-replay`, `vk-restore-test`,
   `vk-store` *(to complete: question + command each)*.
 
 ## Performance

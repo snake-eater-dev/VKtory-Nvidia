@@ -58,6 +58,28 @@ static SHOTS: AtomicU32 = AtomicU32::new(0);
 /// Frames of an open request not shot because no ring buffer was free (the burst was not in a row there).
 static LATE: AtomicU64 = AtomicU64::new(0);
 
+/// Background-polled debug trigger file flags (`vkback-shotreq` polls every 50 ms so the renderer
+/// thread does zero `stat`/`exists` syscalls per present; ROADMAP small item / AGENTS.md rule 11).
+pub(crate) const TR_RDC: u32 = 1 << 0;
+pub(crate) const TR_GPUPROF: u32 = 1 << 1;
+pub(crate) const TR_TEXCHECK: u32 = 1 << 2;
+pub(crate) const TR_DUMP: u32 = 1 << 3;
+pub(crate) const TR_TRACE: u32 = 1 << 4;
+pub(crate) const TR_SKIP: u32 = 1 << 5;
+pub(crate) const TR_TOGGLE: u32 = 1 << 6;
+pub(crate) const TR_PROBE: u32 = 1 << 7;
+static TRIGGERS: AtomicU32 = AtomicU32::new(0);
+
+/// Snapshot of debug trigger files currently present under `VKB_LIVE_SHOT` (single atomic load).
+pub(crate) fn triggers() -> u32 {
+    TRIGGERS.load(Acquire)
+}
+
+/// Clears one handled trigger bit so the renderer does not re-read the file before the next poll.
+pub(crate) fn clear_trigger(bit: u32) {
+    TRIGGERS.fetch_and(!bit, AcqRel);
+}
+
 /// A host-cached readback buffer. Freed when the last holder lets go: the presenter's ring, a recorded
 /// copy, or the converter thread (so a swapchain change never frees one the converter still reads).
 pub(super) struct ReadBuf {
@@ -148,7 +170,7 @@ pub(super) fn texel(fmt: vk::Format) -> u64 {
 }
 
 /// The base path (`VKB_LIVE_SHOT`), and the request thread started on first use.
-pub(super) fn base() -> Option<&'static Path> {
+pub(crate) fn base() -> Option<&'static Path> {
     static BASE: OnceLock<Option<PathBuf>> = OnceLock::new();
     BASE.get_or_init(|| {
         let b = std::env::var_os("VKB_LIVE_SHOT").map(PathBuf::from)?;
@@ -162,11 +184,21 @@ pub(super) fn base() -> Option<&'static Path> {
     .as_deref()
 }
 
-/// `vkback-shotreq`: takes `<base>.req` and `<base>.src` into the atomics above. A stat per file per
-/// 50 ms; reads a file only when it appears.
+/// `vkback-shotreq`: takes `<base>.req`, `<base>.src`, and debug trigger files into atomics so
+/// the renderer thread never runs filesystem `stat` calls at present.
 fn poll(base: &Path) {
     let req = base.with_extension("req");
     let src = base.with_extension("src");
+    let trig_paths = [
+        (TR_RDC, base.with_extension("rdc")),
+        (TR_GPUPROF, base.with_extension("gpuprof")),
+        (TR_TEXCHECK, base.with_extension("texcheck")),
+        (TR_DUMP, base.with_extension("dump")),
+        (TR_TRACE, base.with_extension("trace")),
+        (TR_SKIP, base.with_extension("skip")),
+        (TR_TOGGLE, base.with_extension("toggle")),
+        (TR_PROBE, base.with_extension("probe")),
+    ];
     loop {
         if !REQ_OPEN.load(Acquire) && req.exists() {
             let n = match std::fs::read_to_string(&req) {
@@ -193,6 +225,13 @@ fn poll(base: &Path) {
             SRC_OPEN.store(true, Release);
             SRC_WANT.store(true, Release);
         }
+        let mut mask = 0u32;
+        for (bit, p) in &trig_paths {
+            if p.exists() {
+                mask |= *bit;
+            }
+        }
+        TRIGGERS.store(mask, Release);
         std::thread::sleep(POLL);
     }
 }

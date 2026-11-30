@@ -1,13 +1,10 @@
 # Replay and capture
 
-## Current state (2026-11-30)
+## Current state (2026-11-27)
 
 - This file is about the offline VICREC02 replay (`vk-replay`, capture rec5-v2), the 2026-11-26
   bring-up tool. Live work replaced it; the live game streams its own data, so the replay's
   "missing GPU-resident state" problem does not apply there.
-- `vk-replay` requires `--containers DIR` and checks the directory before opening the capture.
-  The old implicit `/tmp/vk-frame-shaders` path let a replay start without its own shader directory,
-  and a flag with a missing value panicked before reporting the argument error.
 - RenderDoc captures of the live game (capture works, replaying a world capture runs out of
   RAM): running-the-game.md, "RenderDoc on the live game".
 - Replay pitfalls (push blocks, buffer views, tick order) and cost numbers: vkback-pitfalls.md;

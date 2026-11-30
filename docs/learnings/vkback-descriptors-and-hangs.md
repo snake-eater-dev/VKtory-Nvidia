@@ -31,7 +31,7 @@
 ## Debugging a hang: what worked
 
 - A standalone repro, without replay or title memory:
-  `VKB_DUMMY=1 VKB_TEST_SHADER=<hash> vk-replay <capture> --containers DIR --out DIR` dispatches
+  `VKB_DUMMY=1 VKB_TEST_SHADER=<hash> vk-replay <capture> --out DIR` dispatches
   one group with valid dummy descriptors.
 - Bisect in SPIR-V text (spirv-dis/spirv-as): replace op classes (image ops,
   atomics, BDA loads, SSBO/UBO loads), or return early at structured-if headers.

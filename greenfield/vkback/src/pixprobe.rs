@@ -101,6 +101,11 @@ fn fmt_vals(v: &[f32]) -> String {
 }
 
 impl VulkanBackend {
+    /// Whether a pixel probe frame is currently armed (avoids filesystem stat when idle).
+    pub(crate) fn probe_active(&self) -> bool {
+        self.probe.is_some()
+    }
+
     /// At a present: arms a probe frame when `<shot>.probe` exists (the next frame), or ends the one
     /// that just ran: `Some(true)` the next frame is a probe frame (per-op mode), `Some(false)` one ended.
     pub(crate) fn probe_at_present(&mut self, base: &std::path::Path, log: &mut dyn FnMut(&str)) -> Option<bool> {

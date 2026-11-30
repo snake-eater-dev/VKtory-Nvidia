@@ -130,7 +130,7 @@ pub(crate) struct Dead {
     pub(crate) after: u64,
     /// The reader timeline value to pass before the memory goes (`reader_reserved` at `bury`).
     pub(crate) reader_after: u64,
-    pub(crate) fd: i32,
+    pub(crate) backing: crate::os::Backing,
     pub(crate) buffer: vk::Buffer,
     pub(crate) memory: vk::DeviceMemory,
 }
@@ -363,6 +363,19 @@ impl Memory {
 
     /// Queue a sparse bind (or unbind, `memory == NULL`) of a title range, split at window borders.
     pub(crate) fn queue_bind(&self, st: &mut State, start: usize, len: u64, memory: vk::DeviceMemory, moff: u64) -> Result<()> {
+        // CPU-only host ranges (HLE's pool window above 2^41) are never read by shaders: skipping
+        // GPU sparse binds saves ~9% of sparse traffic (ROADMAP.md) and keeps 40-bit NVIDIA sparse VA free.
+        if st.in_host(start, len) {
+            return Ok(());
+        }
+        let align = self.sparse_align;
+        if (start as u64) % align != 0 || len % align != 0 || (memory != vk::DeviceMemory::null() && moff % align != 0) {
+            crate::loud::fail(
+                "umem: sparse bind range is not aligned to the device sparse alignment (skipped)",
+                || format!("start={start:#x} len={len:#x} moff={moff:#x} align={align:#x}"),
+            );
+            return Ok(());
+        }
         if memory != vk::DeviceMemory::null() && !st.stale.is_empty() {
             drop_stale(st, start, start + len as usize);
         }
@@ -515,13 +528,13 @@ impl Memory {
 
     /// Frees a chunk's Vulkan objects once the GPU is past everything queued so far (its unbinds,
     /// and the reader's work submitted before them).
-    pub(crate) unsafe fn bury(&self, st: &mut State, fd: i32, buffer: vk::Buffer, memory: vk::DeviceMemory) {
+    pub(crate) unsafe fn bury(&self, st: &mut State, backing: crate::os::Backing, buffer: vk::Buffer, memory: vk::DeviceMemory) {
         // The flush that carries the unbinds queued so far (sent by the next `send`).
         self.prepare(st, true);
         let o = self.order();
         let after = o.taken.load(Ordering::Acquire);
         let reader_after = o.reader_reserved.load(Ordering::Acquire);
-        st.graveyard.push(Dead { after, reader_after, fd, buffer, memory });
+        st.graveyard.push(Dead { after, reader_after, backing, buffer, memory });
     }
 
     /// Frees the buried chunks whose flush ran and whose reader work is done (`reader_reserve`).
@@ -537,9 +550,10 @@ impl Memory {
         st.graveyard.retain(|d| {
             if d.after > done || d.reader_after > read { return true; }
             unsafe {
-                libc::close(d.fd);
+                // Free Vulkan memory BEFORE closing the OS backing (required by VK_EXT_external_memory_host).
                 self.device.destroy_buffer(d.buffer, None);
                 self.device.free_memory(d.memory, None);
+                d.backing.close();
             }
             bindlog::line(format_args!("chunk freed mem={:#x}", vk::Handle::as_raw(d.memory)));
             false
@@ -552,9 +566,9 @@ impl Memory {
     /// Teardown: everything buried is freed (the device is idle).
     pub(crate) unsafe fn reap_all(&self, st: &mut State) {
         for d in st.graveyard.drain(..) {
-            libc::close(d.fd);
             self.device.destroy_buffer(d.buffer, None);
             self.device.free_memory(d.memory, None);
+            d.backing.close();
         }
     }
 }

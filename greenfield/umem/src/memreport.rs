@@ -54,7 +54,7 @@ pub fn at(loc: &'static std::panic::Location<'static>, what: &'static str) -> &'
     static NAMES: OnceLock<Mutex<HashMap<(&'static str, u32), &'static str>>> = OnceLock::new();
     let mut m = crate::lockwait::lock(NAMES.get_or_init(Default::default)).unwrap_or_else(|p| p.into_inner());
     m.entry((loc.file(), loc.line())).or_insert_with(|| {
-        let file = loc.file().rsplit('/').next().unwrap_or(loc.file());
+        let file = loc.file().rsplit(['/', '\\']).next().unwrap_or(loc.file());
         Box::leak(format!("{what} {file}:{}", loc.line()).into_boxed_str())
     })
 }

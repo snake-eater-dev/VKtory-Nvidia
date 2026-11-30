@@ -121,11 +121,20 @@ pub(crate) fn title_window_made(hwnd: usize) {
     TITLE_WINDOW.store(hwnd, Relaxed);
 }
 
-/// Standalone: hands the title window's X window to the unix side, which presents into it, when
-/// it is new or changed. winex11 keeps it in the window property `__wine_x11_whole_window`
-/// (winex11 window.c `whole_window_prop`) and makes it again on some style changes, so it is read
-/// again once a second (a wineserver call). Only winex11 sets it: under winewayland nothing can be
-/// shown, which is logged once.
+/// Whether we are running under Wine (ntdll exports `wine_get_version`).
+fn on_wine() -> bool {
+    static WINE: OnceLock<bool> = OnceLock::new();
+    *WINE.get_or_init(|| {
+        use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
+        unsafe {
+            let ntdll = GetModuleHandleA(c"ntdll.dll".as_ptr().cast());
+            !ntdll.is_null() && GetProcAddress(ntdll, c"wine_get_version".as_ptr().cast()).is_some()
+        }
+    })
+}
+
+/// Standalone: hands the title's window handle to the Vulkan backend (Win32 `HWND` directly on
+/// native Windows; Wine's `__wine_x11_whole_window` X11 window ID under Wine).
 fn send_window() {
     use windows_sys::Win32::Foundation::{HWND, RECT};
     use windows_sys::Win32::UI::WindowsAndMessaging::{GetClientRect, GetPropW};
@@ -138,19 +147,24 @@ fn send_window() {
         }
         return;
     }
-    let name: Vec<u16> = "__wine_x11_whole_window\0".encode_utf16().collect();
-    // SAFETY: a property read of the title's window; the name is NUL-terminated.
-    let xid = unsafe { GetPropW(hwnd as HWND, name.as_ptr()) } as u64;
-    if xid == 0 {
-        if !WARNED.swap(true, Relaxed) {
-            tracing::warn!(
-                hwnd = format_args!("{hwnd:#x}"),
-                "vkback live: the title's window has no X11 window (__wine_x11_whole_window unset; the winewayland driver?): vkback presents through winex11 only, so nothing is shown"
-            );
+    let handle = if on_wine() {
+        let name: Vec<u16> = "__wine_x11_whole_window\0".encode_utf16().collect();
+        // SAFETY: a property read of the title's window; the name is NUL-terminated.
+        let xid = unsafe { GetPropW(hwnd as HWND, name.as_ptr()) } as u64;
+        if xid == 0 {
+            if !WARNED.swap(true, Relaxed) {
+                tracing::warn!(
+                    hwnd = format_args!("{hwnd:#x}"),
+                    "vkback live: the title's window has no X11 window (__wine_x11_whole_window unset; the winewayland driver?): vkback presents through winex11 only, so nothing is shown"
+                );
+            }
+            return;
         }
-        return;
-    }
-    if SENT.swap(xid, Relaxed) == xid {
+        xid
+    } else {
+        hwnd as u64
+    };
+    if SENT.swap(handle, Relaxed) == handle {
         return;
     }
     let Some(c) = client() else { return };
@@ -158,10 +172,10 @@ fn send_window() {
     // SAFETY: as above; `rect` is ours.
     unsafe { GetClientRect(hwnd as HWND, &mut rect) };
     let mut call = Call::default();
-    call.a = [xid, hwnd as u64, (rect.right - rect.left) as u64, (rect.bottom - rect.top) as u64, 0, 0];
+    call.a = [handle, hwnd as u64, (rect.right - rect.left) as u64, (rect.bottom - rect.top) as u64, 0, 0];
     // SAFETY: as in `send`.
     let st = unsafe { crate::unixgate::dispatch(c.dispatch, c.funcs, OP_LIVE_WINDOW, (&raw mut call).cast()) };
-    tracing::info!(hwnd = format_args!("{hwnd:#x}"), xid = format_args!("{xid:#x}"), status = st, "vkback live: the title's window handed to the unix side");
+    tracing::info!(hwnd = format_args!("{hwnd:#x}"), handle = format_args!("{handle:#x}"), status = st, "vkback live: the title's window handed to the Vulkan backend");
 }
 
 /// The frame flight recorder's note of title present `frame` (vkback frec.rs, `OP_LIVE_FRAME`), on the
@@ -251,24 +265,68 @@ fn client() -> Option<&'static Client> {
     CLIENT.get_or_init(load).as_ref()
 }
 
-fn load() -> Option<Client> {
-    use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
-    use windows_sys::Win32::System::Threading::GetCurrentProcess;
-    let so = std::env::var("VICTORY_UMEM_SO").unwrap_or_else(|_| "/tmp/libvkback_unix.so".into());
-    let name: Vec<u16> = format!("\\??\\Z:{}", so.replace('/', "\\")).encode_utf16().collect();
-    let us = UnicodeString { length: (name.len() * 2) as u16, max: (name.len() * 2) as u16, buffer: name.as_ptr() };
-    // SAFETY: lookups in ntdll; the query fills 16 bytes.
-    unsafe {
-        let ntdll = GetModuleHandleA(c"ntdll.dll".as_ptr().cast());
-        let var = GetProcAddress(ntdll, c"__wine_unix_call_dispatcher".as_ptr().cast())?;
-        let dispatch: u64 = *(var as *const u64);
-        let mut res = [0u64; 2];
-        let st = NtQueryVirtualMemory(GetCurrentProcess() as *mut c_void, (&raw const us).cast(), 1002, res.as_mut_ptr().cast(), 16, std::ptr::null_mut());
-        if st != 0 {
-            tracing::warn!(status = format_args!("{st:#x}"), %so, "vkback live: the unix library did not load");
-            return None;
+fn native_dll_path() -> Option<std::path::PathBuf> {
+    if let Some(v) = std::env::var_os("VICTORY_UMEM_SO") {
+        let p = std::path::PathBuf::from(v);
+        if p.is_file() {
+            return Some(p);
         }
-        Some(Client { dispatch: std::mem::transmute::<u64, unsafe extern "system" fn(u64, u32, *mut c_void) -> i32>(dispatch), funcs: res[1] })
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let beside = dir.join("vkback_unix.dll");
+            if beside.is_file() {
+                return Some(beside);
+            }
+        }
+    }
+    if let Some(la) = std::env::var_os("LOCALAPPDATA") {
+        let installed = std::path::PathBuf::from(la).join("victory").join("vkback").join("vkback_unix.dll");
+        if installed.is_file() {
+            return Some(installed);
+        }
+    }
+    let local = std::path::PathBuf::from("vkback_unix.dll");
+    local.is_file().then_some(local)
+}
+
+fn load() -> Option<Client> {
+    use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress, LoadLibraryW};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    if on_wine() {
+        let so = std::env::var("VICTORY_UMEM_SO").unwrap_or_else(|_| "/tmp/libvkback_unix.so".into());
+        let name: Vec<u16> = format!("\\??\\Z:{}", so.replace('/', "\\")).encode_utf16().collect();
+        let us = UnicodeString { length: (name.len() * 2) as u16, max: (name.len() * 2) as u16, buffer: name.as_ptr() };
+        // SAFETY: lookups in ntdll; the query fills 16 bytes.
+        unsafe {
+            let ntdll = GetModuleHandleA(c"ntdll.dll".as_ptr().cast());
+            let var = GetProcAddress(ntdll, c"__wine_unix_call_dispatcher".as_ptr().cast())?;
+            let dispatch: u64 = *(var as *const u64);
+            let mut res = [0u64; 2];
+            let st = NtQueryVirtualMemory(GetCurrentProcess() as *mut c_void, (&raw const us).cast(), 1002, res.as_mut_ptr().cast(), 16, std::ptr::null_mut());
+            if st != 0 {
+                tracing::warn!(status = format_args!("{st:#x}"), %so, "vkback live: the unix library did not load");
+                return None;
+            }
+            Some(Client { dispatch: std::mem::transmute::<u64, unsafe extern "system" fn(u64, u32, *mut c_void) -> i32>(dispatch), funcs: res[1] })
+        }
+    } else {
+        use std::os::windows::ffi::OsStrExt;
+        let dll = native_dll_path()?;
+        let wide: Vec<u16> = dll.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+        // SAFETY: NUL-terminated UTF-16 path; DLL stays loaded for process lifetime.
+        unsafe {
+            let h = LoadLibraryW(wide.as_ptr());
+            if h.is_null() {
+                tracing::warn!(path = %dll.display(), error = %std::io::Error::last_os_error(), "vkback live: LoadLibraryW failed");
+                return None;
+            }
+            let Some(sym) = GetProcAddress(h, c"vktory_dispatch".as_ptr().cast()) else {
+                tracing::warn!(path = %dll.display(), "vkback live: vkback_unix.dll does not export vktory_dispatch");
+                return None;
+            };
+            Some(Client { dispatch: std::mem::transmute(sym), funcs: 0 })
+        }
     }
 }
 

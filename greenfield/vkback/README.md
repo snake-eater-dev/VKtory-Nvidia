@@ -1,8 +1,6 @@
 # vkback: the frame replayer on Vulkan (RADV), shaders through dxil-spirv
 
-`VulkanBackend` implements `frame::backend::Backend`. Driver: `vk-replay <capture> --containers DIR --present 3 --lists 0xLIST[,..] [--reference 0xRES] [--dump 0|0xRES,..] [--out DIR]`
-
-`--containers DIR` points to a readable directory with the capture's `<stage>-<hash>.bin` shader containers.
+`VulkanBackend` implements `frame::backend::Backend`. Driver: `vk-replay <capture> --present 3 --lists 0xLIST[,..] [--reference 0xRES] [--dump 0|0xRES,..] [--out DIR]`
 (runs only the named lists via `Replayer::only_lists`; always through `tools/lock.sh gpu`).
 
 ## Status (read this first)
@@ -33,7 +31,7 @@ See the report of the run in the session; short version:
 - The G-buffer pass `#264` (list `0x249e100`, 131 mesh draws) executes, but writes nothing: the indirect Draw records the GPU culling should fill have 0 instances. The culling (very likely `0x549fb4a0` and its neighbours) cannot run yet.
 
 ## The GPU hang (pipeline `0x549fb4a0`, shader `fc5e66f8f873d3bb84da37c40510dcb0`), what is known
-Standalone repro, no replay, no title memory: `VKB_DUMMY=1 VKB_TEST_SHADER=<hash> vk-replay <capture> --containers DIR --out DIR` dispatches one group of that compute shader with every descriptor a valid dummy and zero push data. `fc5e66f8f873d3bb84da37c40510dcb0`, `0452fc2d2e2fc4c3d2c91c53cd9133c6` and `4fb416369fc50b6ea9dc13a9c7829384` run ~2 s and then reset the ring (`ring gfx_0.0.0 timeout`, SPI busy, no VM fault); 20 other compute shaders (including 125-170 KB ones with root t255) run in 0.1-0.3 ms.
+Standalone repro, no replay, no title memory: `VKB_DUMMY=1 VKB_TEST_SHADER=<hash> vk-replay <capture> --out DIR` dispatches one group of that compute shader with every descriptor a valid dummy and zero push data. `fc5e66f8f873d3bb84da37c40510dcb0`, `0452fc2d2e2fc4c3d2c91c53cd9133c6` and `4fb416369fc50b6ea9dc13a9c7829384` run ~2 s and then reset the ring (`ring gfx_0.0.0 timeout`, SPI busy, no VM fault); 20 other compute shaders (including 125-170 KB ones with root t255) run in 0.1-0.3 ms.
 - The hang is independent of the data: zero push words, dummy or null descriptors, 4096 or 1.2M slots, default or real samplers, set 2 present or not, strides buffer in VRAM or GTT, `RADV_DEBUG=nocache|llvm`, `RADV_PERFTEST=cswave32|nosam`, `ACO_DEBUG=noopt,nosched,novn`, spirv-opt -O.
 - It is independent of any single op class: replacing (in the SPIR-V text) all image fetches/queries, all atomics and image writes, all BDA loads, and all SSBO/UBO loads still hangs (`all2`), leaving ALU and control flow only. The ISA (4356 instructions, wave64, 38 VGPRs, 95 SGPRs) has no backward branch, no s_sleep/barrier/trap.
 - Returning early at structured-if headers 5/6/9/25 runs fine, at 7/11/13/15/35.. hangs (headers 6 and 7 bracket the code after the second table lookup).

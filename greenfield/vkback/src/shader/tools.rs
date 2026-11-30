@@ -177,12 +177,16 @@ impl Tools {
         Tools(Arc::new(ToolSet { containers: Containers::Store(source), db, scratch, translate_dir, probe, mem, writer: Some(writer) }))
     }
 
+    fn rect_gs_bin(&self) -> PathBuf {
+        self.translate_dir.with_file_name(format!("rect-gs{}", std::env::consts::EXE_SUFFIX))
+    }
+
     /// The tool binaries a live run cannot do without, each with why: `translate-dir` and
     /// `dxil-probe` (no shader translates), and `rect-gs` beside translate-dir: without
     /// it every rectangle list quietly draws as triangles, the half-square grid over the screen
     /// (2026-11-27, faces f1: a copied translate-dir without rect-gs). Empty when all are there.
     pub fn missing(&self) -> Vec<String> {
-        let rect = self.translate_dir.with_file_name("rect-gs");
+        let rect = self.rect_gs_bin();
         [(&self.translate_dir, "translate-dir (no shader translates)"), (&self.probe, "dxil-probe (no shader translates)"), (&rect, "rect-gs beside translate-dir (rectangle lists would draw as triangles: the half-square grid; copy rect-gs with translate-dir)")]
             .into_iter()
             .filter(|(p, _)| !p.is_file())
@@ -205,7 +209,7 @@ impl Tools {
         for e in std::fs::read_dir(&self.scratch).into_iter().flatten().flatten() {
             let name = e.file_name().to_string_lossy().into_owned();
             let pid = name.split('-').next().and_then(|p| p.parse::<u32>().ok());
-            if pid.is_some_and(|p| !Path::new(&format!("/proc/{p}")).exists()) && std::fs::remove_dir_all(e.path()).is_ok() {
+            if pid.is_some_and(|p| !crate::pipejob::pid_alive(p)) && std::fs::remove_dir_all(e.path()).is_ok() {
                 n += 1;
             }
         }
@@ -554,8 +558,18 @@ impl Tools {
         let (dwords, roots) = interface(&meta)?;
         let root_arg = roots.iter().map(|(c, s)| format!("{c}:{s}")).collect::<Vec<_>>().join(",");
         let dxil = dir.join(format!("{hash}.dxil"));
+        let (sg_min, sg_max) = crate::pipejob::host_subgroup_range();
         let mut cmd = Command::new(&self.probe);
-        cmd.arg(&dxil).arg(spv).arg("--push-base").arg(base.to_string()).arg("--user-dwords").arg(dwords.to_string());
+        cmd.arg(&dxil)
+            .arg(spv)
+            .arg("--push-base")
+            .arg(base.to_string())
+            .arg("--user-dwords")
+            .arg(dwords.to_string())
+            .arg("--subgroup-min")
+            .arg(sg_min.to_string())
+            .arg("--subgroup-max")
+            .arg(sg_max.to_string());
         if !root_arg.is_empty() {
             cmd.arg("--root").arg(&root_arg);
         }
@@ -622,7 +636,7 @@ impl Tools {
     /// hidden by stages an older tool made.
     pub(super) fn rect_tool(&self) -> &'static str {
         static TOOL: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-        TOOL.get_or_init(|| std::fs::read(self.translate_dir.with_file_name("rect-gs")).map_or_else(|_| "unknown".into(), |b| blake3::hash(&b).to_hex()[..16].to_owned()))
+        TOOL.get_or_init(|| std::fs::read(self.rect_gs_bin()).map_or_else(|_| "unknown".into(), |b| blake3::hash(&b).to_hex()[..16].to_owned()))
     }
 
     /// The rectangle-list geometry stage of vertex shader `vs` with pixel shader `ps`, if memory
@@ -685,13 +699,26 @@ impl Tools {
             None => "-".into(),
         };
         let gs_dxil = dir.join("gs.dxil");
-        let tool = self.translate_dir.with_file_name("rect-gs");
+        let tool = self.rect_gs_bin();
         let o = Command::new(&tool).arg(&vs_dxil).arg(&ps_dxil).arg(&gs_dxil).output().map_err(|e| format!("{}: {e}", tool.display()))?;
         if !o.status.success() {
             return Err(format!("rect-gs: {}", String::from_utf8_lossy(&o.stderr).trim()));
         }
         let spv = dir.join("gs.spv");
-        let o = Command::new(&self.probe).arg(&gs_dxil).arg(&spv).arg("--push-base").arg("0").arg("--user-dwords").arg("0").output().map_err(|e| e.to_string())?;
+        let (sg_min, sg_max) = crate::pipejob::host_subgroup_range();
+        let o = Command::new(&self.probe)
+            .arg(&gs_dxil)
+            .arg(&spv)
+            .arg("--push-base")
+            .arg("0")
+            .arg("--user-dwords")
+            .arg("0")
+            .arg("--subgroup-min")
+            .arg(sg_min.to_string())
+            .arg("--subgroup-max")
+            .arg(sg_max.to_string())
+            .output()
+            .map_err(|e| e.to_string())?;
         let said = String::from_utf8_lossy(&o.stdout);
         if !said.contains("\"status\":\"ok\"") {
             return Err(format!("dxil-spirv (rect gs): {said}"));

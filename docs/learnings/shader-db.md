@@ -116,10 +116,6 @@ shaderstore.rs (the store, the start read), warm.rs, bin/vk-store.rs.
 
 ## Pitfalls found
 
-- **A finite read loop can finish before any writer commits.** On WSL2, the concurrent-writer test
-  failed at its reader assertion even though every row passed the final integrity check. Child A now
-  holds its second transaction open until the reader verifies that its first row is visible and its
-  second row is hidden. Both child processes and the writer thread still finish the shared workload.
 - **A table with large blobs in its rows is slow to list**, even when the query asks for no blob: its rows are
   spread over the whole file. `length(blob)` spares the copy of the value but the scan still read all 190 MB of
   the container table (15 MB of the 932 MB translations); `substr(blob, 1, 4)` loads the whole value; `substr`

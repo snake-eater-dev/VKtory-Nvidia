@@ -1,5 +1,6 @@
 use super::*;
 use crate::shaderdb::{self, Db, Kind, Write};
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::sync::atomic::Ordering::Relaxed;
@@ -13,11 +14,19 @@ pub(super) fn scratch(name: &str) -> PathBuf {
     d
 }
 
-/// An executable shell script standing in for a tool.
+/// An executable script standing in for a tool (POSIX sh on Unix, `.cmd` batch on Windows).
+#[cfg(unix)]
 pub(super) fn script(dir: &Path, name: &str, body: &str) -> PathBuf {
     let p = dir.join(name);
     std::fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
     std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+    p
+}
+
+#[cfg(windows)]
+pub(super) fn cmd_script(dir: &Path, name: &str, body: &str) -> PathBuf {
+    let p = dir.join(format!("{name}.cmd"));
+    std::fs::write(&p, format!("@echo off\r\nsetlocal enabledelayedexpansion\r\n{body}\r\n")).unwrap();
     p
 }
 
@@ -40,9 +49,20 @@ fn the_cache_folder_follows_the_translators_fingerprint() {
     let d = scratch("folder");
     // Says what the file beside it holds: the tool's bytes stay the same while its answer changes,
     // as translate-dir's does when a switch is set in the environment.
-    let tool = script(&d, "translate-dir", "[ \"$1\" = --fingerprint ] || exit 2\ncat \"$0.says\"");
-    let probe = script(&d, "dxil-probe", "exit 0");
-    let says = d.join("translate-dir.says");
+    #[cfg(unix)]
+    let (tool, probe, probe2, says) = (
+        script(&d, "translate-dir", "[ \"$1\" = --fingerprint ] || exit 2\ncat \"$0.says\""),
+        script(&d, "dxil-probe", "exit 0"),
+        script(&d, "dxil-probe-2", "exit 0 # rebuilt"),
+        d.join("translate-dir.says"),
+    );
+    #[cfg(windows)]
+    let (tool, probe, probe2, says) = (
+        cmd_script(&d, "translate-dir", "if not \"%~1\"==\"--fingerprint\" exit /b 2\r\ntype \"%~dp0translate-dir.says\""),
+        cmd_script(&d, "dxil-probe", "exit /b 0"),
+        cmd_script(&d, "dxil-probe-2", "rem rebuilt\r\nexit /b 0"),
+        d.join("translate-dir.says"),
+    );
     std::fs::write(&says, "00aa").unwrap();
     let (a, build) = settled(|| cache_folder(&tool, &probe)).unwrap();
     assert!(a.starts_with("tr-") && a.len() == 3 + 16, "{a}");
@@ -52,7 +72,6 @@ fn the_cache_folder_follows_the_translators_fingerprint() {
     let (b, _) = settled(|| cache_folder(&tool, &probe)).unwrap();
     assert_ne!(a, b, "another fingerprint, the same name");
     // Another build of a tool with the same answer: another name too.
-    let probe2 = script(&d, "dxil-probe-2", "exit 0 # rebuilt");
     assert_ne!(settled(|| cache_folder(&tool, &probe2)).unwrap().0, b);
     // And so another database file (audit A24: the fingerprint keys everything).
     assert_ne!(shaderdb::tr_path(&d, &a), shaderdb::tr_path(&d, &b));
@@ -67,12 +86,42 @@ const HASH: &str = "00aa11bb22cc33dd44ee55ff66778899";
 /// `<dir>/runs`.
 fn fake_tools(name: &str) -> (PathBuf, PathBuf, PathBuf) {
     let d = scratch(name);
-    let translate_dir = script(&d, "translate-dir", &format!(
-        "echo run >> \"$(dirname \"$0\")/runs\"\nfor f in \"$1\"/*.bin; do n=$(basename \"$f\" .bin); h=${{n#*-}}; mkdir -p \"$2/VS\"; echo dxil > \"$2/VS/$h.dxil\"; echo '{META}' > \"$2/VS/$h.meta.json\"; done"));
-    let probe = script(&d, "dxil-probe", concat!(
-        "[ -e \"$(dirname \"$0\")/probe-fails\" ] && { echo '{\"status\":\"error\"}'; exit 0; }\n",
-        "printf '\\003\\002\\043\\007\\000\\000\\001\\000\\000\\000\\000\\000\\010\\000\\000\\000\\000\\000\\000\\000' > \"$2\"\n",
-        "echo '{\"status\":\"ok\",\"wave\":[0,0,0],\"hwave\":[0,0]}'"));
+    #[cfg(unix)]
+    let (translate_dir, probe) = (
+        script(&d, "translate-dir", &format!(
+            "echo run >> \"$(dirname \"$0\")/runs\"\nfor f in \"$1\"/*.bin; do n=$(basename \"$f\" .bin); h=${{n#*-}}; mkdir -p \"$2/VS\"; echo dxil > \"$2/VS/$h.dxil\"; echo '{META}' > \"$2/VS/$h.meta.json\"; done")),
+        script(&d, "dxil-probe", concat!(
+            "[ -e \"$(dirname \"$0\")/probe-fails\" ] && { echo '{\"status\":\"error\"}'; exit 0; }\n",
+            "printf '\\003\\002\\043\\007\\000\\000\\001\\000\\000\\000\\000\\000\\010\\000\\000\\000\\000\\000\\000\\000' > \"$2\"\n",
+            "echo '{\"status\":\"ok\",\"wave\":[0,0,0],\"hwave\":[0,0]}'")),
+    );
+    #[cfg(windows)]
+    let (translate_dir, probe) = {
+        let meta_src = d.join("meta.template");
+        let spv_src = d.join("spv.template");
+        std::fs::write(&meta_src, META).unwrap();
+        let spv_bytes: Vec<u8> = [SPIRV_MAGIC, 0x10000, 0, 8, 0].iter().flat_map(|w| w.to_le_bytes()).collect();
+        std::fs::write(&spv_src, &spv_bytes).unwrap();
+        let td = cmd_script(&d, "translate-dir", concat!(
+            "echo run>>\"%~dp0runs\"\r\n",
+            "if not exist \"%~2\\VS\" mkdir \"%~2\\VS\"\r\n",
+            "for %%f in (\"%~1\\*.bin\") do (\r\n",
+            "  for /f \"tokens=2 delims=-\" %%h in (\"%%~nf\") do (\r\n",
+            "    echo dxil>\"%~2\\VS\\%%h.dxil\"\r\n",
+            "    copy /y \"%~dp0meta.template\" \"%~2\\VS\\%%h.meta.json\" >nul\r\n",
+            "  )\r\n",
+            ")",
+        ));
+        let pr = cmd_script(&d, "dxil-probe", concat!(
+            "if exist \"%~dp0probe-fails\" (\r\n",
+            "  echo {\"status\":\"error\"}\r\n",
+            "  exit /b 0\r\n",
+            ")\r\n",
+            "copy /y \"%~dp0spv.template\" \"%~2\" >nul\r\n",
+            "echo {\"status\":\"ok\",\"wave\":[0,0,0],\"hwave\":[0,0]}",
+        ));
+        (td, pr)
+    };
     (d, translate_dir, probe)
 }
 
@@ -306,16 +355,27 @@ fn spirv_that_is_not_whole_words_is_an_error() {
 #[test]
 fn no_fingerprint_no_cache_folder() {
     let d = scratch("nokey");
-    let probe = script(&d, "dxil-probe", "exit 0");
+    #[cfg(unix)]
+    let (probe, old, silent, words, ok) = (
+        script(&d, "dxil-probe", "exit 0"),
+        script(&d, "old", "echo 'thread main panicked' >&2\nexit 101"),
+        script(&d, "silent", "exit 0"),
+        script(&d, "words", "echo translated 0, failed 0"),
+        script(&d, "ok", "echo 1f"),
+    );
+    #[cfg(windows)]
+    let (probe, old, silent, words, ok) = (
+        cmd_script(&d, "dxil-probe", "exit /b 0"),
+        cmd_script(&d, "old", "echo thread main panicked 1>&2\r\nexit /b 101"),
+        cmd_script(&d, "silent", "exit /b 0"),
+        cmd_script(&d, "words", "echo translated 0, failed 0"),
+        cmd_script(&d, "ok", "echo 1f"),
+    );
     // A translate-dir from before --fingerprint takes it for a folder and fails.
-    let old = script(&d, "old", "echo 'thread main panicked' >&2\nexit 101");
     assert!(settled(|| cache_folder(&old, &probe)).unwrap_err().contains("--fingerprint"));
-    let silent = script(&d, "silent", "exit 0");
     assert!(settled(|| cache_folder(&silent, &probe)).is_err());
-    let words = script(&d, "words", "echo translated 0, failed 0");
     assert!(settled(|| cache_folder(&words, &probe)).is_err());
     assert!(cache_folder(&d.join("missing"), &probe).is_err());
-    let ok = script(&d, "ok", "echo 1f");
     assert!(cache_folder(&ok, &d.join("missing")).is_err());
     let _ = std::fs::remove_dir_all(&d);
 }

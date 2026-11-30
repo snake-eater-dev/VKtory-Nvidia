@@ -65,14 +65,24 @@ fn blocks() -> std::sync::MutexGuard<'static, Option<HashMap<u64, Block>>> {
 
 extern "C" fn hello(args: *mut c_void) -> i32 {
     let c = unsafe { &mut *(args as *mut Call) };
-    c.o[0] = unsafe { libc::getpid() } as u64;
-    c.o[1] = unsafe { libc::syscall(libc::SYS_gettid) } as u64;
+    #[cfg(unix)]
+    {
+        c.o[0] = unsafe { libc::getpid() } as u64;
+        c.o[1] = unsafe { libc::syscall(libc::SYS_gettid) } as u64;
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Threading::{GetCurrentProcessId, GetCurrentThreadId};
+        c.o[0] = u64::from(unsafe { GetCurrentProcessId() });
+        c.o[1] = u64::from(unsafe { GetCurrentThreadId() });
+    }
     c.ret = 0;
     0
 }
 
 extern "C" fn create_bo(args: *mut c_void) -> i32 {
     let c = unsafe { &mut *(args as *mut Call) };
+    #[cfg(unix)]
     unsafe {
         static DRI: OnceLock<i32> = OnceLock::new();
         let dri = *DRI.get_or_init(|| libc::open(c"/dev/dri/renderD128".as_ptr(), libc::O_RDWR | libc::O_CLOEXEC));
@@ -86,22 +96,38 @@ extern "C" fn create_bo(args: *mut c_void) -> i32 {
         }
         c.ret = r;
     }
+    #[cfg(windows)]
+    {
+        c.ret = -38; // -ENOSYS: Linux DRM helper only
+    }
     0
 }
 
 extern "C" fn map_fd(args: *mut c_void) -> i32 {
     let c = unsafe { &mut *(args as *mut Call) };
+    #[cfg(unix)]
     unsafe {
         let p = libc::mmap(c.a[3] as *mut c_void, c.a[2] as usize, libc::PROT_READ | libc::PROT_WRITE,
             libc::MAP_SHARED | libc::MAP_FIXED, c.a[0] as i32, c.a[1] as libc::off_t);
         c.ret = if p == libc::MAP_FAILED { -(*libc::__errno_location() as i64) } else { p as i64 };
+    }
+    #[cfg(windows)]
+    {
+        c.ret = -38;
     }
     0
 }
 
 extern "C" fn close_fd(args: *mut c_void) -> i32 {
     let c = unsafe { &mut *(args as *mut Call) };
-    c.ret = unsafe { libc::close(c.a[0] as i32) } as i64;
+    #[cfg(unix)]
+    {
+        c.ret = unsafe { libc::close(c.a[0] as i32) } as i64;
+    }
+    #[cfg(windows)]
+    {
+        c.ret = -38;
+    }
     0
 }
 
@@ -116,9 +142,12 @@ extern "C" fn init(args: *mut c_void) -> i32 {
     // VKB_PTRACE_ANY=1: any process of this user may attach (yama ptrace_scope 1 allows only
     // ancestors), so eu-stack/gdb can sample native stacks and read memory of a running title.
     if std::env::var_os("VKB_PTRACE_ANY").is_some() {
-        unsafe { libc::prctl(libc::PR_SET_PTRACER, libc::PR_SET_PTRACER_ANY, 0, 0, 0) };
-        // perf (`perf record -t <tid>`) needs the process dumpable: ptrace's read check.
-        unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 1, 0, 0, 0) };
+        #[cfg(unix)]
+        {
+            unsafe { libc::prctl(libc::PR_SET_PTRACER, libc::PR_SET_PTRACER_ANY, 0, 0, 0) };
+            // perf (`perf record -t <tid>`) needs the process dumpable: ptrace's read check.
+            unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 1, 0, 0, 0) };
+        }
     }
     let mut cfg = Config::default();
     // vkback renders on this device: every feature, and the surface extensions.
@@ -317,6 +346,16 @@ pub static __wine_unix_call_funcs: [Entry; LIVE_OP_COUNT] = [
     budget, gpu_copy, gpu_fill, last_error, live_events, live_stats, live_done, live_guards, cpu_read_slow, live_window, live_remap, live_remaps, live_hotkey, live_frame,
 ];
 
+/// Native Windows dispatcher with the exact `victory_gpu::unixgate::Dispatcher` signature so
+/// `victory.exe` calls `vkback_unix.dll` directly via `LoadLibraryW` + `GetProcAddress` with no Wine layer.
+#[no_mangle]
+pub unsafe extern "system" fn vktory_dispatch(_funcs: u64, op: u32, args: *mut c_void) -> i32 {
+    match __wine_unix_call_funcs.get(op as usize) {
+        Some(&f) => f(args),
+        None => -22,
+    }
+}
+
 // ---- vkback live --------------------------------------------------------------------------
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
@@ -325,10 +364,6 @@ static LIVE_TX: Mutex<Option<std::sync::mpsc::Sender<Vec<u8>>>> = Mutex::new(Non
 static QUEUED: AtomicU64 = AtomicU64::new(0);
 static HANDLED: AtomicU64 = AtomicU64::new(0);
 static STOPPED: AtomicBool = AtomicBool::new(false);
-
-fn env_path(name: &str, default: &str) -> std::path::PathBuf {
-    std::env::var_os(name).map(Into::into).unwrap_or_else(|| default.into())
-}
 
 /// A line for vk.log and stderr, written by a thread of its own: the renderer's per-60-frames
 /// summary (about 50 lines) written in place took hundreds of ms when the disk was busy
@@ -352,6 +387,44 @@ fn log_line(s: &str) {
     let _ = tx.lock().unwrap_or_else(|p| p.into_inner()).send(s.to_owned());
 }
 
+/// Marks the renderer stopped and releases any title fence/remap waiters so the title never hangs
+/// forever if the renderer fails to start or panics (ROADMAP: Renderer failure handling).
+fn stop_renderer() {
+    STOPPED.store(true, Relaxed);
+    vkback::maporder::stop();
+    let (m, cv) = fence_state();
+    let mut f = m.lock().unwrap_or_else(|p| p.into_inner());
+    f.done = u64::MAX;
+    f.submits.clear();
+    while let Some((_, (address, kind, count, stride))) = f.stamps.pop_front() {
+        let tag = if kind == 2 { DONE_STAMP_SYSTEM } else { DONE_STAMP_GPU };
+        for i in 0..u64::from(count) {
+            f.ready.push((tag, address + i * stride));
+        }
+    }
+    while let Some((_, fence, value)) = f.signals.pop_front() {
+        REACHED.fetch_add(1, Relaxed);
+        f.ready.push((fence, value));
+    }
+    cv.notify_all();
+}
+
+fn default_tool_dir() -> std::path::PathBuf {
+    let exe_dir = std::env::current_exe().ok().and_then(|p| p.parent().map(std::path::Path::to_path_buf));
+    let exe = std::env::consts::EXE_SUFFIX;
+    if let Some(d) = &exe_dir {
+        if d.join(format!("translate-dir{exe}")).is_file() || d.join(format!("dxil-probe{exe}")).is_file() {
+            return d.clone();
+        }
+    }
+    std::env::var_os("LOCALAPPDATA")
+        .map(|d| std::path::PathBuf::from(d).join("victory").join("vkback"))
+        .or_else(|| std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".local/share/victory/vkback")))
+        .or_else(|| std::env::var_os("USERPROFILE").map(|h| std::path::PathBuf::from(h).join(".local/share/victory/vkback")))
+        .or(exe_dir)
+        .unwrap_or_default()
+}
+
 fn renderer(rx: std::sync::mpsc::Receiver<Vec<u8>>) {
     // umem comes up with the title's first GPU allocation, usually before any GPU call.
     let m = loop {
@@ -362,26 +435,14 @@ fn renderer(rx: std::sync::mpsc::Receiver<Vec<u8>>) {
     };
     umem::set_warn_sink(Box::new(|s: &str| log_line(s)));
     vkback::hotkey::set_sink(Box::new(|s: &str| log_line(s)));
-    let dir = env_path("VKB_LIVE_DIR", "/tmp/vkback-live");
+    let dir = std::env::var_os("VKB_LIVE_DIR").map(std::path::PathBuf::from).unwrap_or_else(|| std::env::temp_dir().join("vkback-live"));
     let _ = std::fs::create_dir_all(&dir);
-    // The translations live in the shader store (vkback shaderdb.rs: one SQLite file per translator
-    // key, `<store>/db/`), read and written there directly: the run folder holds no shader cache
-    // and no containers. Without a store (VKB_SHADER_STORE=0, a cold-cache run) the database is the
-    // run's own, one file in its folder.
-    // VKB_LIVE_CACHE names another folder for the translations databases (`vk-store warm` reads it
-    // too). Owner: shader-db agent (2026-11-28; the variable is older, it named the run's cache
-    // folder). Reason: a run with a cold translation cache that still has the store's containers
-    // and recorded pipelines (the cold-cache test), and tests beside a store in use. Removal: not
-    // planned (a path, not an A/B switch).
     let store = vkback::shaderstore::dir();
     let db_base = std::env::var_os("VKB_LIVE_CACHE").map(std::path::PathBuf::from).unwrap_or_else(|| store.as_deref().map_or_else(|| dir.join("shader-db"), vkback::shaderstore::db_base));
-    // translate-dir (greenfield/vkback/translate, built with `diagnostics` for the loop limit) and
-    // dxil-probe (greenfield/vkback/tools/probe.cpp): VKB_TRANSLATE_DIR / VKB_DXIL_PROBE, else where
-    // they are installed, ~/.local/share/victory/vkback/ (no default points into a worktree any more:
-    // cleanup 2026-11-29).
-    let installed = std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".local/share/victory/vkback")).unwrap_or_default();
-    let translate_dir: std::path::PathBuf = std::env::var_os("VKB_TRANSLATE_DIR").map(Into::into).unwrap_or_else(|| installed.join("translate-dir"));
-    let probe = env_path("VKB_DXIL_PROBE", &installed.join("dxil-probe").to_string_lossy());
+    let installed = default_tool_dir();
+    let exe = std::env::consts::EXE_SUFFIX;
+    let translate_dir: std::path::PathBuf = std::env::var_os("VKB_TRANSLATE_DIR").map(Into::into).unwrap_or_else(|| installed.join(format!("translate-dir{exe}")));
+    let probe: std::path::PathBuf = std::env::var_os("VKB_DXIL_PROBE").map(Into::into).unwrap_or_else(|| installed.join(format!("dxil-probe{exe}")));
     // The cache is kept per translator build and per value of every switch the translator reads
     // (translate-dir --fingerprint): `shader::cache_folder`, which `vk-store warm` uses too. No
     // key, no start: any fallback name would share one database between translators.
@@ -390,7 +451,7 @@ fn renderer(rx: std::sync::mpsc::Receiver<Vec<u8>>) {
         Err(e) => {
             log_line(&format!("vkback live: renderer did not start: no shader cache key: {e}"));
             eprintln!("vkback live: ERROR renderer did not start: no shader cache key: {e}");
-            STOPPED.store(true, Relaxed);
+            stop_renderer();
             return;
         }
     };
@@ -408,7 +469,7 @@ fn renderer(rx: std::sync::mpsc::Receiver<Vec<u8>>) {
             log_line(&format!("vkback live: renderer did not start: {l}"));
             eprintln!("vkback live: ERROR renderer did not start: {l}");
         }
-        STOPPED.store(true, Relaxed);
+        stop_renderer();
         return;
     }
     let heap_slots = std::env::var("VKB_HEAP_SLOTS").ok().and_then(|v| v.parse().ok()).unwrap_or(1_245_184);
@@ -423,12 +484,12 @@ fn renderer(rx: std::sync::mpsc::Receiver<Vec<u8>>) {
         Ok(Ok(l)) => l,
         Ok(Err(e)) => {
             log_line(&format!("vkback live: renderer did not start: {e}"));
-            STOPPED.store(true, Relaxed);
+            stop_renderer();
             return;
         }
         Err(_) => {
             log_line("vkback live: renderer panicked while starting");
-            STOPPED.store(true, Relaxed);
+            stop_renderer();
             return;
         }
     };
@@ -460,7 +521,7 @@ fn renderer(rx: std::sync::mpsc::Receiver<Vec<u8>>) {
     let Some(dec) = live.take_decoder() else { return };
     if let Err(e) = std::thread::Builder::new().name("vkback-decode".into()).spawn(move || decoder(dec, rx, dtx, brx)) {
         log_line(&format!("vkback live: renderer did not start: no thread for the list stage: {e}"));
-        STOPPED.store(true, Relaxed);
+        stop_renderer();
         return;
     }
     loop {
@@ -471,8 +532,7 @@ fn renderer(rx: std::sync::mpsc::Receiver<Vec<u8>>) {
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                 if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| live.poll_held())).is_err() {
                     log_line("vkback live: renderer panicked in its idle tick; it stops (the title goes on)");
-                    STOPPED.store(true, Relaxed);
-                    vkback::maporder::stop();
+                    stop_renderer();
                     while let Ok(d) = drx.recv() {
                         QUEUED.fetch_sub(d.len() as u64, Relaxed);
                     }
@@ -495,8 +555,7 @@ fn renderer(rx: std::sync::mpsc::Receiver<Vec<u8>>) {
         let _ = btx.send(d);
         if r.is_err() {
             log_line("vkback live: renderer panicked on a batch; it stops (the title goes on)");
-            STOPPED.store(true, Relaxed);
-            vkback::maporder::stop();
+            stop_renderer();
             // Keep draining so the title never waits on us.
             while let Ok(d) = drx.recv() {
                 QUEUED.fetch_sub(d.len() as u64, Relaxed);
@@ -526,7 +585,7 @@ fn decoder(mut dec: vkback::live::Decoder, rx: std::sync::mpsc::Receiver<Vec<u8>
         };
         if !sent {
             // The renderer is gone, or this stage is: keep draining so the title never waits on us.
-            STOPPED.store(true, Relaxed);
+            stop_renderer();
             QUEUED.fetch_sub(n, Relaxed);
             while let Ok(b) = rx.recv() {
                 QUEUED.fetch_sub(b.len() as u64, Relaxed);
@@ -611,9 +670,10 @@ extern "C" fn live_hotkey(args: *mut c_void) -> i32 {
 /// The PE side's note of a title present (`OP_LIVE_FRAME`, vkback frec.rs): stored, never waits.
 extern "C" fn live_frame(args: *mut c_void) -> i32 {
     let c = unsafe { &mut *(args as *mut Call) };
-    // The Linux id of the title's presenting thread (this call runs on it): frames.py reads that
-    // thread's CPU time from sched.txt.
+    #[cfg(unix)]
     let tid = unsafe { libc::gettid() } as u64;
+    #[cfg(windows)]
+    let tid = u64::from(unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() });
     vkback::frec::pe_frame(c.a[0], [c.a[1], c.a[2], c.a[3], c.a[4], c.a[5], tid]);
     c.ret = 0;
     0
@@ -622,7 +682,10 @@ extern "C" fn live_frame(args: *mut c_void) -> i32 {
 /// The title's window, to present into (`vkback::present`).
 extern "C" fn live_window(args: *mut c_void) -> i32 {
     let c = unsafe { &mut *(args as *mut Call) };
+    #[cfg(unix)]
     log_line(&format!("vkback live: the title's window {:#x} is X window {:#x} (client {}x{})", c.a[1], c.a[0], c.a[2], c.a[3]));
+    #[cfg(windows)]
+    log_line(&format!("vkback live: the title's window is Win32 HWND {:#x} (client {}x{})", c.a[0], c.a[2], c.a[3]));
     vkback::present::set_game_window(c.a[0]);
     c.ret = 0;
     0

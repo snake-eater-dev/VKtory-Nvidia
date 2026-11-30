@@ -39,6 +39,7 @@ running-the-game.md (how to run), then your topic.
 | File | Topic |
 | --- | --- |
 | [running-the-game.md](running-the-game.md) | Run hygiene (GPU and build locks, RAM, tmpfs, MangoHud), unattended runs, reading the log, RenderDoc and RGP on the live game |
+| [nvidia-windows.md](nvidia-windows.md) | Native Windows + NVIDIA port (RTX 3070): 214 MiB BAR fallback, 4,000 sampler cap pooling, wave32-only subgroups, `VK_EXT_external_memory_host` + sparse zero-copy, Win32 surface, native DLL bridge |
 
 **Current vkback work (live, standalone)**
 

@@ -157,34 +157,6 @@ to translate or compile new shaders are exempt and reported separately.
 - **Start:** `crates/victory-shader/src/emit/lower.rs`, `greenfield/tools/xlcost/` (ranking tool),
   `greenfield/tools/gpuprof/`; `docs/learnings/gpu-time.md`, `docs/learnings/xlcost.md`, `docs/learnings/prison30.md`.
 
-### Hardware BVH node test
-- **Goal:** run the console's `image_bvh_intersect_ray` / `image_bvh64_intersect_ray` on the card's own
-  instruction instead of emulating it in software, on stock RADV.
-- **Known:** today `emit/intersect.rs` emulates the node test (formats in `bvh.rs`). SPIR-V has no inline assembly
-  and no instruction for it; RADV already has the NIR intrinsic and ACO lowering (its own ray queries use them),
-  so the missing piece is a narrow SPIR-V instruction mapped onto that intrinsic in `vtn_amd.c` (the `SPV_AMD_*`
-  model, not generic inline assembly: the compiler must keep handling registers, scheduling and memory waits).
-  lobomfz/VIctory-xmem ships such a patch inside its patched Mesa (commit "hw rt", mixed with its memory-alias
-  extension); nobody has proposed it to Mesa. Unverified: whether RDNA4 runs the console's RDNA2 node format
-  exactly (xmem runs it on a 9070 XT). Steps: (1) local experiment only: our translator against a Mesa with a
-  minimal patch, ray-tracing passes timed against the software test on the card; (2) only if the win is large,
-  write the extension cleanly (spec text, tests) and propose it upstream; players never need a patched Mesa.
-- **Start:** `crates/victory-shader/src/emit/intersect.rs`, `crates/victory-shader/src/bvh.rs`, Mesa
-  `src/compiler/spirv/vtn_amd.c`, `src/amd/compiler/` (bvh64_intersect_ray_amd); xmem `patches/mesa.patch`.
-
-### Review lobomfz/VIctory-xmem
-- **Goal:** learn what this fork does better and carry the ideas over our way (fork fixes are hints, never ports).
-- **Known:** upstream VIctory's D3D12 path with a patched RADV (~1,650 lines) that maps title memory at the
-  title's CPU addresses and into the GPU (private `VkMemoryAliasInfoRADV`, 2 GiB GPU windows), page moves between
-  RAM and VRAM (`VICTORY_PAGES`), a WC pool capped in VRAM, the hardware node test above, pipelines prepared from
-  the dump before start. Reports ~44 fps at 1080p with ray tracing off on a Ryzen 9 5950X + RX 9070 XT (README,
-  2026-11-27); not comparable to our numbers (RT on, slower CPU). Review targets: memory placement and page-move
-  rules vs umem, the "rt fix" commit (shaders reaching title memory below 4 GiB), the fps commits (resident sweep,
-  readback recycling, texture streaming), anything in the Mesa patch beyond aliasing (e.g. RADV_LAZY_L2_WRITEBACK).
-  Findings go to `docs/learnings/fork-compare.md`.
-- **Start:** github.com/lobomfz/VIctory-xmem (`patches/`, `crates/victory-gpu/src/memory.rs`, `um.rs`,
-  `crates/victory-hle/src/modules/xmem.rs`); `docs/learnings/fork-compare.md`.
-
 ### Memory placement: VRAM vs GTT
 - **Goal:** GPU-heavy title pages in VRAM without making CPU access slow, and one VRAM budget for title pages and
   our own images.
@@ -450,23 +422,11 @@ Route today: console RDNA ISA -> victory-shader -> DXIL -> dxil-spirv -> SPIR-V 
 - **Known:** ~23 such `VKB_*` switches are still read; ~300-400 lines. Stale switch comments in several files.
 - **Start:** `greenfield/vkback/src/switches.rs`, `docs/learnings/cleanup.md`.
 
-### Event stream
-- **Goal:** one definition of the event stream (vicrec's format) shared by the recording side and vkback live;
-  decode once only if a measurement shows the cost.
-- **Start:** `greenfield/vicrec/`, `crates/victory-gpu/src/record.rs`, `greenfield/vkback/src/live.rs`.
-
-### Retire the file-capture toolchain
-- **Goal:** delete everything that only reads capture files.
-- **Known:** captures to a file (`VICTORY_RECORD`) were removed on 2026-11-29 and no capture is left to read, so
-  these tools have nothing to run on: vkback's `vk-replay`, `vk-texdiff` and `vk-restore-test`; frame's
-  `frame-decode`, `-indirect`, `-passes`, `-replay`, `-textures` and its examples; the capture-only parts of
-  `frame` (`Replayer`, `memrestore`, snapshots), `vicrec::restore`, the capture fill in `vkback/src/tmem.rs`,
-  and the `VKB_*` switches only they read. Kept: vicrec's event format (vkback live streams the title's calls
-  in it), `vk-store`, `vk-xlcost`, `greenfield/tools`. Check each live maintainer before deleting (scan, tmem and
-  residency share types with live). The one-shader hang repro (`VKB_TEST_SHADER`, dummy descriptors) comes back
-  only when needed, as a small tool that reads the shader store.
-- **Start:** `greenfield/vkback/src/bin/`, `greenfield/frame/`, `greenfield/vicrec/src/restore.rs`,
-  `greenfield/tools/policy/toggles.txt`; `docs/learnings/replay-and-capture.md`.
+### Event stream and replay tool
+- **Goal:** one definition of the event stream shared by both sides; decode once only if a measurement shows the
+  cost. Drop vk-replay's library modes, and make its containers path a required argument (the default path is
+  hard-coded).
+- **Start:** `greenfield/vicrec/`, `greenfield/vkback/src/bin/vk-replay.rs`.
 
 ### Texture writes without page guards
 - **Goal:** detect title writes to textures without page guards (1.5-4.6 ms a frame of refresh work, and a race),

@@ -17,7 +17,10 @@ mod blend;
 mod line;
 mod overlay;
 mod scale;
-mod shot;
+pub(crate) mod shot;
+#[cfg(windows)]
+mod win32;
+#[cfg(unix)]
 mod xcb;
 
 /// What a present shows: the title's frame (with the compile line over it for a moment after a
@@ -126,14 +129,20 @@ impl From<String> for ShowError {
 }
 
 struct Presenter {
+    #[cfg(unix)]
     x: &'static xcb::Xcb,
+    #[cfg(unix)]
     conn: *mut xcb::Conn,
-    /// The game window (Wine's whole window) and our child in it.
+    /// The game window (Wine's whole X window on Linux, or native Win32 HWND on Windows).
     parent: u64,
+    #[cfg(unix)]
     child: u32,
+    #[cfg(windows)]
+    win: win32::Win32,
     /// False while the game window is unmapped (minimised): frames are not shown then.
     mapped: bool,
     /// X errors on our connection, by (major request, error code): each kind logged once.
+    #[cfg(unix)]
     x_errors: std::collections::HashMap<(u8, u8), u64>,
     surface_fn: ash::khr::surface::Instance,
     swap_fn: ash::khr::swapchain::Device,
@@ -202,34 +211,52 @@ pub fn count_left(req: &std::path::Path) -> Option<u32> {
 
 impl Presenter {
     fn new(d: &Dev, parent: u64, log: &mut dyn FnMut(&str)) -> Result<Presenter, String> {
-        let x = xcb::Xcb::load()?;
-        let parent32 = u32::try_from(parent).map_err(|_| format!("{parent:#x} is no X window id"))?;
-        unsafe {
-            // DISPLAY is Wine's own (the process's environment): the same server as the window.
-            let conn = (x.connect)(std::ptr::null(), std::ptr::null_mut());
-            if (x.has_error)(conn) != 0 {
-                (x.disconnect)(conn);
-                return Err("xcb_connect failed (DISPLAY?)".into());
-            }
-            let (w, h) = match x.size(conn, parent32) {
-                Ok(s) => s,
-                Err(code) => {
+        #[cfg(unix)]
+        let (x, conn, child, w, h) = {
+            let x = xcb::Xcb::load()?;
+            let parent32 = u32::try_from(parent).map_err(|_| format!("{parent:#x} is no X window id"))?;
+            unsafe {
+                // DISPLAY is Wine's own (the process's environment): the same server as the window.
+                let conn = (x.connect)(std::ptr::null(), std::ptr::null_mut());
+                if (x.has_error)(conn) != 0 {
                     (x.disconnect)(conn);
-                    return Err(format!("the game window cannot be read (X error {code})"));
+                    return Err("xcb_connect failed (DISPLAY?)".into());
                 }
-            };
-            // Size changes and unmaps (minimise) of the game window come to us as events.
-            x.watch(conn, parent32);
-            let child = x.child(conn, parent32, w, h);
-            (x.map_window)(conn, child);
-            (x.flush)(conn);
-            log(&format!("vkback live: presenting into the game window {parent:#x} ({w}x{h}) through our child window {child:#x}"));
+                let (w, h) = match x.size(conn, parent32) {
+                    Ok(s) => s,
+                    Err(code) => {
+                        (x.disconnect)(conn);
+                        return Err(format!("the game window cannot be read (X error {code})"));
+                    }
+                };
+                // Size changes and unmaps (minimise) of the game window come to us as events.
+                x.watch(conn, parent32);
+                let child = x.child(conn, parent32, w, h);
+                (x.map_window)(conn, child);
+                (x.flush)(conn);
+                log(&format!("vkback live: presenting into the game window {parent:#x} ({w}x{h}) through our child window {child:#x}"));
+                (x, conn, child, w, h)
+            }
+        };
+        #[cfg(windows)]
+        let (win, w, h) = {
+            let (win, w, h) = win32::Win32::open(parent)?;
+            log(&format!("vkback live: presenting into Win32 HWND {parent:#x} ({w}x{h})"));
+            (win, w, h)
+        };
+        unsafe {
             let mut p = Presenter {
+                #[cfg(unix)]
                 x,
+                #[cfg(unix)]
                 conn,
                 parent,
+                #[cfg(unix)]
                 child,
+                #[cfg(windows)]
+                win,
                 mapped: true,
+                #[cfg(unix)]
                 x_errors: Default::default(),
                 surface_fn: ash::khr::surface::Instance::new(&d.entry, &d.instance),
                 swap_fn: ash::khr::swapchain::Device::new(&d.instance, &d.dev),
@@ -267,10 +294,17 @@ impl Presenter {
                 pending: None,
             };
             // From here on Drop frees what was made.
-            let xs = ash::khr::xcb_surface::Instance::new(&d.entry, &d.instance);
-            p.surface = xs
-                .create_xcb_surface(&vk::XcbSurfaceCreateInfoKHR::default().connection(conn.cast()).window(child), None)
-                .map_err(|e| format!("xcb surface: {e}"))?;
+            #[cfg(unix)]
+            {
+                let xs = ash::khr::xcb_surface::Instance::new(&d.entry, &d.instance);
+                p.surface = xs
+                    .create_xcb_surface(&vk::XcbSurfaceCreateInfoKHR::default().connection(conn.cast()).window(child), None)
+                    .map_err(|e| format!("xcb surface: {e}"))?;
+            }
+            #[cfg(windows)]
+            {
+                p.surface = p.win.create_surface(d)?;
+            }
             if !p.surface_fn.get_physical_device_surface_support(d.phys, d.family, p.surface).unwrap_or(false) {
                 return Err("queue family cannot present to the surface".into());
             }
@@ -316,6 +350,10 @@ impl Presenter {
             // Never let the window pace the title's work.
             let mode = [vk::PresentModeKHR::IMMEDIATE, vk::PresentModeKHR::MAILBOX].into_iter().find(|m| modes.contains(m)).unwrap_or(vk::PresentModeKHR::FIFO);
             let old = self.swapchain;
+            let mut usage = vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::COLOR_ATTACHMENT;
+            if caps.supported_usage_flags.contains(vk::ImageUsageFlags::TRANSFER_SRC) {
+                usage |= vk::ImageUsageFlags::TRANSFER_SRC;
+            }
             let ci = vk::SwapchainCreateInfoKHR::default()
                 .surface(self.surface)
                 .min_image_count(caps.min_image_count.max(2).min(if caps.max_image_count == 0 { 8 } else { caps.max_image_count }))
@@ -323,7 +361,7 @@ impl Presenter {
                 .image_color_space(f.color_space)
                 .image_extent(extent)
                 .image_array_layers(1)
-                .image_usage(vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::COLOR_ATTACHMENT)
+                .image_usage(usage)
                 .pre_transform(caps.current_transform)
                 .composite_alpha(vk::CompositeAlphaFlagsKHR::OPAQUE)
                 .present_mode(mode)
@@ -556,32 +594,52 @@ impl Presenter {
         Ok(())
     }
 
-    /// The game window's events since the last frame: our child follows its size, a minimise
+    /// The game window's events since the last frame: our swapchain follows its size, a minimise
     /// stops showing, a destroy ends the presenter.
     fn follow(&mut self, d: &Dev, log: &mut dyn FnMut(&str)) -> Result<(), ShowError> {
-        let seen = xcb::drain(self.x, self.conn, self.parent as u32);
-        for e in seen.errors {
-            let n = self.x_errors.entry(e).or_default();
-            *n += 1;
-            if *n == 1 {
-                log(&format!("vkback live: X error {} on request {} of our window connection (each kind logged once)", e.1, e.0));
+        #[cfg(unix)]
+        {
+            let seen = xcb::drain(self.x, self.conn, self.parent as u32);
+            for e in seen.errors {
+                let n = self.x_errors.entry(e).or_default();
+                *n += 1;
+                if *n == 1 {
+                    log(&format!("vkback live: X error {} on request {} of our window connection (each kind logged once)", e.1, e.0));
+                }
+            }
+            if seen.destroyed {
+                return Err(Gone);
+            }
+            if let Some(m) = seen.mapped {
+                self.mapped = m;
+            }
+            if let Some((w, h)) = seen.size
+                && (w, h) != (self.extent.width, self.extent.height)
+            {
+                self.x.resize(self.conn, self.child, w, h);
+                // The size must be the server's before the surface's extent is asked for (Mesa asks on
+                // the same connection, so a round trip after the request is enough).
+                let _ = self.x.size(self.conn, self.child);
+                self.recreate(d)?;
+                log(&format!("vkback live: the game window is now {w}x{h}; swapchain made again"));
             }
         }
-        if seen.destroyed {
-            return Err(Gone);
-        }
-        if let Some(m) = seen.mapped {
-            self.mapped = m;
-        }
-        if let Some((w, h)) = seen.size
-            && (w, h) != (self.extent.width, self.extent.height)
+        #[cfg(windows)]
         {
-            self.x.resize(self.conn, self.child, w, h);
-            // The size must be the server's before the surface's extent is asked for (Mesa asks on
-            // the same connection, so a round trip after the request is enough).
-            let _ = self.x.size(self.conn, self.child);
-            self.recreate(d)?;
-            log(&format!("vkback live: the game window is now {w}x{h}; swapchain made again"));
+            let seen = self.win.poll();
+            if seen.destroyed {
+                return Err(Gone);
+            }
+            if let Some(m) = seen.mapped {
+                self.mapped = m;
+            }
+            if let Some((w, h)) = seen.size
+                && (w, h) != (self.extent.width, self.extent.height)
+            {
+                self.extent = vk::Extent2D { width: w, height: h };
+                self.recreate(d)?;
+                log(&format!("vkback live: the game window is now {w}x{h}; swapchain made again"));
+            }
         }
         Ok(())
     }
@@ -853,10 +911,13 @@ impl Drop for Presenter {
                 self.dev.destroy_buffer(b.buf, None);
                 self.dev.free_memory(b.mem, None);
             }
-            // Gone already if the game window was destroyed (an error event nobody reads then).
-            (self.x.destroy_window)(self.conn, self.child);
-            (self.x.flush)(self.conn);
-            (self.x.disconnect)(self.conn);
+            #[cfg(unix)]
+            {
+                // Gone already if the game window was destroyed (an error event nobody reads then).
+                (self.x.destroy_window)(self.conn, self.child);
+                (self.x.flush)(self.conn);
+                (self.x.disconnect)(self.conn);
+            }
         }
     }
 }

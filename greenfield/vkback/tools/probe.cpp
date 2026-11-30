@@ -3,7 +3,9 @@
 // usage: dxil-probe in.dxil out.spv --user-dwords N --root c:SLOT,s:SLOT,u:SLOT,... [--vkmm] [--ssbo-roots]
 #include "dxil_spirv_c.h"
 #include <cstdint>
+#ifndef _WIN32
 #include <unistd.h>
+#endif
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -130,10 +132,17 @@ static std::string esc(const std::string &s) {
 int main(int argc, char **argv) {
 	if (argc < 3) return 2;
 	Ctx ctx; unsigned user_dwords = 0; bool vkmm = false, legacy_coh = false;
+#ifdef _WIN32
+	unsigned sg_min = 32, sg_max = 32;
+#else
+	unsigned sg_min = 32, sg_max = 64;
+#endif
 	for (int i = 3; i < argc; i++) {
 		if (!strcmp(argv[i], "--user-dwords") && i + 1 < argc) user_dwords = atoi(argv[++i]);
 		else if (!strcmp(argv[i], "--vkmm")) vkmm = true;
 		else if (!strcmp(argv[i], "--push-base") && i + 1 < argc) ctx.push_base = atoi(argv[++i]);
+		else if (!strcmp(argv[i], "--subgroup-min") && i + 1 < argc) sg_min = atoi(argv[++i]);
+		else if (!strcmp(argv[i], "--subgroup-max") && i + 1 < argc) sg_max = atoi(argv[++i]);
 		else if (!strcmp(argv[i], "--legacy-coherent")) legacy_coh = true;
 		else if (!strcmp(argv[i], "--root") && i + 1 < argc) {
 			std::string s = argv[++i]; size_t p = 0;
@@ -172,7 +181,9 @@ int main(int argc, char **argv) {
 		OPT(dxil_spv_option_typed_uav_read_without_format, {DXIL_SPV_OPTION_TYPED_UAV_READ_WITHOUT_FORMAT}, DXIL_SPV_TRUE);
 		OPT(dxil_spv_option_scalar_block_layout, {DXIL_SPV_OPTION_SCALAR_BLOCK_LAYOUT}, DXIL_SPV_TRUE, DXIL_SPV_TRUE);
 		OPT(dxil_spv_option_barycentric_khr, {DXIL_SPV_OPTION_BARYCENTRIC_KHR}, DXIL_SPV_TRUE);
-		OPT(dxil_spv_option_subgroup_properties, {DXIL_SPV_OPTION_SUBGROUP_PROPERTIES}, 32, 64);
+		if (sg_min == 0) sg_min = 32;
+		if (sg_max < sg_min) sg_max = sg_min;
+		OPT(dxil_spv_option_subgroup_properties, {DXIL_SPV_OPTION_SUBGROUP_PROPERTIES}, sg_min, sg_max);
 		OPT(dxil_spv_option_compute_shader_derivatives, {DXIL_SPV_OPTION_COMPUTE_SHADER_DERIVATIVES}, DXIL_SPV_FALSE, DXIL_SPV_TRUE);
 		OPT(dxil_spv_option_denorm_preserve_support, {DXIL_SPV_OPTION_DENORM_PRESERVE_SUPPORT}, DXIL_SPV_TRUE, DXIL_SPV_TRUE);
 		OPT(dxil_spv_option_quad_control_reconvergence, {DXIL_SPV_OPTION_QUAD_CONTROL_RECONVERGENCE}, DXIL_SPV_TRUE, DXIL_SPV_TRUE, DXIL_SPV_FALSE);
@@ -206,5 +217,9 @@ int main(int argc, char **argv) {
 	for (auto &kv : ctx.res) { printf("%s\"%s\":%d", first ? "" : ",", kv.first.c_str(), kv.second); first = false; }
 	printf("}}\n");
 	fflush(stdout);
+#ifdef _WIN32
+	_Exit(0); // skip static teardown of the library
+#else
 	_exit(0); // skip static teardown of the library
+#endif
 }

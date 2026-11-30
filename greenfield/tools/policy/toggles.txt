@@ -112,7 +112,9 @@ OUT_DIR                          external  cargo: where build.rs puts the compil
 GLSLC                            path      vkback build.rs: the glslc to compile shaders/*.comp with (default glslc on PATH)
 ENABLE_VULKAN_RENDERDOC_CAPTURE  external  RenderDoc: pipeline cache off
 HOME                             external
+LOCALAPPDATA                     external  Windows local app data folder (pipeline cache, shader store)
 MESA_VK_TRACE                    external  pipeline cache off under a trace
+USERPROFILE                      external  Windows user profile fallback
 XDG_CACHE_HOME                   external
 
 # --- crates/victory-gpu

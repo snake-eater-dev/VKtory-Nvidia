@@ -29,7 +29,8 @@
 
 use crate::lockwait;
 use crate::lookup::PAGE;
-use crate::{map_fd, map_none, os_err, Block, BlockState, Error, Extent, Kind, Memory, Pool, PoolState, Prot, Result, State};
+use crate::os::{self, Backing};
+use crate::{Block, BlockState, Error, Extent, Kind, Memory, Pool, PoolState, Prot, Result, State};
 use crate::{WIN_SHIFT, WIN_SIZE};
 use std::collections::BTreeSet;
 use std::sync::atomic::Ordering::Relaxed;
@@ -106,7 +107,7 @@ impl Memory {
     fn finish_unmap(&self, removed: &[(usize, u64, bool)], c: Claim) {
         for &(a, l, cpu) in removed {
             if cpu {
-                unsafe { map_none(a, l) };
+                unsafe { os::map_none(a, l) };
             }
         }
         let mut st = self.lock_state();
@@ -138,29 +139,43 @@ impl Memory {
         if st.maps.range(..end).next_back().map(|(&s, m)| s + m.len as usize > addr).unwrap_or(false) {
             return Err(Error::Overlap);
         }
+        #[cfg(windows)]
+        let existing_host = os::is_committed_private(addr, len);
+        #[cfg(not(windows))]
+        let existing_host = false;
         let (kind_got, extents) = unsafe {
-            match self.alloc_extents(&mut st, kind, len) {
-                Ok(e) => (kind, e),
-                Err(Error::OutOfMemory(_)) if kind == Kind::Vram && self.has_kind(Kind::GttWriteCombined) => {
-                    st.stats.spills += 1;
-                    self.log(&format!("VRAM full ({} MiB held), spilling {} KiB commit at {addr:#x} to GTT write-combined",
-                        self.held[0].load(Relaxed) >> 20, len >> 10));
-                    (Kind::GttWriteCombined, self.alloc_extents(&mut st, Kind::GttWriteCombined, len)?)
+            if existing_host {
+                #[cfg(windows)]
+                {
+                    let (k, e) = self.alloc_existing_host(&mut st, kind, addr, len)?;
+                    (k, e)
                 }
-                Err(e) => return Err(e),
+                #[cfg(not(windows))]
+                unreachable!()
+            } else {
+                match self.alloc_extents(&mut st, kind, len) {
+                    Ok(e) => (kind, e),
+                    Err(Error::OutOfMemory(_)) if kind == Kind::Vram && self.has_kind(Kind::GttWriteCombined) => {
+                        st.stats.spills += 1;
+                        self.log(&format!("VRAM full ({} MiB held), spilling {} KiB commit at {addr:#x} to GTT write-combined",
+                            self.held[0].load(Relaxed) >> 20, len >> 10));
+                        (Kind::GttWriteCombined, self.alloc_extents(&mut st, Kind::GttWriteCombined, len)?)
+                    }
+                    Err(e) => return Err(e),
+                }
             }
         };
         let id = st.next_block;
         st.next_block += 1;
-        let fds: Vec<i32> = extents.iter().map(|x| st.chunks[&x.chunk].fd).collect();
+        let backings: Vec<Backing> = extents.iter().map(|x| st.chunks[&x.chunk].backing).collect();
         let claim = st.claim(vec![(addr, end)], extents.iter().map(|x| x.chunk).collect());
         drop(held);
         drop(st);
 
         let mut mapped = 0;
         let mut res = Ok(());
-        for (x, &fd) in extents.iter().zip(&fds) {
-            if let Err(e) = unsafe { map_fd(fd, x.chunk_off, x.len, addr + x.block_off as usize, prot.bits()) } {
+        for (x, &backing) in extents.iter().zip(&backings) {
+            if let Err(e) = unsafe { backing.map_at(x.chunk_off, x.len, addr + x.block_off as usize, prot) } {
                 res = Err(e);
                 break;
             }
@@ -168,7 +183,7 @@ impl Memory {
         }
         if res.is_err() {
             for x in extents.iter().take(mapped) {
-                unsafe { map_none(addr + x.block_off as usize, x.len) };
+                unsafe { os::map_none(addr + x.block_off as usize, x.len) };
             }
         }
 
@@ -197,14 +212,14 @@ impl Memory {
         Ok(Block { id, kind: kind_got, requested, addr, len, extents: out })
     }
 
-    /// Step 2 and 3 of the mapping operations: mmap each piece `(dst, len, chunk, chunk_off, fd)`
+    /// Step 2 and 3 of the mapping operations: map each piece `(dst, len, chunk, chunk_off, backing)`
     /// read-write (`cpu`; a GPU-only view maps nothing), then enter the ones mapped (in order, up to the
     /// first failure) and drop the claim.
-    fn map_pieces(&self, block: u64, pieces: &[(usize, u64, u32, u64, i32)], claim: Claim, pool: bool, cpu: bool) -> Result<()> {
+    fn map_pieces(&self, block: u64, pieces: &[(usize, u64, u32, u64, Backing)], claim: Claim, pool: bool, cpu: bool) -> Result<()> {
         let mut res = Ok(());
         let mut mapped = if cpu { 0 } else { pieces.len() };
-        for &(dst, len, _, chunk_off, fd) in pieces.iter().take_while(|_| cpu) {
-            if let Err(e) = unsafe { map_fd(fd, chunk_off, len, dst, libc::PROT_READ | libc::PROT_WRITE) } {
+        for &(dst, len, _, chunk_off, backing) in pieces.iter().take_while(|_| cpu) {
+            if let Err(e) = unsafe { backing.map_at(chunk_off, len, dst, Prot::ReadWrite) } {
                 res = Err(e);
                 break;
             }
@@ -245,7 +260,7 @@ impl Memory {
             if lo >= hi {
                 continue;
             }
-            pieces.push((at + (lo - offset) as usize, hi - lo, x.chunk, x.chunk_off + (lo - x.block_off), st.chunks[&x.chunk].fd));
+            pieces.push((at + (lo - offset) as usize, hi - lo, x.chunk, x.chunk_off + (lo - x.block_off), st.chunks[&x.chunk].backing));
         }
         let claim = st.claim(vec![(at, at + len as usize)], pieces.iter().map(|p| p.2).collect());
         drop(held);
@@ -328,9 +343,8 @@ impl Memory {
         drop(st);
         let mut res = Ok(());
         for (a, b) in parts {
-            let _t = crate::span!("sys mprotect");
-            if unsafe { libc::mprotect(a as *mut _, b - a, prot.bits()) } != 0 {
-                res = Err(os_err());
+            if let Err(e) = unsafe { os::protect(a, b - a, prot) } {
+                res = Err(e);
                 break;
             }
         }
@@ -354,19 +368,9 @@ impl Memory {
             };
             let n = (out.len() - done).min(ms + m.len as usize - a);
             let off = m.chunk_off + (a - ms) as u64;
-            let (base, pre) = (off / PAGE * PAGE, (off % PAGE) as usize);
-            let fd = st.chunks[&m.chunk].fd;
-            let _t = crate::span!("sys read_backing");
-            // SAFETY: a fresh read-only mapping of our own chunk, unmapped below.
-            let p = unsafe { libc::mmap(std::ptr::null_mut(), n + pre, libc::PROT_READ, libc::MAP_SHARED, fd, base as libc::off_t) };
-            if p == libc::MAP_FAILED {
-                return Err(os_err());
-            }
-            // SAFETY: `n` bytes from `pre` on lie in the mapping just made.
-            unsafe {
-                std::ptr::copy_nonoverlapping((p as *const u8).add(pre), out.as_mut_ptr().add(done), n);
-                libc::munmap(p, n + pre);
-            }
+            let backing = st.chunks[&m.chunk].backing;
+            // SAFETY: reads `n` bytes from our own chunk backing.
+            unsafe { backing.read_at(off, &mut out[done..done + n]) }?;
             done += n;
         }
         Ok(())
@@ -465,7 +469,7 @@ impl Memory {
                 let idx = (lo / cs) as usize;
                 let hi = (offset + len).min((idx as u64 + 1) * cs);
                 let chunk = st.pools[&pool.0].backing[idx].expect("pool chunk backed above").0;
-                pieces.push((at + (lo - offset) as usize, hi - lo, chunk, lo - idx as u64 * cs, st.chunks[&chunk].fd));
+                pieces.push((at + (lo - offset) as usize, hi - lo, chunk, lo - idx as u64 * cs, st.chunks[&chunk].backing));
                 lo = hi;
             }
             let claim = st.claim(vec![(at, at + len as usize)], pieces.iter().map(|p| p.2).collect());

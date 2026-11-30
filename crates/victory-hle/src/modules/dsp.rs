@@ -18,7 +18,11 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::ffi::c_void;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, Once};
+
+static DSP_SILENCED_CMDS: AtomicU64 = AtomicU64::new(0);
+static DSP_WARN_ONCE: Once = Once::new();
 
 use super::xasync::E_INVALIDARG;
 use super::xgameruntime::{HRESULT, S_OK};
@@ -59,8 +63,10 @@ pub struct Status {
 
 pub struct Stream {
     dsp: *mut Dsp,
+    kind: u32,
     frames: u32,
     channels: u32,
+    ir_floats: u32,
     status: Box<Status>,
 }
 
@@ -166,8 +172,10 @@ pub extern "system" fn XDspActivate(
     }
     let new = Box::new(Stream {
         dsp,
+        kind: desc.kind,
         frames: desc.frames,
         channels: desc.channels,
+        ir_floats: desc.ir_floats,
         status: Box::new(Status {
             submitted: 0,
             completed: 0,
@@ -206,6 +214,16 @@ pub extern "system" fn XDspSubmitCommand(
     }
     // SAFETY: a stream from `XDspActivate`, the title's command.
     let (stream, command) = unsafe { (&mut *stream, &*command) };
+    DSP_SILENCED_CMDS.fetch_add(1, Ordering::Relaxed);
+    DSP_WARN_ONCE.call_once(|| {
+        tracing::warn!(
+            kind = stream.kind,
+            frames = stream.frames,
+            channels = stream.channels,
+            ir_floats = stream.ir_floats,
+            "audio DSP: hardware reverb/convolution transform not implemented; outputting silence (reverb returns are dry)"
+        );
+    });
     if !command.output.is_null() {
         let samples = (stream.frames * stream.channels) as usize;
         // SAFETY: the title's output buffer holds one block of the stream.

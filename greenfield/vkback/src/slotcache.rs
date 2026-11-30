@@ -31,6 +31,18 @@ unsafe impl<T: Copy + Default + PartialEq + Send> Send for Paged<T> {}
 /// The slot cache: the words each slot last resolved to a view with.
 pub type SlotCache = Paged<[u32; 3]>;
 
+/// Cached unresolved (non-view) slot: its 3 raw words and the `ViewTable` generation when it
+/// failed to resolve (`table_gen == 0` is empty). Any view-table update bumps `table_gen`,
+/// invalidating every cached miss in O(1) without scanning pages (ROADMAP: cache "not a view"
+/// index slots).
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub struct MissSlot {
+    pub words: [u32; 3],
+    pub epoch: u64,
+}
+
+pub type MissCache = Paged<MissSlot>;
+
 impl<T: Copy + Default + PartialEq> Paged<T> {
     #[inline]
     fn page(&mut self, page: u64, make: bool) -> Option<&mut [T; PER_PAGE]> {
@@ -144,5 +156,21 @@ mod bits_tests {
         assert!(!b.remove(5));
         assert!(b.remove((1 << 21) - 1));
         assert!(!b.remove(1 << 21));
+    }
+
+    #[test]
+    fn miss_cache_invalidates_on_word_change_or_table_gen_bump() {
+        use super::{MissCache, MissSlot};
+        let mut mc = MissCache::default();
+        let addr = 0x1_0000_0040;
+        let w1 = [0x11, 0x22, 0x33];
+        let w2 = [0x11, 0x22, 0x34];
+        assert!(!mc.holds(addr, MissSlot { words: w1, epoch: 1 }));
+        mc.insert(addr, MissSlot { words: w1, epoch: 1 });
+        assert!(mc.holds(addr, MissSlot { words: w1, epoch: 1 }));
+        assert!(!mc.holds(addr, MissSlot { words: w2, epoch: 1 }), "changed words must miss");
+        assert!(!mc.holds(addr, MissSlot { words: w1, epoch: 2 }), "view-table gen bump must miss");
+        mc.remove(addr);
+        assert!(!mc.holds(addr, MissSlot { words: w1, epoch: 1 }));
     }
 }

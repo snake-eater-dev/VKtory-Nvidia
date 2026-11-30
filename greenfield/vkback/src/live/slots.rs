@@ -15,9 +15,11 @@ impl Live {
                 self.stale_words.insert(a, words);
                 self.slot_cache.remove(a);
             }
+            self.miss_cache.remove(a);
         }
         for a in self.be.uncache.drain(..) {
             self.slot_cache.remove(a);
+            self.miss_cache.remove(a);
         }
     }
 
@@ -79,9 +81,12 @@ impl Live {
                 }
                 continue;
             }
-            // The words this slot last resolved to a view with: nothing to resolve or write again,
-            // only the read to note (precise sync's epoch read set).
-            if self.trace.is_none() && self.slot_cache.holds(r.addr, r.words) {
+            // The words this slot last resolved to a view with (or failed to resolve at this
+            // view-table generation): nothing to resolve or write again, only the read to note.
+            if self.trace.is_none()
+                && (self.slot_cache.holds(r.addr, r.words)
+                    || self.miss_cache.holds(r.addr, crate::slotcache::MissSlot { words: r.words, epoch: self.table_gen }))
+            {
                 self.ev_counts[6] += 1;
                 self.be.slot_read_at(r.addr);
                 continue;
@@ -112,12 +117,17 @@ impl Live {
             if self.slot_cache.holds(r.addr, r.words) {
                 continue;
             }
-            // Only resolved slots are cached: a slot that did not resolve is tried again.
+            // Resolved views go into `slot_cache`; non-view slots go into `miss_cache` keyed by
+            // `(words, table_gen)` so unchanged non-view index slots skip repeated resolve/null writes
+            // until their words or the view table change. `forget_slots` removes any slot `write_view`
+            // asked to uncache/retry.
             if matches!(resolved, Resolved::View(_)) {
                 self.slot_cache.insert(r.addr, r.words);
+                self.miss_cache.remove(r.addr);
             } else {
                 (self.ev_counts[7], self.ev_counts[8]) = (self.ev_counts[7] + 1, self.ev_counts[8] + u64::from(self.be.index_slots));
                 self.slot_cache.remove(r.addr);
+                self.miss_cache.insert(r.addr, crate::slotcache::MissSlot { words: r.words, epoch: self.table_gen });
             }
             if let Resolved::View(v) = &resolved {
                 for res in v.resources() {

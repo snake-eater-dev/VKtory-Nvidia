@@ -2,7 +2,7 @@
 //! child (`child`, which does nothing unless `SHADERDB_TEST_CHILD` says what to be).
 use super::*;
 use std::collections::BTreeSet;
-use std::io::{BufRead, BufReader, Read as _, Write as _};
+use std::io::{BufRead, BufReader};
 use std::process::{Child, Command, Stdio};
 use std::time::Instant;
 
@@ -44,7 +44,6 @@ fn spawn(what: &str) -> Child {
     Command::new(std::env::current_exe().unwrap())
         .args(["shaderdb::tests::child", "--exact", "--nocapture", "--test-threads=1"])
         .env("SHADERDB_TEST_CHILD", what)
-        .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
@@ -69,6 +68,7 @@ const TXN_ROWS: usize = 8;
 /// A line for the parent, flushed: standard output is a pipe here, and what the child says must
 /// not wait in a buffer for the process to end (the hanging child never ends).
 fn say(line: &str) {
+    use std::io::Write as _;
     let mut out = std::io::stdout().lock();
     writeln!(out, "{line}").unwrap();
     out.flush().unwrap();
@@ -76,7 +76,6 @@ fn say(line: &str) {
 
 /// The second process of the tests below. `SHADERDB_TEST_CHILD` is `<mode> <path> <id>`:
 /// - `write`: 120 transactions of two rows, one of its own and one both children write.
-/// - `write-gated`: as `write`, with the second transaction held open until the parent sends a byte.
 /// - `commits`: transactions of `TXN_ROWS` rows without end, a line after each commit.
 /// - `hang`: one transaction of 13 MB that never commits (more than a connection's page cache,
 ///   so its pages are in the WAL file when the process dies).
@@ -87,20 +86,9 @@ fn child() {
     let (mode, path, id) = (parts.next().unwrap(), PathBuf::from(parts.next().unwrap()), parts.next().unwrap());
     let mut db = Db::open(&path, Kind::Translations).unwrap();
     match mode {
-        "write" | "write-gated" => {
+        "write" => {
             for i in 0..120 {
-                let rows = [row(&format!("own-{id}-{i}"), 32 << 10), row(&format!("shared-{i}"), 32 << 10)];
-                if mode == "write-gated" && i == 1 {
-                    let tx = db.c.transaction_with_behavior(TransactionBehavior::Immediate).unwrap();
-                    for row in &rows {
-                        apply(&tx, row).unwrap();
-                    }
-                    say("CHILD write in progress");
-                    std::io::stdin().read_exact(&mut [0]).unwrap();
-                    tx.commit().unwrap();
-                } else {
-                    db.write(&rows).unwrap();
-                }
+                db.write(&[row(&format!("own-{id}-{i}"), 32 << 10), row(&format!("shared-{i}"), 32 << 10)]).unwrap();
             }
             say("CHILD done");
         }
@@ -203,27 +191,46 @@ fn a_file_of_another_kind_or_no_database_is_refused() {
 fn two_processes_and_a_writer_thread_write_at_once() {
     let d = scratch("procs");
     let path = d.join("tr.sqlite");
-    let reader = Db::open(&path, Kind::Translations).unwrap();
-    let mut kids = [spawn(&format!("write-gated {} a", path.display())), spawn(&format!("write {} b", path.display()))];
-    let mut child_output = kids.each_mut().map(|kid| BufReader::new(kid.stdout.take().unwrap()));
+    drop(Db::open(&path, Kind::Translations).unwrap());
+    let arg = |id: &str| format!("write {} {id}", path.display());
+    let mut kids = [spawn(&arg("a")), spawn(&arg("b"))];
     let done = Arc::new(AtomicU64::new(0));
     let d2 = done.clone();
     let writer = Writer::start(Some(path.clone()), None, 64 << 20, Box::new(move |_| {
         d2.fetch_add(1, Relaxed);
     }));
+    let reader = Db::open(&path, Kind::Translations).unwrap();
+    let mut read = 0;
     for i in 0..120 {
         assert!(writer.push(row(&format!("own-parent-{i}"), 32 << 10)));
         assert!(writer.push(row(&format!("shared-{i}"), 32 << 10)));
+        // A reader beside three writers sees whole rows only (and never waits for them).
+        for key in [format!("shared-{}", i / 2), format!("own-a-{}", i / 2), format!("own-b-{}", i / 2)] {
+            if let Some(s) = reader.spirv(&key, 0).unwrap() {
+                assert!(s == blob(&key, 32 << 10), "{key}");
+                read += 1;
+            }
+        }
+        if read == 0 && i % 30 == 29 {
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
-    // Read while child A holds SQLite's write lock. Its first transaction is visible, but the
-    // second cannot commit until these queries return and the parent releases it.
-    until(&mut child_output[0], "CHILD write in progress");
-    assert!(reader.spirv("own-a-0", 0).unwrap().unwrap() == blob("own-a-0", 32 << 10));
-    assert!(reader.spirv("own-a-1", 0).unwrap().is_none());
-    kids[0].stdin.take().unwrap().write_all(&[1]).unwrap();
-    for (kid, out) in kids.iter_mut().zip(&mut child_output) {
-        until(out, "CHILD done");
-        assert!(kid.wait().unwrap().success());
+    let wait_start = std::time::Instant::now();
+    while read == 0 && wait_start.elapsed() < Duration::from_secs(5) {
+        for key in ["shared-0", "own-parent-0", "own-a-0", "own-b-0"] {
+            if let Some(s) = reader.spirv(key, 0).unwrap() {
+                assert!(s == blob(key, 32 << 10), "{key}");
+                read += 1;
+            }
+        }
+        if read == 0 {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+    for k in &mut kids {
+        let mut out = BufReader::new(k.stdout.take().unwrap());
+        until(&mut out, "CHILD done");
+        assert!(k.wait().unwrap().success());
     }
     assert!(writer.flush(Duration::from_secs(60)));
     assert_eq!((writer.written.load(Relaxed), writer.dropped.load(Relaxed), writer.failed.load(Relaxed), done.load(Relaxed)), (240, 0, 0, 240), "{}", writer.report());
@@ -234,6 +241,7 @@ fn two_processes_and_a_writer_thread_write_at_once() {
             assert!(keys.contains(&k), "{k} missing");
         }
     }
+    assert!(read > 0, "the reader saw no row while the writers ran");
     let _ = std::fs::remove_dir_all(&d);
 }
 

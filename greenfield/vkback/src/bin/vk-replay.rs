@@ -1,21 +1,10 @@
-//! Offline replay of a captured frame with its shader containers.
+//! vk-replay <capture> --present N --lists 0xA,0xB [--reference 0xRES] [--out DIR] [--containers DIR]
 use frame::replay::Replayer;
 use frame::scan::Scan;
 use std::collections::HashSet;
 use std::path::PathBuf;
 use vkback::shader::Tools;
 use vkback::{Config, VulkanBackend};
-
-const USAGE: &str = concat!(
-    "Usage: vk-replay <capture> --containers DIR [--present N] [--first N]\n",
-    "                 [--lists 0xA,0xB] [--reference 0xRES,...] [--closure N]\n",
-    "                 [--dump 0xRES,...] [--out DIR]",
-);
-
-fn usage_error(message: &str) -> ! {
-    eprintln!("vk-replay: {message}\n{USAGE}");
-    std::process::exit(2);
-}
 
 fn hex(s: &str) -> u64 {
     u64::from_str_radix(s.trim_start_matches("0x"), 16).unwrap()
@@ -31,19 +20,15 @@ fn f16(h: u16) -> f32 {
 }
 
 fn main() {
-    let mut a = std::env::args().skip(1).peekable();
+    let mut a = std::env::args().skip(1);
     let (mut folder, mut present, mut lists, mut refs): (Option<PathBuf>, u32, HashSet<u64>, Vec<u64>) = (None, 3u32, HashSet::new(), vec![]);
     let mut dumps: Vec<u64> = vec![];
     let mut closure: Option<usize> = None;
     let mut first = 0u32; // 1-based first present to replay with GPU work (0: only `present`)
     let mut out = PathBuf::from("/tmp/vk-frame");
-    let mut containers = None;
+    let mut containers = PathBuf::from("/tmp/vk-frame-shaders");
     while let Some(x) = a.next() {
         match x.as_str() {
-            "-h" | "--help" => {
-                println!("{USAGE}");
-                return;
-            }
             "--first" => first = a.next().unwrap().parse().unwrap(),
             "--present" => present = a.next().unwrap().parse().unwrap(),
             "--lists" => lists = a.next().unwrap().split(',').map(hex).collect(),
@@ -51,24 +36,12 @@ fn main() {
             "--closure" => closure = Some(a.next().unwrap().parse().unwrap()),
             "--dump" => dumps = a.next().unwrap().split(',').map(hex).collect(),
             "--out" => out = PathBuf::from(a.next().unwrap()),
-            "--containers" => {
-                let path = a.next_if(|value| !value.is_empty() && !value.starts_with('-'))
-                    .unwrap_or_else(|| usage_error("--containers requires a directory path"));
-                containers = Some(PathBuf::from(path));
-            }
+            "--containers" => containers = PathBuf::from(a.next().unwrap()),
             p => folder = Some(PathBuf::from(p)),
         }
     }
-    let containers = containers.unwrap_or_else(|| usage_error("missing required --containers DIR"));
-    let folder = folder.unwrap_or_else(|| usage_error("missing capture directory"));
-    if let Err(e) = std::fs::read_dir(&containers) {
-        usage_error(&format!("cannot open shader container directory {}: {e}", containers.display()));
-    }
-    let scan = Scan::open(&folder).unwrap_or_else(|e| {
-        eprintln!("vk-replay: cannot open capture {}: {e}", folder.display());
-        std::process::exit(1);
-    });
-    let scan: &'static Scan = Box::leak(Box::new(scan));
+    let folder = folder.expect("capture folder");
+    let scan: &'static Scan = Box::leak(Box::new(Scan::open(&folder).unwrap()));
     let mut rep = Replayer::new(scan).unwrap();
     if let Some(target) = closure {
         let addr = frame::addr::AddrIndex::new(scan, rep.snapshot_ranges.clone(), present - 1);

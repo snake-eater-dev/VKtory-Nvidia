@@ -42,8 +42,14 @@ fn args() -> Result<Args, String> {
     if a.len() < 2 {
         return Err(usage.into());
     }
-    let home = std::env::var("HOME").unwrap_or_default();
-    let mut r = Args { dir: a[0].clone().into(), out: a[1].clone().into(), probe: format!("{home}/.local/share/victory/vkback/dxil-probe").into(), jobs: 6, only: None, isa: None };
+    let probe = std::env::var_os("VKB_DXIL_PROBE")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("LOCALAPPDATA").map(|d| PathBuf::from(d).join("victory").join("vkback").join(format!("dxil-probe{}", std::env::consts::EXE_SUFFIX))))
+        .unwrap_or_else(|| {
+            let home = std::env::var("HOME").unwrap_or_default();
+            PathBuf::from(home).join(".local/share/victory/vkback").join(format!("dxil-probe{}", std::env::consts::EXE_SUFFIX))
+        });
+    let mut r = Args { dir: a[0].clone().into(), out: a[1].clone().into(), probe, jobs: 6, only: None, isa: None };
     let mut i = 2;
     while i < a.len() {
         let v = a.get(i + 1).ok_or(usage)?;

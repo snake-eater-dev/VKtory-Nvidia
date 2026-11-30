@@ -1395,17 +1395,39 @@ pub fn host_settings() -> [u32; 4] {
     ]
 }
 
-/// The host vkback runs translated shaders on: waves of up to 64 lanes, RDNA's float behaviour,
-/// raw twins of the views 2^21 slots above the title's, and the null view slot below them. One
-/// definition for vkback's translate-dir and the PE side's translation of the same shaders
-/// (victory-gpu, for the descriptor slots a draw reads). These were the D3D12 host device's
-/// probed values on the RX 9070 XT (host.rs, descriptor/host.rs `probe_view_limit`) until that
-/// device went (cleanup, 2026-11-29).
-pub fn set_vkback_host() {
-    set_host_max_wave(64);
-    set_host_rdna(true);
+/// The host vkback runs translated shaders on: waves of up to `max_wave` lanes (`32` on NVIDIA,
+/// `64` on AMD RDNA), RDNA float behaviour when `is_rdna`, raw twins of the views 2^21 slots
+/// above the title's, and the null view slot below them. One definition for vkback's translate-dir
+/// and the PE side's translation of the same shaders (victory-gpu, for the descriptor slots a draw
+/// reads).
+pub fn set_vkback_host_for(max_wave: u32, is_rdna: bool) {
+    set_host_max_wave(max_wave);
+    set_host_rdna(is_rdna);
     super::shader::set_raw_views(VKBACK_RAW_VIEWS);
     super::shader::set_view_heap_limit(VKBACK_RAW_VIEWS - 1);
+}
+
+/// Configures vkback's default host shader profile: NVIDIA wave32 (`32, false`) on Windows and
+/// AMD RDNA wave64 (`64, true`) on Linux, overridable via `VICTORY_HOST_GPU=nvidia|amd`.
+/// `VICTORY_HOST_GPU` is automatically included in `VICTORY_SHADER_SWITCHES` (`build.rs`) and
+/// `host_settings()` so shader caches never mix NVIDIA and AMD translations.
+pub fn set_vkback_host() {
+    let (max_wave, is_rdna) = match std::env::var("VICTORY_HOST_GPU")
+        .ok()
+        .map(|v| v.trim().to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("amd" | "rdna" | "radv") => (64, true),
+        Some("nvidia" | "nv") => (32, false),
+        _ => {
+            if cfg!(windows) {
+                (32, false)
+            } else {
+                (64, true)
+            }
+        }
+    };
+    set_vkback_host_for(max_wave, is_rdna);
 }
 
 /// Where vkback's raw twins of the views start ([`set_vkback_host`]; vkback `RAW_TWIN`).

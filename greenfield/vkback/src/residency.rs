@@ -62,21 +62,23 @@ impl VulkanBackend {
     /// command submission fails past it. `None`: no budget known.
     pub(crate) fn over_line(&self) -> Option<(i64, i64, u64)> {
         let tm = self.tm.as_ref()?;
-        // VRAM keeps a quarter of the budget or 4 GiB free (was a tenth or 2 GiB, as GTT still does): at 14.0 of
-        // 16.3 GB the compositor could no longer pin its framebuffer (kernel -ENOMEM) and the desktop froze
-        // (manual-prison-2320, 2026-11-28). Interim until the line covers all our VRAM (queue row 5, vram-2).
         let line = |budget: u64, vram: bool| {
-            let free = if vram { (budget / 4).max(4 << 30) } else { (budget / 10).max(2 << 30) };
+            let free = if vram {
+                if budget >= (12 << 30) { (budget / 4).max(4 << 30) } else { (budget / 5).max(768 << 20) }
+            } else {
+                (budget / 10).max(2 << 30)
+            };
             budget / 100 * 100u64.saturating_sub((free * 100).div_ceil(budget.max(1))).clamp(50, 90)
         };
-        let v = tm.m.budget(umem::Kind::Vram);
+        // Device-local VRAM heap (on non-ReBAR NVIDIA GPUs `Kind::Vram` may sit on the 214 MiB BAR or host RAM).
+        let v = tm.m.device_vram_budget();
         let g = gtt_budget(tm);
         if v.heap_budget == 0 {
             return None;
         }
         // The bytes of render targets, depth and UAV textures, summed over every image at most once
         // a second (the sum per call was 1.4 % of the renderer in the world, p28). Safe to be that
-        // stale: it only shrinks the 3 GB kept for targets (a heuristic of the D3D12 path's
+        // stale: it only shrinks the reserve kept for targets (a heuristic of the D3D12 path's
         // `room`); targets made within the second shift the line by their size at most.
         let targets = match self.target_bytes.get() {
             (Some(at), b) if at.elapsed() < std::time::Duration::from_secs(1) => b,
@@ -86,7 +88,8 @@ impl VulkanBackend {
                 b
             }
         };
-        let kept = (3u64 << 30).saturating_sub(targets);
+        let reserve = if v.heap_budget >= (12 << 30) { 3u64 << 30 } else { v.heap_budget / 4 };
+        let kept = reserve.saturating_sub(targets);
         // (The free bytes of the card's blocks only: GTT blocks hold the textures spilled there, srclife.rs.)
         let arena_free = self.arena.free_where(|ty| self.device_local(ty));
         let ov = (v.heap_usage + kept).saturating_sub(arena_free) as i64 - line(v.heap_budget, true) as i64;
@@ -200,7 +203,7 @@ impl VulkanBackend {
         let (blocks, free) = self.arena.usage();
         let (empty, largest) = self.arena.empty_and_largest();
         let heaps = self.tm.as_ref().map(|t| {
-            let (v, g) = (t.m.budget(umem::Kind::Vram), residency::gtt_budget(t));
+            let (v, g) = (t.m.device_vram_budget(), residency::gtt_budget(t));
             format!("; VRAM {}/{} MB, GTT {}/{} MB (use/budget)", v.heap_usage >> 20, v.heap_budget >> 20, g.heap_usage >> 20, g.heap_budget >> 20)
         }).unwrap_or_default();
         let kept_b: u64 = self.kept_shown.values().map(|(_, i)| approx(i)).sum();

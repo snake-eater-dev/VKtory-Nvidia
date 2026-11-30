@@ -7,7 +7,7 @@
 //! t=<unix s> present <n>` line follows once a second, so a parser (<scratch>/coord/toggle-seg.py)
 //! can cut each arm into segments with exact present counts and drop the first seconds after a
 //! switch.
-use umem::switches::{Kind, Switch};
+use umem::switches::Switch;
 
 /// vkback's runtime switches (see umem/src/switches.rs for adding one).
 pub static ALL: &[&Switch] = &[&crate::tape::REC_THREADS, &crate::residency::TRIM_MS];
@@ -29,6 +29,20 @@ pub struct Toggles {
 }
 
 impl Toggles {
+    /// Whether a periodic toggle mark line is active (once a toggle file has been applied).
+    pub fn has_mark(&self) -> bool {
+        self.last_mark.is_some()
+    }
+
+    /// Writes the periodic mark line without touching the filesystem (used when `vkback-shotreq`
+    /// reports no `<base>.toggle` file present).
+    pub fn tick_mark(&mut self, present: u64, log: &mut dyn FnMut(&str)) {
+        if self.last_mark.is_some_and(|t| t.elapsed().as_secs() >= 1) {
+            log(&format!("vkback live: toggle mark t={:.3} present {present}", unix_now()));
+            self.last_mark = Some(std::time::Instant::now());
+        }
+    }
+
     /// At each present: applies `<base>.toggle` if it exists and writes the mark line once a second.
     pub fn at_present(&mut self, base: &std::path::Path, present: u64, log: &mut dyn FnMut(&str)) {
         let path = base.with_extension("toggle");
@@ -39,10 +53,7 @@ impl Toggles {
             }
             self.last_mark = Some(std::time::Instant::now());
         }
-        if self.last_mark.is_some_and(|t| t.elapsed().as_secs() >= 1) {
-            log(&format!("vkback live: toggle mark t={:.3} present {present}", unix_now()));
-            self.last_mark = Some(std::time::Instant::now());
-        }
+        self.tick_mark(present, log);
     }
 }
 

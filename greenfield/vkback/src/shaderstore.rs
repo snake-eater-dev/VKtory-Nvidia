@@ -73,7 +73,10 @@ pub fn dir() -> Option<PathBuf> {
     match std::env::var_os("VKB_SHADER_STORE") {
         Some(v) if v == "0" => None,
         Some(v) if !v.is_empty() => Some(PathBuf::from(v)),
-        _ => std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share/victory/shader-store")),
+        _ => std::env::var_os("LOCALAPPDATA")
+            .map(|d| PathBuf::from(d).join("victory").join("shader-store"))
+            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share/victory/shader-store")))
+            .or_else(|| std::env::var_os("USERPROFILE").map(|h| PathBuf::from(h).join(".local/share/victory/shader-store"))),
     }
 }
 

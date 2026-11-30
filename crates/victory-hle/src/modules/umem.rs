@@ -92,11 +92,43 @@ fn mine() -> MutexGuard<'static, BTreeMap<usize, Mine>> {
     M.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Whether title GPU memory is umem's: always under Wine (vkback renders from it; `VICTORY_UMEM=1`
-/// was set by every run and removed, cleanup 2026-11-29).
+/// Resolves the native Windows `vkback_unix.dll` path (from `VICTORY_UMEM_SO`, next to
+/// `victory.exe`, or `%LOCALAPPDATA%\victory\vkback\vkback_unix.dll`).
+fn native_dll_path() -> Option<std::path::PathBuf> {
+    if let Some(v) = std::env::var_os("VICTORY_UMEM_SO") {
+        let p = std::path::PathBuf::from(v);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let beside = dir.join("vkback_unix.dll");
+            if beside.is_file() {
+                return Some(beside);
+            }
+        }
+    }
+    if let Some(la) = std::env::var_os("LOCALAPPDATA") {
+        let installed = std::path::PathBuf::from(la).join("victory").join("vkback").join("vkback_unix.dll");
+        if installed.is_file() {
+            return Some(installed);
+        }
+    }
+    let local = std::path::PathBuf::from("vkback_unix.dll");
+    local.is_file().then_some(local)
+}
+
+/// Whether title GPU memory is umem's: under Wine, or on native Windows whenever `vkback_unix.dll`
+/// is present (explicit `VICTORY_UMEM_SO`, beside `victory.exe`, or installed under `%LOCALAPPDATA%`).
 pub(crate) fn enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(super::xmem::on_wine)
+    *ON.get_or_init(|| {
+        if std::env::var_os("VICTORY_UMEM").is_some_and(|v| v == "0") {
+            return false;
+        }
+        super::xmem::on_wine() || native_dll_path().is_some()
+    })
 }
 
 
@@ -130,51 +162,67 @@ fn client() -> Option<&'static Client> {
 const TITLE_VRAM_MAX: u64 = 3584 * MIB;
 
 fn load() -> Option<Client> {
-    use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
+    use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress, LoadLibraryW};
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
-    let so = std::env::var("VICTORY_UMEM_SO").unwrap_or_else(|_| "/tmp/libumem_unix.so".into());
-    // "/a/b.so" -> "\??\Z:\a\b.so"
-    let name: Vec<u16> = format!("\\??\\Z:{}", so.replace('/', "\\")).encode_utf16().collect();
-    let us = UnicodeString { length: (name.len() * 2) as u16, max: (name.len() * 2) as u16, buffer: name.as_ptr() };
-    // SAFETY: lookups in ntdll; the query fills 16 bytes.
-    unsafe {
-        let ntdll = GetModuleHandleA(c"ntdll.dll".as_ptr().cast());
-        let var = GetProcAddress(ntdll, c"__wine_unix_call_dispatcher".as_ptr().cast());
-        let Some(var) = var else {
-            tracing::warn!("umem: ntdll has no __wine_unix_call_dispatcher");
-            return None;
-        };
-        let dispatch: u64 = *(var as *const u64);
-        let mut res = [0u64; 2];
-        let st = NtQueryVirtualMemory(GetCurrentProcess() as *mut c_void, (&raw const us).cast(), 1002, res.as_mut_ptr().cast(), 16, std::ptr::null_mut());
-        if st != 0 {
-            tracing::warn!(status = format_args!("{st:#x}"), %so, "umem: the unix library did not load");
-            return None;
+    let (label, dispatch_fn, funcs) = if super::xmem::on_wine() {
+        let so = std::env::var("VICTORY_UMEM_SO").unwrap_or_else(|_| "/tmp/libumem_unix.so".into());
+        // "/a/b.so" -> "\??\Z:\a\b.so"
+        let name: Vec<u16> = format!("\\??\\Z:{}", so.replace('/', "\\")).encode_utf16().collect();
+        let us = UnicodeString { length: (name.len() * 2) as u16, max: (name.len() * 2) as u16, buffer: name.as_ptr() };
+        // SAFETY: lookups in ntdll; the query fills 16 bytes.
+        unsafe {
+            let ntdll = GetModuleHandleA(c"ntdll.dll".as_ptr().cast());
+            let var = GetProcAddress(ntdll, c"__wine_unix_call_dispatcher".as_ptr().cast());
+            let Some(var) = var else {
+                tracing::warn!("umem: ntdll has no __wine_unix_call_dispatcher");
+                return None;
+            };
+            let dispatch: u64 = *(var as *const u64);
+            let mut res = [0u64; 2];
+            let st = NtQueryVirtualMemory(GetCurrentProcess() as *mut c_void, (&raw const us).cast(), 1002, res.as_mut_ptr().cast(), 16, std::ptr::null_mut());
+            if st != 0 {
+                tracing::warn!(status = format_args!("{st:#x}"), %so, "umem: the unix library did not load");
+                return None;
+            }
+            (so, std::mem::transmute::<u64, unsafe extern "system" fn(u64, u32, *mut c_void) -> i32>(dispatch), res[1])
         }
-        let c = Client {
-            dispatch: std::mem::transmute::<u64, unsafe extern "system" fn(u64, u32, *mut c_void) -> i32>(dispatch),
-            funcs: res[1],
-            // The limits every run set (`VICTORY_UMEM_MAX_ALLOC_MB` / `_MAX_TOTAL_MB`, removed).
-            max_alloc: 8192 * MIB,
-            max_total: 16384 * MIB,
-        };
-        let mut init = Call::default();
-        // umem binds every title byte into sparse windows at `title address + bias` (its only mode since flatimpl;
-        // umem `BIAS_REQUEST`), so a range of title addresses is one GPU range whatever buffer objects back it, and
-        // shaders read title memory by address through the title window. Without it a buffer view over two buffer
-        // objects was cut where the first ends (vk39: 1.26M views over 4 MiB cut); it cost nothing (vk51 16.3 fps
-        // against vk34 16.0 fps, geometry.md, round 4).
-        init.a[1] = TITLE_VRAM_MAX;
-        let st = victory_gpu::unixgate::dispatch(c.dispatch, c.funcs, OP_INIT, (&raw mut init).cast());
-        if st != 0 || init.ret != 0 {
-            tracing::warn!(status = st, ret = init.ret, error = %last_error(&c), "umem: init failed");
-            return None;
+    } else {
+        use std::os::windows::ffi::OsStrExt;
+        let dll = native_dll_path()?;
+        let wide: Vec<u16> = dll.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+        // SAFETY: NUL-terminated UTF-16 path; DLL stays loaded for process lifetime.
+        unsafe {
+            let h = LoadLibraryW(wide.as_ptr());
+            if h.is_null() {
+                tracing::warn!(path = %dll.display(), error = %std::io::Error::last_os_error(), "umem: LoadLibraryW failed for vkback_unix.dll");
+                return None;
+            }
+            let Some(sym) = GetProcAddress(h, c"vktory_dispatch".as_ptr().cast()) else {
+                tracing::warn!(path = %dll.display(), "umem: vkback_unix.dll does not export vktory_dispatch");
+                return None;
+            };
+            let dispatch: unsafe extern "system" fn(u64, u32, *mut c_void) -> i32 = std::mem::transmute(sym);
+            (dll.display().to_string(), dispatch, 0u64)
         }
-        tracing::info!(%so, capture_replay = init.o[1], device_bias = %format!("{:#x}", init.o[0]), "umem: on (title GPU memory placed by umem by its attributes, VRAM title memory at most {} MiB)", TITLE_VRAM_MAX / MIB);
-        std::thread::Builder::new().name("umem-summary".into()).spawn(summary).ok();
-        super::cpuprobe::start();
-        Some(c)
+    };
+    let c = Client {
+        dispatch: dispatch_fn,
+        funcs,
+        // The limits every run set (`VICTORY_UMEM_MAX_ALLOC_MB` / `_MAX_TOTAL_MB`, removed).
+        max_alloc: 8192 * MIB,
+        max_total: 16384 * MIB,
+    };
+    let mut init = Call::default();
+    init.a[1] = TITLE_VRAM_MAX;
+    let st = unsafe { victory_gpu::unixgate::dispatch(c.dispatch, c.funcs, OP_INIT, (&raw mut init).cast()) };
+    if st != 0 || init.ret != 0 {
+        tracing::warn!(status = st, ret = init.ret, error = %last_error(&c), "umem: init failed");
+        return None;
     }
+    tracing::info!(backend = %label, capture_replay = init.o[1], device_bias = %format!("{:#x}", init.o[0]), "umem: on (title GPU memory placed by umem by its attributes, VRAM title memory at most {} MiB)", TITLE_VRAM_MAX / MIB);
+    std::thread::Builder::new().name("umem-summary".into()).spawn(summary).ok();
+    super::cpuprobe::start();
+    Some(c)
 }
 
 /// The checked entry point for CPU reads of title memory by our own code (HLE): false when part
@@ -456,12 +504,14 @@ fn create_pool(c: &Client) -> Option<PagePool> {
 }
 
 /// Address space of ours for the pool's window, above the title's 40 bits where the host allows.
+/// Uses `MEM_RESERVE_PLACEHOLDER` on native Windows so `umem` can map section views via `MapViewOfFile3`.
 fn reserve_window(len: usize) -> Option<usize> {
     use windows_sys::Win32::System::Memory::{
-        MEM_ADDRESS_REQUIREMENTS, MEM_EXTENDED_PARAMETER, MEM_RESERVE, MemExtendedParameterAddressRequirements,
-        PAGE_NOACCESS, VirtualAlloc, VirtualAlloc2,
+        MEM_ADDRESS_REQUIREMENTS, MEM_EXTENDED_PARAMETER, MEM_RESERVE, MEM_RESERVE_PLACEHOLDER,
+        MemExtendedParameterAddressRequirements, PAGE_NOACCESS, VirtualAlloc, VirtualAlloc2,
     };
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    let flags = if super::xmem::on_wine() { MEM_RESERVE } else { MEM_RESERVE | MEM_RESERVE_PLACEHOLDER };
     let mut requirements = MEM_ADDRESS_REQUIREMENTS {
         LowestStartingAddress: (1usize << 41) as *mut c_void,
         HighestEndingAddress: 0x7fef_ffff_ffff_usize as *mut c_void,
@@ -472,12 +522,16 @@ fn reserve_window(len: usize) -> Option<usize> {
     parameter.Anonymous2.Pointer = (&raw mut requirements).cast();
     // SAFETY: a plain reservation; the parameter outlives the call.
     let mut at =
-        unsafe { VirtualAlloc2(GetCurrentProcess(), std::ptr::null(), len, MEM_RESERVE, PAGE_NOACCESS, &mut parameter, 1) }
+        unsafe { VirtualAlloc2(GetCurrentProcess(), std::ptr::null(), len, flags, PAGE_NOACCESS, &mut parameter, 1) }
             as usize;
     if at == 0 {
         tracing::info!(error = %std::io::Error::last_os_error(), "umem: the pool's window not above 2^41, anywhere then");
         // SAFETY: as above.
-        at = unsafe { VirtualAlloc(std::ptr::null(), len, MEM_RESERVE, PAGE_NOACCESS) } as usize;
+        at = if super::xmem::on_wine() {
+            unsafe { VirtualAlloc(std::ptr::null(), len, MEM_RESERVE, PAGE_NOACCESS) as usize }
+        } else {
+            unsafe { VirtualAlloc2(GetCurrentProcess(), std::ptr::null(), len, flags, PAGE_NOACCESS, std::ptr::null_mut(), 0) as usize }
+        };
     }
     if at == 0 {
         tracing::warn!(error = %std::io::Error::last_os_error(), "umem: no address space for the page pool's window");

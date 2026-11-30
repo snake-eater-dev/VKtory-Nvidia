@@ -68,25 +68,57 @@ impl Code {
     }
 }
 
+/// Host GPU's supported subgroup size range (`Dev::new` / `Dev::from_umem`): `(32, 32)` on NVIDIA,
+/// `(32, 64)` on RDNA. Defaults to `(32, 32)` on Windows and `(32, 64)` on Unix until a device is opened.
+static HOST_SUBGROUP_MIN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(32);
+#[cfg(windows)]
+static HOST_SUBGROUP_MAX: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(32);
+#[cfg(unix)]
+static HOST_SUBGROUP_MAX: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(64);
+
+/// Records the live Vulkan device's `(min_subgroup_size, max_subgroup_size)`.
+pub fn set_subgroup_range(min: u32, max: u32) {
+    let min = min.max(1);
+    let max = max.max(min);
+    HOST_SUBGROUP_MIN.store(min, std::sync::atomic::Ordering::Relaxed);
+    HOST_SUBGROUP_MAX.store(max, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The live Vulkan device's `(min_subgroup_size, max_subgroup_size)`.
+pub fn host_subgroup_range() -> (u32, u32) {
+    (
+        HOST_SUBGROUP_MIN.load(std::sync::atomic::Ordering::Relaxed),
+        HOST_SUBGROUP_MAX.load(std::sync::atomic::Ordering::Relaxed),
+    )
+}
+
 /// Compute stages made with 64 lanes because their cache had no wave sizes (`Translated::waves`
 /// `None`, a cache from before gpu-3), and those made with the size vkd3d-proton would pick.
 pub static WAVES_UNKNOWN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static WAVE32_STAGES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// The required subgroup size of a stage, 0 lanes = none (`None`).
-/// Mesh and task stages keep 64 lanes: RADV compiles mesh shaders as wave64 anyway
-/// (vkback-descriptors-and-hangs.md, `api_subgroup_size 64`), and the choice below was only
-/// measured for compute. Graphics stages ask for none (as before).
+/// The required subgroup size of a stage, `None` = let the driver use its fixed/default size.
+/// On fixed-subgroup hardware like NVIDIA (`min == max == 32`), omits `RequiredSubgroupSize`
+/// (requesting 64 fails validation and device creation); on RDNA (`32..=64`), keeps console sizes.
 fn stage_size(st: vk::ShaderStageFlags, waves: Option<crate::shader::Waves>) -> Option<u32> {
+    let (hmin, hmax) = host_subgroup_range();
+    stage_size_for(st, waves, hmin, hmax)
+}
+
+pub(crate) fn stage_size_for(st: vk::ShaderStageFlags, waves: Option<crate::shader::Waves>, hmin: u32, hmax: u32) -> Option<u32> {
+    if hmin == hmax {
+        if st == vk::ShaderStageFlags::COMPUTE && hmax == 32 {
+            WAVE32_STAGES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        return None;
+    }
     // AGENTS.md rule 29: a compute stage runs at the wave size the console ran it ([`console_size`]),
-    // never forced against a declaration. The A/B switch VKB_WAVES (64, vkd3d, driver) and its bisect
-    // list VKB_WAVES_ONLY were removed in the instance-node merge (2026-11-29, rule 28): their removal
-    // condition was met (the prison interior is lit at console sizes with the structure builder on).
+    // never forced against a declaration, clamped to the host GPU's supported range.
     match st {
-        vk::ShaderStageFlags::MESH_EXT | vk::ShaderStageFlags::TASK_EXT => Some(64),
+        vk::ShaderStageFlags::MESH_EXT | vk::ShaderStageFlags::TASK_EXT => Some(64u32.clamp(hmin, hmax)),
         vk::ShaderStageFlags::COMPUTE => match waves {
             Some(w) => {
-                let n = console_size(w);
+                let n = console_size(w).clamp(hmin, hmax);
                 if n == 32 {
                     WAVE32_STAGES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 }
@@ -95,7 +127,7 @@ fn stage_size(st: vk::ShaderStageFlags, waves: Option<crate::shader::Waves>) -> 
             // (counted, reported with the pipeline counts: a cache made before the wave sizes were kept)
             None => {
                 WAVES_UNKNOWN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                Some(64)
+                Some(64u32.clamp(hmin, hmax))
             }
         },
         _ => None,
@@ -204,7 +236,7 @@ pub fn make_with(dev: &ash::Device, cache: vk::PipelineCache, job: &Job, extra: 
                 }
             }
         }
-        let mut sizes: Vec<vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo> = job.stages.iter().map(|(st, c, w)| vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default().required_subgroup_size(stage_size(*st, *w).unwrap_or(0))).collect();
+        let mut sizes: Vec<vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo> = job.stages.iter().map(|(st, _, w)| vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default().required_subgroup_size(stage_size(*st, *w).unwrap_or(0))).collect();
         let mut sci = vec![];
         for (((st, _, _), m), sz) in job.stages.iter().zip(&modules).zip(sizes.iter_mut()) {
             let mut ci = vk::PipelineShaderStageCreateInfo::default().stage(*st).module(*m).name(c"main");
@@ -534,9 +566,36 @@ impl Workers {
     }
 }
 
+/// Whether process `pid` is still running (used to reap stale temp files/scratch dirs).
+pub(crate) fn pid_alive(pid: u32) -> bool {
+    #[cfg(unix)]
+    {
+        std::path::Path::new(&format!("/proc/{pid}")).exists()
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::{CloseHandle, STILL_ACTIVE};
+        use windows_sys::Win32::System::Threading::{GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+        unsafe {
+            let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if h.is_null() {
+                return false;
+            }
+            let mut code: u32 = 0;
+            let ok = GetExitCodeProcess(h, &mut code) != 0;
+            CloseHandle(h);
+            ok && code == STILL_ACTIVE as u32
+        }
+    }
+}
+
 /// Where the pipeline cache of this device is kept.
 pub fn cache_path(props: &vk::PhysicalDeviceProperties) -> Option<PathBuf> {
-    let base = std::env::var_os("XDG_CACHE_HOME").map(PathBuf::from).or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))?;
+    let base = std::env::var_os("XDG_CACHE_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("LOCALAPPDATA").map(PathBuf::from))
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))
+        .or_else(|| std::env::var_os("USERPROFILE").map(|h| PathBuf::from(h).join(".cache")))?;
     let uuid: String = props.pipeline_cache_uuid.iter().map(|b| format!("{b:02x}")).collect();
     Some(base.join("victory").join("vkback").join(format!("pipelines-{:04x}-{:04x}-{uuid}.bin", props.vendor_id, props.device_id)))
 }
@@ -550,7 +609,7 @@ fn remove_stale_temps(path: &std::path::Path) {
     for e in entries.flatten() {
         let name = e.file_name();
         let Some(pid) = name.to_str().and_then(|n| n.strip_prefix(&prefix)).and_then(|p| p.parse::<u32>().ok()) else { continue };
-        if !std::path::Path::new(&format!("/proc/{pid}")).exists() {
+        if !pid_alive(pid) {
             let _ = std::fs::remove_file(e.path());
         }
     }
@@ -627,8 +686,27 @@ pub fn save_cache(dev: &ash::Device, cache: vk::PipelineCache, path: &PathBuf) -
     }
     let tmp = path.with_extension(format!("tmp{}", std::process::id()));
     std::fs::write(&tmp, &data).map_err(|e| e.to_string())?;
-    std::fs::rename(&tmp, path).map_err(|e| e.to_string())?;
+    replace_file(&tmp, path).map_err(|e| e.to_string())?;
     Ok(data.len())
+}
+
+fn replace_file(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        std::fs::rename(from, to)
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Storage::FileSystem::{MoveFileExW, MOVEFILE_REPLACE_EXISTING};
+        let w = |p: &std::path::Path| -> Vec<u16> { p.as_os_str().encode_wide().chain(std::iter::once(0)).collect() };
+        let (a, b) = (w(from), w(to));
+        if unsafe { MoveFileExW(a.as_ptr(), b.as_ptr(), MOVEFILE_REPLACE_EXISTING) } != 0 {
+            Ok(())
+        } else {
+            Err(std::io::Error::last_os_error())
+        }
+    }
 }
 
 #[cfg(test)]
@@ -640,8 +718,19 @@ mod tests {
         p.device_id = 0x7550;
         p.pipeline_cache_uuid[0] = 0xab;
         let path = super::cache_path(&p).unwrap();
-        let s = path.to_string_lossy();
+        let s = path.to_string_lossy().replace('\\', "/");
         assert!(s.contains("victory/vkback/pipelines-1002-7550-ab00"), "{s}");
+    }
+
+    #[test]
+    fn fixed_wave32_nvidia_device_omits_required_subgroup_size() {
+        use ash::vk::ShaderStageFlags as S;
+        assert_eq!(super::stage_size_for(S::COMPUTE, None, 32, 32), None);
+        assert_eq!(super::stage_size_for(S::MESH_EXT, None, 32, 32), None);
+        assert_eq!(super::stage_size_for(S::TASK_EXT, None, 32, 32), None);
+        // RDNA (32..=64) preserves console sizes.
+        assert_eq!(super::stage_size_for(S::COMPUTE, None, 32, 64), Some(64));
+        assert_eq!(super::stage_size_for(S::MESH_EXT, None, 32, 64), Some(64));
     }
 
     #[test]
@@ -722,5 +811,105 @@ mod wave_tests {
         let line = r#"{"status":"ok","wg":[8,4,1],"wave":[32,0,0],"hwave":[0,32],"warn":"","res":{}}"#;
         assert_eq!(Waves::from_probe(line), Some(w([32, 0, 0], [0, 32])));
         assert_eq!(Waves::from_probe(r#"{"status":"fail"}"#), None);
+    }
+}
+
+#[cfg(test)]
+mod nvidia_pipeline_gpu_tests {
+    #[cfg(windows)]
+    #[test]
+    fn dxil_probe_spirv_compiles_to_live_compute_pipeline() {
+        use super::*;
+        use std::process::Command;
+
+        let local = match std::env::var("LOCALAPPDATA") {
+            Ok(v) if !v.is_empty() => PathBuf::from(v),
+            _ => return,
+        };
+        let probe = local.join("victory\\bin\\dxil-probe.exe");
+        let probe = if probe.exists() { probe } else { local.join("victory\\vkback\\dxil-probe.exe") };
+        if !probe.exists() {
+            return;
+        }
+        if Command::new("dxc.exe").arg("--version").output().is_err() {
+            return;
+        }
+
+        let dev = crate::dev::Dev::new().expect("open live Vulkan device");
+        let (hmin, hmax) = dev.subgroup_range;
+        set_subgroup_range(hmin, hmax);
+
+        let dir = std::env::temp_dir().join(format!("vkback-pipe-e2e-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let hlsl = dir.join("smoke.hlsl");
+        let dxil = dir.join("smoke.dxil");
+        let spv = dir.join("smoke.spv");
+        std::fs::write(
+            &hlsl,
+            "cbuffer UserData : register(b0, space0) { uint4 ud[4]; };\n\
+             ByteAddressBuffer TitleMem : register(t255, space1);\n\
+             globallycoherent RWByteAddressBuffer OutMem : register(u0, space1);\n\
+             [numthreads(64, 1, 1)]\n\
+             void main(uint3 tid : SV_DispatchThreadID) {\n\
+                 ByteAddressBuffer heapBuf = ResourceDescriptorHeap[ud[0].y];\n\
+                 uint v = TitleMem.Load(tid.x * 4) + heapBuf.Load(tid.x * 4);\n\
+                 OutMem.Store(tid.x * 4, WaveActiveSum(v + ud[0].x));\n\
+             }\n",
+        )
+        .unwrap();
+
+        let dxc_out = Command::new("dxc.exe")
+            .args(["-T", "cs_6_6", "-E", "main", "-Fo"])
+            .arg(&dxil)
+            .arg(&hlsl)
+            .output()
+            .expect("run dxc.exe");
+        assert!(dxc_out.status.success(), "dxc failed: {}", String::from_utf8_lossy(&dxc_out.stderr));
+
+        let pr_out = Command::new(&probe)
+            .arg(&dxil)
+            .arg(&spv)
+            .args([
+                "--user-dwords",
+                "16",
+                "--root",
+                "s:255,u:0",
+                "--vkmm",
+                "--subgroup-min",
+                &hmin.to_string(),
+                "--subgroup-max",
+                &hmax.to_string(),
+            ])
+            .output()
+            .expect("run dxil-probe.exe");
+        let pr_stdout = String::from_utf8_lossy(&pr_out.stdout);
+        assert!(pr_out.status.success(), "dxil-probe failed: {pr_stdout}");
+        assert!(pr_stdout.contains("\"status\":\"ok\""), "dxil-probe error: {pr_stdout}");
+
+        let bytes = std::fs::read(&spv).expect("read translated spirv");
+        assert!(bytes.len() >= 20 && bytes.len() % 4 == 0);
+        let words: Vec<u32> = bytes.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+        let mut check_cow = std::borrow::Cow::Borrowed(words.as_slice());
+        assert!(crate::coherent::device_scope(&mut check_cow) > 0, "expected globallycoherent access to be marked Volatile");
+
+        let layout = crate::layout::make(&dev, 4096).expect("create Layout");
+        let job = Job {
+            id: 1,
+            n: 1,
+            stages: vec![(vk::ShaderStageFlags::COMPUTE, Code::Words(words), crate::shader::Waves::from_probe(&pr_stdout))],
+            layout: layout.pipe,
+            gfx: None,
+        };
+        let pipe = make(&dev.dev, vk::PipelineCache::null(), &job).expect("create live compute VkPipeline on RTX 3070");
+        assert_ne!(pipe, vk::Pipeline::null());
+        unsafe {
+            dev.dev.destroy_pipeline(pipe, None);
+            dev.dev.destroy_pipeline_layout(layout.pipe, None);
+            for s in layout.sets {
+                dev.dev.destroy_descriptor_set_layout(s, None);
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

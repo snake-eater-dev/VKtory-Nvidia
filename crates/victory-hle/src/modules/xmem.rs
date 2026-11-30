@@ -250,7 +250,10 @@ pub extern "system" fn XMemVirtualAlloc(
 /// read-write still change it (and split the host mapping: such memory is
 /// not put in place).
 fn commit_whole() -> bool {
-    static ON: LazyLock<bool> = LazyLock::new(|| on_wine() && (super::umem::enabled() || std::env::var("VICTORY_INPLACE_COMMIT").is_ok_and(|v| v.trim() == "1")));
+    static ON: LazyLock<bool> = LazyLock::new(|| {
+        super::umem::enabled()
+            || (on_wine() && std::env::var("VICTORY_INPLACE_COMMIT").is_ok_and(|v| v.trim() == "1"))
+    });
     *ON
 }
 
@@ -2250,6 +2253,17 @@ fn show_pool(base: usize, len: usize, offset: u64) -> bool {
         victory_gpu::title_gpu_only_mapped(base, len, true);
         return true;
     }
+    if !on_wine() {
+        // Native Windows: map the umem pool section directly into the Win32 placeholder via MapViewOfFile3
+        // (no Wine private-commit overlay needed).
+        super::viewspace::shown(base, len, offset);
+        if !super::umem::pool_show(offset, len, base) {
+            tracing::warn!(address = format_args!("{base:#x}"), len, "pool pages not shown (native Windows)");
+            return false;
+        }
+        victory_gpu::title_umem_mapped(base, len, true);
+        return true;
+    }
     // SAFETY: splits the placeholder around the range (failing harmlessly
     // when the range is the whole placeholder), then replaces it; both act
     // only on placeholders.
@@ -2305,6 +2319,10 @@ fn hide(at: usize, len: usize, pool: bool) -> bool {
         victory_gpu::title_umem_mapped(at, len, false);
         super::viewspace::hidden(at, len);
         super::umem::pool_hide(at, len);
+        if !on_wine() {
+            // Native Windows: umem::pool_hide already ran UnmapViewOfFile2(MEM_PRESERVE_PLACEHOLDER).
+            return true;
+        }
         // SAFETY: a commit of ours over a placeholder; it becomes one again.
         return unsafe { VirtualFree(at as *mut c_void, len, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER) } != 0;
     }
@@ -2689,7 +2707,7 @@ mod tests {
         XMemFree(p, ALLOC_32BIT);
     }
 
-    /// umem under Wine, with the unix library in `UMEM_TEST_SO`: GPU-attribute
+    /// umem under Wine or native Windows, with the backend library in `UMEM_TEST_SO`: GPU-attribute
     /// allocations get buffer objects, CPU-only ones do not, and a release gives them back.
     #[test]
     fn umem_backs_gpu_allocations() {
@@ -2698,7 +2716,7 @@ mod tests {
         unsafe {
             std::env::set_var("VICTORY_UMEM_SO", so);
         }
-        if !on_wine() {
+        if !crate::modules::umem::enabled() {
             return;
         }
         let mut taken = Vec::new();

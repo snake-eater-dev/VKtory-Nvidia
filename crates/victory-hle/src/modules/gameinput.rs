@@ -1197,6 +1197,12 @@ mod host {
 
     impl Source for Host {
         fn pad(&mut self, slot: usize) -> Option<PadState> {
+            // Unattended scripted runs (`VICTORY_KEYS_FILE`): ignore host XInput pads so an attached
+            // physical controller cannot override or drift scripted input (ROADMAP).
+            #[cfg(feature = "diagnostics")]
+            if std::env::var_os("VICTORY_KEYS_FILE").is_some() {
+                return None;
+            }
             if self.empty_until[slot].is_some_and(|until| Instant::now() < until) {
                 return None;
             }

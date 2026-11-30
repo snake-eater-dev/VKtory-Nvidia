@@ -1,0 +1,132 @@
+#Requires -Version 5.1
+<#
+.SYNOPSIS
+    Runs the title natively on Windows using VKtory's direct Vulkan backend (NVIDIA/Windows, no Wine).
+.DESCRIPTION
+    Creates a timestamped run folder under VKTORY_RUNS with log.txt (PE/HLE side), vk.log (vkback),
+    and shot-* outputs (press F9 in the game window to capture a marker + screenshot).
+#>
+param(
+    [string]$BinDir = "",
+    [string]$TitleExe = "",
+    [int]$RunSecs = 0,
+    [switch]$NoStoreWarm,
+    [switch]$NoAutoPress
+)
+
+$ErrorActionPreference = "Stop"
+$env:Path = [System.Environment]::GetEnvironmentVariable("Path", "Machine") + ";" + [System.Environment]::GetEnvironmentVariable("Path", "User")
+
+$Root = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
+$LocalConf = Join-Path $Root "vktory.local.ps1"
+if (Test-Path $LocalConf) { . $LocalConf }
+
+$DataDir = if ($env:VKTORY_DATA) { $env:VKTORY_DATA } else { Join-Path $env:LOCALAPPDATA "victory" }
+if (-not $BinDir) { $BinDir = if ($env:VKTORY_BIN) { $env:VKTORY_BIN } else { Join-Path $DataDir "bin" } }
+$RunsDir = if ($env:VKTORY_RUNS) { $env:VKTORY_RUNS } else { Join-Path $DataDir "runs" }
+
+if (-not $TitleExe) {
+    if (-not $env:VKTORY_GAME_DIR -or -not $env:VKTORY_TITLE_EXE) {
+        throw "Set VKTORY_GAME_DIR and VKTORY_TITLE_EXE in vktory.local.ps1 (see tools/vktory.example.ps1) or pass -TitleExe"
+    }
+    $TitleExe = Join-Path $env:VKTORY_GAME_DIR $env:VKTORY_TITLE_EXE
+}
+
+$VictoryExe   = Join-Path $BinDir "victory.exe"
+$BackendDll   = Join-Path $BinDir "vkback_unix.dll"
+$TranslateDir = Join-Path $BinDir "translate-dir.exe"
+$RectGs       = Join-Path $BinDir "rect-gs.exe"
+$Probe        = if ($env:VKB_DXIL_PROBE) { $env:VKB_DXIL_PROBE }
+                elseif (Test-Path (Join-Path $BinDir "dxil-probe.exe")) { Join-Path $BinDir "dxil-probe.exe" }
+                else { Join-Path $DataDir "vkback\dxil-probe.exe" }
+
+foreach ($pair in @(
+    @($VictoryExe,   "tools/build.ps1"),
+    @($BackendDll,   "tools/build.ps1"),
+    @($TranslateDir, "tools/build.ps1"),
+    @($RectGs,       "tools/build.ps1"),
+    @($Probe,        "tools/build-dxil-probe.ps1"),
+    @($TitleExe,     "vktory.local.ps1 / -TitleExe")
+)) {
+    if (-not (Test-Path $pair[0])) { throw "Missing $($pair[0]) (see $($pair[1]))" }
+}
+
+$Stamp = Get-Date -Format "yyyyMMdd-HHmmss"
+$RunDir = Join-Path $RunsDir $Stamp
+New-Item -ItemType Directory -Force -Path $RunDir | Out-Null
+
+$CommitFile = Join-Path $BinDir "commit.txt"
+if (Test-Path $CommitFile) { Copy-Item -Force $CommitFile (Join-Path $RunDir "build.txt") }
+
+if (-not $NoStoreWarm -and $env:STORE_WARM -ne "0") {
+    $WarmLog = Join-Path $RunDir "store-warm.txt"
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    & (Join-Path $PSScriptRoot "store-warm.ps1") -BinDir $BinDir *> $WarmLog
+    $warmRc = $LASTEXITCODE
+    $ErrorActionPreference = $prevEap
+    if ($warmRc -ne 0) {
+        Write-Warning "store warm failed (see $WarmLog); shaders will translate on demand"
+    }
+}
+
+$env:VICTORY_UMEM_SO = $BackendDll
+$env:VKB_TRANSLATE_DIR = $TranslateDir
+$env:VKB_DXIL_PROBE = $Probe
+if (-not $env:VICTORY_SHADER_LOOP_LIMIT) { $env:VICTORY_SHADER_LOOP_LIMIT = "4096" }
+if (-not $env:VICTORY_HOST_GPU) { $env:VICTORY_HOST_GPU = "nvidia" }
+$env:VKB_LIVE_DIR  = Join-Path $RunDir "vk"
+$env:VKB_LIVE_LOG  = Join-Path $RunDir "vk.log"
+$env:VKB_LIVE_SHOT = Join-Path $RunDir "shot"
+$env:VKB_STATS     = "1"
+
+$KeysFile = Join-Path $RunDir "keys.txt"
+if (-not $NoAutoPress -and $env:AUTOPRESS -ne "0") {
+    Set-Content -Path $KeysFile -Value "" -Encoding ASCII
+    $env:VICTORY_KEYS_FILE = $KeysFile
+}
+
+$LogPath = Join-Path $RunDir "log.txt"
+Write-Host "Run folder: $RunDir"
+
+$Proc = Start-Process -FilePath $VictoryExe `
+    -ArgumentList @("run", "`"$TitleExe`"", "--execute") `
+    -RedirectStandardOutput $LogPath `
+    -RedirectStandardError (Join-Path $RunDir "stderr.txt") `
+    -PassThru
+
+$AutoJob = $null
+if (-not $NoAutoPress -and $env:AUTOPRESS -ne "0") {
+    $AutoJob = Start-Job -ArgumentList $KeysFile, $LogPath, $Proc.Id -ScriptBlock {
+        param($kfile, $lfile, $procId)
+        Start-Sleep -Seconds 5
+        while (Get-Process -Id $procId -ErrorAction SilentlyContinue) {
+            Add-Content -Path $kfile -Value "Enter" -ErrorAction SilentlyContinue
+            if (Test-Path $lfile) {
+                $matches = Select-String -Path $lfile -Pattern " (\d+) draws/frame" -AllMatches -ErrorAction SilentlyContinue |
+                    ForEach-Object { $_.Matches } | Select-Object -Last 3
+                $high = @($matches | Where-Object { [int]$_.Groups[1].Value -ge 1000 })
+                if ($high.Count -ge 3) { break }
+            }
+            Start-Sleep -Seconds 2
+        }
+    }
+}
+
+if ($RunSecs -gt 0) {
+    if (-not $Proc.WaitForExit($RunSecs * 1000)) {
+        Stop-Process -Id $Proc.Id -Force -ErrorAction SilentlyContinue
+    }
+} else {
+    $Proc.WaitForExit()
+}
+
+if ($AutoJob) {
+    Stop-Job $AutoJob -ErrorAction SilentlyContinue
+    Remove-Job $AutoJob -Force -ErrorAction SilentlyContinue
+}
+
+$ExitCode = if ($Proc.HasExited) { $Proc.ExitCode } else { 124 }
+Add-Content -Path $LogPath -Value "`nEXIT $ExitCode"
+Write-Host "Exited with code $ExitCode (logs: $LogPath, $($env:VKB_LIVE_LOG))"
+exit $ExitCode

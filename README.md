@@ -99,6 +99,34 @@ merged, however useful they are elsewhere. Work on other platforms happens in yo
 
 ## Building
 
+### Windows + NVIDIA (native Vulkan, no Wine)
+
+Requirements:
+
+- Windows 10/11 x86-64 with an NVIDIA GPU (Vulkan 1.3+ driver supporting `VK_EXT_external_memory_host`, `VK_EXT_descriptor_buffer`, `VK_EXT_mesh_shader`, `VK_KHR_win32_surface`).
+- Rust via rustup (`rust-toolchain.toml` pins the exact MSVC toolchain).
+- Visual Studio 2022 C++ Build Tools (MSVC x64) and CMake.
+- LunarG Vulkan SDK (`glslc`, validation layers, Vulkan headers/tools).
+- Git (for cloning `dxil-spirv` once).
+- Your own copy of the title and the BCPack constant tables (below).
+
+```powershell
+Copy-Item tools\vktory.example.ps1 vktory.local.ps1   # edit paths (git-ignored)
+.\tools\build-dxil-probe.ps1                          # once: builds dxil-spirv + dxil-probe.exe
+.\tools\build.ps1                                     # builds victory.exe, vkback_unix.dll, vk-store.exe, translate-dir.exe, rect-gs.exe
+```
+
+Running natively on Windows:
+
+```powershell
+.\tools\play.ps1                                      # warms shader store, then launches victory.exe natively
+.\tools\play.ps1 -RunSecs 300 -NoAutoPress
+```
+
+See [docs/learnings/nvidia-windows.md](docs/learnings/nvidia-windows.md) for measured NVIDIA/Windows findings (non-ReBAR 214 MiB BAR fallback, 4,000 sampler cap pooling, wave32-only subgroup control, `VK_EXT_external_memory_host` + sparse zero-copy).
+
+### Linux + AMD RADV (Wine/Proton)
+
 Requirements:
 
 - Linux on x86-64, Mesa/RADV, a Vulkan 1.3 driver with the extensions vkback asks for (it says
