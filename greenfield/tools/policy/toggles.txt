@@ -78,6 +78,7 @@ UMEM_BIND_COALESCE     ab runtime     0 = flush instead of replacing a pending b
 UMEM_BIND_MERGE        ab runtime     0 = one SparseMemoryBind per queued piece instead of merging adjacent ones (umem binds.rs)
 UMEM_LAZY_UNBIND       option KEPT USER OPTION (default off, opt-in for play when performance is needed; UMEM_STRICT=1 forces it off; never in debug, crash-hunt or gate runs): unview leaves the GPU binding in place for up to UMEM_LAZY_UNBIND_MS, a bind of the range in that time replaces it, else it is unbound then, and always before its chunk range is freed. Deviation: GPU reads of an unviewed range see the old page instead of faulting, stray GPU writes corrupt that page instead of faulting (hides faults like m2) (umem binds.rs, title-waits row 6s4)
 UMEM_LAZY_UNBIND_MS    tune   how long an unviewed range may stay bound on the GPU under UMEM_LAZY_UNBIND before the sender unbinds it (default 1000 ms; umem binds.rs, title-waits row 6s4)
+UMEM_LAZY_COMMIT_MB    tune   Windows: lazy SEC_RESERVE chunk size in MiB for commit_prot placeholders (0 = eager, default 4; vkback-unix)
 UMEM_STRICT            debug  1 = umem takes no shortcut that hides GPU faults: forces UMEM_LAZY_UNBIND off (umem binds.rs, title-waits row 6s4)
 VKB_FAULT_SITES        debug  time and fault counts of the renderer's reads of its own memory (selfread.rs)
 VKB_CLEAR_CONVERT      ab     0 = clear integer targets with float bits instead of vkd3d per-format values (sentinel A/B)
@@ -118,7 +119,6 @@ USERPROFILE                      external  Windows user profile fallback
 XDG_CACHE_HOME                   external
 
 # --- crates/victory-gpu
-VICTORY_AB                               gpu
 VICTORY_ASK_NORESET                      gpu
 VICTORY_BVH_BOUNDS                       gpu
 VICTORY_BVH_FENCES                       gpu
@@ -126,8 +126,11 @@ VICTORY_COPY_BESIDE                      gpu
 VICTORY_DISPLAY_MODE                     gpu
 VICTORY_F16_NEAREST                      gpu
 VICTORY_FAST_CORES                       gpu
+VICTORY_FAULT_ASK                        debug  1 = always call VirtualQuery on unguarded write faults instead of retrying once (watch/fault.rs)
 VICTORY_FIRSTLANE_OWN                    gpu
 VICTORY_FIRST_HALF                       gpu
+VICTORY_FRAME_INTERVAL_MS                option frame pacer interval in ms (0 = uncapped; frame.rs)
+VICTORY_FRAME_INTERVAL_US                option frame pacer interval in us (frame.rs)
 VICTORY_GUARDS_UNLOCKED_PROTECT          gpu
 VICTORY_GUARD_ASK                        gpu
 VICTORY_GUARD_HOLES                      gpu
@@ -140,6 +143,7 @@ VICTORY_LANE_CORE                        gpu
 VICTORY_LATE_WAITS                       gpu
 VICTORY_LIGHT_REFRESH                    gpu
 VICTORY_MESH_OUTPUT_STRICT               gpu
+VICTORY_NATIVE_1440P                     option 1 = 2560x1440 native output mode viewport override (draw.rs)
 VICTORY_OPEN_ONE_VIEW                    gpu
 VICTORY_PAGE_PARTS                       gpu
 VICTORY_PAGE_WRITES                      gpu
@@ -157,6 +161,7 @@ VICTORY_STORE_BESIDE                     gpu
 VICTORY_STRICT_JOINS                     gpu
 VICTORY_SYNC_FINE                        gpu
 VICTORY_TAKE_PARTS                       gpu
+VICTORY_TIMER_LOG                        debug  1 = log frame pacing timer samples (frame.rs)
 VICTORY_TIMELINE                         gpu
 VICTORY_TIMELINE_AT                      gpu
 VICTORY_TIMELINE_FRAMES                  gpu

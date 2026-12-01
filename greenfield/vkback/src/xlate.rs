@@ -344,12 +344,6 @@ impl VulkanBackend {
             }
         }
     }
-
-    /// Runs `job` on the translation pool (`queue`, VKB_TRANSLATE_THREADS): the structure-builder
-    /// checks are process spawns too.
-    pub(crate) fn background(&mut self, job: impl FnOnce() + Send + 'static) {
-        queue(String::new(), false, Box::new(job));
-    }
 }
 
 #[cfg(test)]

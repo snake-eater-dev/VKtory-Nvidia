@@ -193,6 +193,7 @@ function Get-DefaultSettings {
         Console            = "series-x"
         RenderPatch        = "render-1080p"
         DisplayMode        = ""
+        WindowDisplay      = ""
         FrameIntervalMs    = ""
         ShaderOverlay      = $true
         Gamertag           = ""
@@ -280,6 +281,12 @@ function Apply-LocalConfToSettings([System.Collections.IDictionary]$s, [string]$
         $known["VICTORY_RENDER_1080P"] = $true; $known["VICTORY_NATIVE_1440P"] = $true
     }
     if ($envMap.ContainsKey("VICTORY_DISPLAY_MODE"))      { $s.DisplayMode = $envMap["VICTORY_DISPLAY_MODE"]; $known["VICTORY_DISPLAY_MODE"] = $true }
+    if ($envMap.ContainsKey("VICTORY_DISPLAY")) {
+        if ($envMap["VICTORY_DISPLAY"] -in @("borderless", "fullscreen")) {
+            $s.WindowDisplay = $envMap["VICTORY_DISPLAY"]
+        }
+        $known["VICTORY_DISPLAY"] = $true
+    }
     if ($envMap.ContainsKey("VICTORY_FRAME_INTERVAL_MS")) { $s.FrameIntervalMs = $envMap["VICTORY_FRAME_INTERVAL_MS"]; $known["VICTORY_FRAME_INTERVAL_MS"] = $true }
     if ($envMap.ContainsKey("VKB_SHADER_OVERLAY"))        { $s.ShaderOverlay = ($envMap["VKB_SHADER_OVERLAY"] -ne "0"); $known["VKB_SHADER_OVERLAY"] = $true }
     if ($envMap.ContainsKey("VICTORY_GAMERTAG"))          { $s.Gamertag = $envMap["VICTORY_GAMERTAG"]; $known["VICTORY_GAMERTAG"] = $true }
@@ -467,7 +474,7 @@ function Build-LaunchSpec([System.Collections.IDictionary]$s) {
         "VKTORY_GAME_DIR", "VKTORY_TITLE_EXE", "VICTORY_BCPACK_TABLES",
         "VKTORY_BIN", "VKTORY_DATA", "VKTORY_RUNS", "VKB_DXIL_PROBE", "VKB_SHADER_STORE",
         "VKTORY_CONSOLE", "VICTORY_RENDER_1080P", "VICTORY_NATIVE_1440P",
-        "VICTORY_DISPLAY_MODE", "VICTORY_FRAME_INTERVAL_MS", "VKB_SHADER_OVERLAY",
+        "VICTORY_DISPLAY_MODE", "VICTORY_DISPLAY", "VICTORY_FRAME_INTERVAL_MS", "VKB_SHADER_OVERLAY",
         "VICTORY_GAMERTAG", "VICTORY_DSP_GAIN", "VICTORY_HOST_GPU",
         "UMEM_LAZY_COMMIT_MB", "VKB_GTT_BUDGET_GB", "UMEM_LAZY_UNBIND", "UMEM_LAZY_UNBIND_MS",
         "VKB_PIPE_THREADS", "VKB_REC_THREADS", "VICTORY_SHADER_LOOP_LIMIT", "VKTORY_JOBS",
@@ -501,6 +508,7 @@ function Build-LaunchSpec([System.Collections.IDictionary]$s) {
         $envSet["VICTORY_NATIVE_1440P"] = "1"
     }
     & $setIfNonEmpty "VICTORY_DISPLAY_MODE"      $s.DisplayMode
+    & $setIfNonEmpty "VICTORY_DISPLAY"           $s.WindowDisplay
     & $setIfNonEmpty "VICTORY_FRAME_INTERVAL_MS" $s.FrameIntervalMs
     if (-not [bool]$s.ShaderOverlay) {
         $envSet["VKB_SHADER_OVERLAY"] = "0"
@@ -618,6 +626,7 @@ function Format-LocalConfScript([System.Collections.IDictionary]$s) {
         & $addVar "VICTORY_NATIVE_1440P" "1"
     }
     & $addVar "VICTORY_DISPLAY_MODE"      $s.DisplayMode
+    & $addVar "VICTORY_DISPLAY"           $s.WindowDisplay
     & $addVar "VICTORY_FRAME_INTERVAL_MS" $s.FrameIntervalMs
     if (-not [bool]$s.ShaderOverlay) { & $addVar "VKB_SHADER_OVERLAY" "0" }
     & $addVar "VICTORY_GAMERTAG"          $s.Gamertag
@@ -885,6 +894,7 @@ $WindowXaml = @"
                                 <RowDefinition Height="Auto"/>
                                 <RowDefinition Height="Auto"/>
                                 <RowDefinition Height="Auto"/>
+                                <RowDefinition Height="Auto"/>
                             </Grid.RowDefinitions>
 
                             <Label Grid.Row="0" Grid.Column="0" Content="Console Profile (VKTORY_CONSOLE)"/>
@@ -913,8 +923,15 @@ $WindowXaml = @"
                                 <ComboBoxItem Content="1280x720" Tag="1280x720"/>
                             </ComboBox>
 
-                            <Label Grid.Row="4" Grid.Column="0" Content="Frame Pacing (VICTORY_FRAME_INTERVAL_MS)"/>
-                            <ComboBox x:Name="CmbFrameInterval" Grid.Row="4" Grid.Column="1" Margin="4" IsEditable="True" ToolTip="Milliseconds per frame (or empty for title default)">
+                            <Label Grid.Row="4" Grid.Column="0" Content="Window Mode (VICTORY_DISPLAY)"/>
+                            <ComboBox x:Name="CmbWindowDisplay" Grid.Row="4" Grid.Column="1" Margin="4" ToolTip="Default maximizes window to screen; borderless/fullscreen handled by lifecycle.rs">
+                                <ComboBoxItem Content="(Default — Windowed / Maximized)" Tag=""/>
+                                <ComboBoxItem Content="Borderless Fullscreen (borderless)" Tag="borderless"/>
+                                <ComboBoxItem Content="Fullscreen (fullscreen)" Tag="fullscreen"/>
+                            </ComboBox>
+
+                            <Label Grid.Row="5" Grid.Column="0" Content="Frame Pacing (VICTORY_FRAME_INTERVAL_MS)"/>
+                            <ComboBox x:Name="CmbFrameInterval" Grid.Row="5" Grid.Column="1" Margin="4" IsEditable="True" ToolTip="Milliseconds per frame (or empty for title default)">
                                 <ComboBoxItem Content="(Title Default)" Tag=""/>
                                 <ComboBoxItem Content="33.333 (30 FPS)" Tag="33.333"/>
                                 <ComboBoxItem Content="25 (40 FPS)" Tag="25"/>
@@ -923,11 +940,11 @@ $WindowXaml = @"
                                 <ComboBoxItem Content="0 (Uncapped)" Tag="0"/>
                             </ComboBox>
 
-                            <Label Grid.Row="5" Grid.Column="0" Content="Gamertag (VICTORY_GAMERTAG)"/>
-                            <TextBox x:Name="TxtGamertag" Grid.Row="5" Grid.Column="1" Margin="4" ToolTip="Blank = Player"/>
+                            <Label Grid.Row="6" Grid.Column="0" Content="Gamertag (VICTORY_GAMERTAG)"/>
+                            <TextBox x:Name="TxtGamertag" Grid.Row="6" Grid.Column="1" Margin="4" ToolTip="Blank = Player"/>
 
-                            <Label Grid.Row="6" Grid.Column="0" Content="Audio DSP Gain (VICTORY_DSP_GAIN)"/>
-                            <TextBox x:Name="TxtDspGain" Grid.Row="6" Grid.Column="1" Margin="4" ToolTip="Blank = 2"/>
+                            <Label Grid.Row="7" Grid.Column="0" Content="Audio DSP Gain (VICTORY_DSP_GAIN)"/>
+                            <TextBox x:Name="TxtDspGain" Grid.Row="7" Grid.Column="1" Margin="4" ToolTip="Blank = 2"/>
                         </Grid>
 
                         <CheckBox x:Name="ChkShaderOverlay" Content="Show 'Compiling shaders' overlay line (VKB_SHADER_OVERLAY; uncheck sets 0)" Margin="4,10,4,4"/>
@@ -1108,7 +1125,7 @@ function New-LauncherUi {
         "TxtDxilProbe", "BtnBrowseDxilProbe", "TxtShaderStore", "BtnBrowseShaderStore",
         "BtnRefreshPrereqs", "TxtPrereqs",
         "CmbConsole", "CmbRenderPatch", "BorderSeriesSWarning", "TxtSeriesSWarning",
-        "CmbDisplayMode", "CmbFrameInterval", "TxtGamertag", "TxtDspGain", "ChkShaderOverlay",
+        "CmbDisplayMode", "CmbWindowDisplay", "CmbFrameInterval", "TxtGamertag", "TxtDspGain", "ChkShaderOverlay",
         "CmbHostGpu", "CmbLazyCommitMb", "TxtGttBudgetGb", "TxtLazyUnbindMs",
         "TxtPipeThreads", "TxtRecThreads", "TxtShaderLoopLimit", "TxtBuildJobs", "ChkLazyUnbind",
         "ChkWarmStore", "ChkAutoPress", "ChkStrictHle", "TxtRunSecs", "CmbUnimplemented", "TxtTitleArgs",
@@ -1172,6 +1189,7 @@ function Set-UiFromSettings($ctrl, [System.Collections.IDictionary]$s) {
     Set-ComboValue $ctrl.CmbConsole $s.Console
     Set-ComboValue $ctrl.CmbRenderPatch $s.RenderPatch
     Set-ComboValue $ctrl.CmbDisplayMode $s.DisplayMode
+    Set-ComboValue $ctrl.CmbWindowDisplay $s.WindowDisplay
     Set-ComboValue $ctrl.CmbFrameInterval $s.FrameIntervalMs
     $ctrl.ChkShaderOverlay.IsChecked = [bool]$s.ShaderOverlay
     $ctrl.TxtGamertag.Text         = [string]$s.Gamertag
@@ -1218,6 +1236,7 @@ function Get-SettingsFromUi($ctrl) {
         Console            = (Get-ComboValue $ctrl.CmbConsole)
         RenderPatch        = (Get-ComboValue $ctrl.CmbRenderPatch)
         DisplayMode        = (Get-ComboValue $ctrl.CmbDisplayMode)
+        WindowDisplay      = (Get-ComboValue $ctrl.CmbWindowDisplay)
         FrameIntervalMs    = (Get-ComboValue $ctrl.CmbFrameInterval)
         ShaderOverlay      = [bool]$ctrl.ChkShaderOverlay.IsChecked
         Gamertag           = $ctrl.TxtGamertag.Text.Trim()

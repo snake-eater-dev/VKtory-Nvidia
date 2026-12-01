@@ -139,7 +139,7 @@ impl VulkanBackend {
             self.upload(id, &img, key)?;
             self.pf("img:  upload (provider, fill prepare, record)", t0);
             if live && !self.tex_filled(id) {
-                self.record_setup(|d, cb| unsafe {
+                self.record_setup(|d, cb| {
                     if is_depth {
                         d.dev.cmd_clear_depth_stencil_image(cb, image, vk::ImageLayout::GENERAL, &clear_depth, &[range]);
                     } else {

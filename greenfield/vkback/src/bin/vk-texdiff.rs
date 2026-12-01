@@ -438,7 +438,7 @@ fn main() {
 
     // Classes: name -> (count, examples).
     let mut classes: BTreeMap<String, (usize, Vec<String>)> = BTreeMap::new();
-    let mut add = |classes: &mut BTreeMap<String, (usize, Vec<String>)>, c: String, ex: String| {
+    let add = |classes: &mut BTreeMap<String, (usize, Vec<String>)>, c: String, ex: String| {
         let e = classes.entry(c).or_default();
         e.0 += 1;
         if e.1.len() < 4 {

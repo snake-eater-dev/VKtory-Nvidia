@@ -1,3 +1,6 @@
 [workspace]
 members = ["umem-unix", "umem-pe", "vkback-unix"]
 resolver = "2"
+
+[profile.release]
+debug = false

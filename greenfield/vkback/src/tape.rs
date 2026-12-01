@@ -752,6 +752,7 @@ mod tests {
         s.push(cb, Op::Dispatch(1, 2, 3));
         s.push_bytes(cb, &pc, |at, len| Op::Push { layout: vk::PipelineLayout::null(), stages: vk::ShaderStageFlags::ALL, offset: 0, at, len });
         pc[0] = 9;
+        assert_eq!(pc[0], 9);
         s.push(cb, Op::Draw(3, 1, 0, 0));
         let ops = s.ops_of(cb);
         assert!(matches!(ops[0], Op::Dispatch(1, 2, 3)));

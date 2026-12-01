@@ -83,6 +83,9 @@ pub mod landing;
 mod pipewait;
 mod imgmake;
 mod xlate;
+mod fault;
+mod sampler;
+pub(crate) use sampler::console_sampler;
 pub mod shaderstore;
 pub mod shaderdb;
 
@@ -261,16 +264,6 @@ pub struct ListStatus {
     pub issues: BTreeMap<String, u64>,
 }
 
-/// Compact record of one draw or dispatch, kept in a fixed-size ring for `DEVICE LOST` reports.
-#[derive(Clone, Copy, Default)]
-struct RecentOp {
-    serial: u64,
-    kind: &'static str,
-    pipeline: u64,
-    args: [u32; 3],
-    targets: u8,
-}
-
 pub struct VulkanBackend {
     /// What the list being recorded owns (listrec.rs), reset at every `begin_list`.
     rec: listrec::ListRec,
@@ -441,7 +434,6 @@ pub struct VulkanBackend {
     pub min_lod_views: u64,
     /// Our root buffers: the stride table (t255) and a zeroed buffer.
     zero_buf: Option<Buf>,
-    dummy_buf: Option<Buf>,
     strides: Option<Buf>,
     /// `VKB_DBUF0_SENTINEL`: the old resource descriptor buffer, kept, and its canary (desccheck.rs).
     sentinel: Option<(Buf, Buf)>,
@@ -669,9 +661,7 @@ pub struct VulkanBackend {
     /// that needs the float bits back (the c5/c5b losses were a build confound, correctness.md).
     pub clear_convert: bool,
     pub sync_stats: SyncStats,
-    /// Fixed-size ring of recent draws/dispatches (zero heap alloc on the hot path).
-    recent_ops: [RecentOp; 32],
-    recent_ops_next: usize,
+    recent_ops: fault::RecentOps,
 }
 
 /// Counters of the precise sync mode.
@@ -709,7 +699,6 @@ impl VulkanBackend {
         // Live (no capture): no host.bin, the index is empty.
         let host = if host_path.exists() { hostbin::index(&host_path).map_err(|e| format!("host.bin: {e}"))? } else { HostIndex { packed: false, textures: vec![] } };
         let n = cfg.heap_slots;
-        let all = vk::ShaderStageFlags::ALL;
         let e = |x: vk::Result| format!("vulkan: {x}");
         unsafe {
             let layout = layout::make(&d, n)?;
@@ -835,7 +824,6 @@ impl VulkanBackend {
                 placed_gone: 0,
                 min_lod_views: 0,
                 zero_buf: None,
-                dummy_buf: None,
                 strides: None,
                 sentinel: None,
                 buffers: HashMap::new(),
@@ -975,8 +963,7 @@ impl VulkanBackend {
                 prof_indirect: vec![],
                 clear_convert: crate::envc!("VKB_CLEAR_CONVERT").map_or(true, |v| v != "0"),
                 sync_stats: SyncStats::default(),
-                recent_ops: [RecentOp::default(); 32],
-                recent_ops_next: 0,
+                recent_ops: fault::RecentOps::default(),
             };
             be.mk_pool = be.d.dev.create_query_pool(&vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::TIMESTAMP).query_count(MK_CAP), None).map_err(|e| format!("timestamp pool: {e}"))?;
             let mp = be.mk_pool;
@@ -1837,51 +1824,6 @@ impl VulkanBackend {
         }
     }
 
-    fn record_recent_op(&mut self, kind: &'static str, pipeline: u64, args: [u32; 3], targets: u8) {
-        let len = self.recent_ops.len();
-        self.recent_ops[self.recent_ops_next % len] = RecentOp {
-            serial: self.serial + 1,
-            kind,
-            pipeline,
-            args,
-            targets,
-        };
-        self.recent_ops_next = self.recent_ops_next.wrapping_add(1);
-    }
-
-    /// Queries `VK_EXT_device_fault` info on `VK_ERROR_DEVICE_LOST`.
-    pub fn device_fault_report(&self) -> Option<String> {
-        self.d.keep.as_ref().and_then(|m| m.device_fault_report())
-    }
-
-    /// Formats up to the last 32 recorded draws/dispatches in chronological order.
-    pub fn recent_ops_report(&self) -> String {
-        let cap = self.recent_ops.len();
-        let start = self.recent_ops_next.saturating_sub(cap);
-        let mut lines = Vec::new();
-        for idx in start..self.recent_ops_next {
-            let op = self.recent_ops[idx % cap];
-            if op.kind.is_empty() {
-                continue;
-            }
-            let shaders = self.pipelines.get(&op.pipeline).map_or_else(
-                || String::from("?"),
-                |p| {
-                    p.shaders
-                        .iter()
-                        .map(|(s, i)| format!("{s}:{}", self.cfg.shaders.get(*i as usize).map_or("?", |x| x.1.as_str())))
-                        .collect::<Vec<_>>()
-                        .join(",")
-                },
-            );
-            lines.push(format!(
-                "  serial={} {} pipeline={:#x} args={:?} targets={} shaders=[{}]",
-                op.serial, op.kind, op.pipeline, op.args, op.targets, shaders
-            ));
-        }
-        lines.join("\n")
-    }
-
     /// The resource a target handle resolved to, its image size and format (live trace).
     /// Diagnostics (live trace frame): every render target, depth or UAV texture (2D, one sample,
     /// not depth), mip 0 layer 0 read back after the GPU is idle: id, size, format, the share of
@@ -1972,22 +1914,20 @@ impl VulkanBackend {
     /// After a lost device: frees what recording holds (ended and in-flight command buffers,
     /// setup work and its buffers); nothing runs on this device any more.
     pub fn release_after_loss(&mut self) {
-        unsafe {
-            // An open clamp prologue is in `ended` already.
-            self.clamp_pro = None;
-            let (dev, pool) = (&self.d.dev, self.d.pool);
-            self.vk.ledger.free_lost(dev, pool, &std::mem::take(&mut self.ended));
-            if let Some(cb) = self.cb.take() {
-                self.vk.ledger.free_lost(dev, pool, &[cb]);
-            }
-            self.vk.store.clear();
-            self.vk.pending.borrow_mut().clear();
-            if let Some(cb) = self.setup.take() {
-                self.vk.ledger.free_lost(dev, pool, &[cb]);
-            }
-            for (_, cbs) in std::mem::take(&mut self.inflight) {
-                self.vk.ledger.free_lost(dev, pool, &cbs);
-            }
+        // An open clamp prologue is in `ended` already.
+        self.clamp_pro = None;
+        let (dev, pool) = (&self.d.dev, self.d.pool);
+        self.vk.ledger.free_lost(dev, pool, &std::mem::take(&mut self.ended));
+        if let Some(cb) = self.cb.take() {
+            self.vk.ledger.free_lost(dev, pool, &[cb]);
+        }
+        self.vk.store.clear();
+        self.vk.pending.borrow_mut().clear();
+        if let Some(cb) = self.setup.take() {
+            self.vk.ledger.free_lost(dev, pool, &[cb]);
+        }
+        for (_, cbs) in std::mem::take(&mut self.inflight) {
+            self.vk.ledger.free_lost(dev, pool, &cbs);
         }
         for b in std::mem::take(&mut self.setup_temps) {
             self.d.free_buf(b);
@@ -2337,7 +2277,6 @@ impl VulkanBackend {
         let Some(w) = self.warm.as_mut() else { return };
         let mut todo = std::mem::take(&mut w.pending);
         let mut keep = vec![];
-        let mut started = 0;
         let began = crate::tick::Tick::now();
         for id in todo.drain(..) {
             if began.elapsed() > std::time::Duration::from_millis(4) {
@@ -2354,7 +2293,6 @@ impl VulkanBackend {
             }
             match self.build_pipeline_inner(id, false) {
                 Ok(()) => {
-                    started += 1;
                     self.warm_started.insert(id);
                     self.pf_count("warm: pipeline started early");
                 }
@@ -2756,14 +2694,7 @@ impl VulkanBackend {
 
     fn draw_call_inner(&mut self, call: DrawCall) {
         let call_kind_mesh = matches!(call, DrawCall::Mesh { .. } | DrawCall::Indirect { kind: IndirectKind::DispatchMesh, .. });
-        let (op_kind, op_args) = match &call {
-            DrawCall::Draw { vertex_count, instance_count, start_vertex, .. } => ("draw", [*vertex_count, *instance_count, *start_vertex]),
-            DrawCall::Indexed { index_count, instance_count, start_index, .. } => ("draw_indexed", [*index_count, *instance_count, *start_index]),
-            DrawCall::Mesh { x, y, z } => ("draw_mesh", [*x, *y, *z]),
-            DrawCall::Indirect { kind: IndirectKind::Draw, .. } => ("draw_indirect", [0, 0, 0]),
-            DrawCall::Indirect { kind: IndirectKind::DrawIndexed, .. } => ("draw_indexed_indirect", [0, 0, 0]),
-            DrawCall::Indirect { .. } => ("draw_mesh_indirect", [0, 0, 0]),
-        };
+        let (op_kind, op_args) = fault::draw_op_info(&call);
         let Some(cb) = self.cb else { return };
         let id = self.rec.cur_pipeline;
         if self.skip_listed(id) {
@@ -3100,10 +3031,7 @@ impl VulkanBackend {
         self.dirty = true;
         self.dispatches += 1;
         let p = self.rec.cur_pipeline;
-        let (op_kind, op_args) = match direct {
-            Some((x, y, z)) => ("dispatch", [x, y, z]),
-            None => ("dispatch_indirect", [0, 0, 0]),
-        };
+        let (op_kind, op_args) = fault::dispatch_op_info(direct);
         self.record_recent_op(op_kind, p, op_args, 0);
         self.prev_pipe = p;
         self.sync_op(|| format!("dispatch pipeline {p:#x} {direct:?}"));
@@ -3132,11 +3060,7 @@ impl VulkanBackend {
                     if let Err(e) = probe {
                         eprintln!("[op LATE FAULT] {label}: {e}");
                         eprintln!("[culprit] pipeline {:#x}", self.prev_pipe);
-                        if e == vk::Result::ERROR_DEVICE_LOST {
-                            if let Some(fault) = self.device_fault_report() {
-                                eprintln!("[device_fault] {fault}");
-                            }
-                        }
+                        self.log_device_fault(e);
                         self.lost = true;
                         self.cb = None;
                         return;
@@ -3154,7 +3078,7 @@ impl VulkanBackend {
                             if !self.tm.as_ref().is_some_and(|t| t.is_committed(a, 16)) {
                                 continue;
                             }
-                            let w: Vec<u32> = (0..4).map(|i| unsafe { std::ptr::read_volatile((a as *const u32).add(i)) }).collect();
+                            let w: Vec<u32> = (0..4).map(|i| std::ptr::read_volatile((a as *const u32).add(i))).collect();
                             if self.mem_watch.get(&a) != Some(&w) {
                                 eprintln!("[mem change] {a:#x}: {:x?} -> {w:x?} after {label}", self.mem_watch.get(&a));
                                 self.mem_watch.insert(a, w);
@@ -3172,11 +3096,7 @@ impl VulkanBackend {
                 Err(e) => {
                     eprintln!("[op FAILED] {label}: {e} after {:.1} ms", t0.elapsed().as_secs_f64() * 1e3);
                     eprintln!("[culprit] pipeline {:#x}", self.prev_pipe);
-                    if e == vk::Result::ERROR_DEVICE_LOST {
-                        if let Some(fault) = self.device_fault_report() {
-                            eprintln!("[device_fault] {fault}");
-                        }
-                    }
+                    self.log_device_fault(e);
                     self.lost = true;
                     self.cb = None;
                 }
@@ -3892,7 +3812,7 @@ impl Backend for VulkanBackend {
             self.copy_memory_range(cb, db, sb, dsz.min(ssz));
             return;
         }
-        let (Some(d), Some(s)) = (self.images.get(&dst), self.images.get(&src)) else {
+        let (Some(&d), Some(&s)) = (self.images.get(&dst), self.images.get(&src)) else {
             self.fail("CopyResource of unknown resources", || format!("{dst:#x} <- {src:#x}"));
             return;
         };
@@ -3900,7 +3820,6 @@ impl Backend for VulkanBackend {
             4 => vk::Extent3D { width: i.desc.width as u32, height: i.desc.height, depth: u32::from(i.desc.depth_or_array) },
             _ => vk::Extent3D { width: i.desc.width as u32, height: i.desc.height.max(1), depth: 1 },
         };
-        let (Some(&d), Some(&s)) = (self.images.get(&dst), self.images.get(&src)) else { return };
         if d.depth != s.depth {
             // Depth with colour: each mip and layer of the depth plane through a buffer (copysub.rs).
             for n in 0..d.mips.min(s.mips) * d.layers.min(s.layers) {
@@ -4094,27 +4013,25 @@ impl Backend for VulkanBackend {
         // copy of every issue name per list was ~200 map copies a present (coordinator, perf-9).
         let issues = if self.live { BTreeMap::new() } else { self.issues.iter().map(|(k, v)| (k.clone(), v.n)).collect() };
         self.list_start = (self.dispatches, self.draws, self.indirects, issues);
-        unsafe {
-            // Taped for the recording threads in live batches (tape.rs); per-op mode submits real ones itself.
-            self.vk.list_taping.set(self.vk.taping(self.live && self.batch && !self.qstats && self.submitter.is_some()));
-            let cb = self.vk.new_cb();
-            self.bound.0 = vk::CommandBuffer::null();
-            self.cb = Some(cb);
-            self.ts(cb);
-            self.cb_gen += 1;
-            if self.marks_on && self.marks.len() < MK_CAP as usize {
-                self.prof_tags.list_start(list);
-            }
-            self.mark(cb, "other (list start, non-op commands)");
-            if self.direct {
-                // A list start is a barrier point (its first epoch's prologue in staged mode). Its
-                // barrier is a full one, not narrowed to what the previous list recorded since its last
-                // barrier: a list's commands then depend on nothing another list's recording left
-                // behind, which recording lists on several threads needs (perf-spikes.md hand-off 10,
-                // cut 1). GPU cost: at most one wider barrier per list (~200 a present), measured there.
-                self.since = (vk::PipelineStageFlags2::ALL_COMMANDS, vk::AccessFlags2::MEMORY_WRITE | vk::AccessFlags2::MEMORY_READ);
-                self.inline_epoch(cb);
-            }
+        // Taped for the recording threads in live batches (tape.rs); per-op mode submits real ones itself.
+        self.vk.list_taping.set(self.vk.taping(self.live && self.batch && !self.qstats && self.submitter.is_some()));
+        let cb = self.vk.new_cb();
+        self.bound.0 = vk::CommandBuffer::null();
+        self.cb = Some(cb);
+        self.ts(cb);
+        self.cb_gen += 1;
+        if self.marks_on && self.marks.len() < MK_CAP as usize {
+            self.prof_tags.list_start(list);
+        }
+        self.mark(cb, "other (list start, non-op commands)");
+        if self.direct {
+            // A list start is a barrier point (its first epoch's prologue in staged mode). Its
+            // barrier is a full one, not narrowed to what the previous list recorded since its last
+            // barrier: a list's commands then depend on nothing another list's recording left
+            // behind, which recording lists on several threads needs (perf-spikes.md hand-off 10,
+            // cut 1). GPU cost: at most one wider barrier per list (~200 a present), measured there.
+            self.since = (vk::PipelineStageFlags2::ALL_COMMANDS, vk::AccessFlags2::MEMORY_WRITE | vk::AccessFlags2::MEMORY_READ);
+            self.inline_epoch(cb);
         }
     }
     fn end_list(&mut self, _list: Id) {
@@ -4179,11 +4096,7 @@ impl Backend for VulkanBackend {
         };
         if let Err(e) = r {
             eprintln!("[submit] FAILED for lists {:x?}: {e}", lists);
-            if e == vk::Result::ERROR_DEVICE_LOST {
-                if let Some(fault) = self.device_fault_report() {
-                    eprintln!("[device_fault] {fault}");
-                }
-            }
+            self.log_device_fault(e);
             self.note("submit failed (device lost?)", || format!("{lists:x?}: {e}"));
             self.lost = true;
             // The timeline never reaches a serial that was not submitted: queue signals take the
@@ -4343,62 +4256,6 @@ impl Drop for VulkanBackend {
 
 #[allow(dead_code)]
 fn _unused(_: Buf) {}
-
-/// victory-gpu `sampler::console`: the console's 27-word sampler description as the D3D12 13-word one.
-fn console_sampler(words: &[u32; 27]) -> [u32; 13] {
-    let (mag, min, mip, mode) = (words[1], words[2], words[3], words[5]);
-    let linear = |f: u32| u32::from(f == 1 || f == 3);
-    let aniso = mag >= 2 || min >= 2;
-    let compare = words[16];
-    let compares = (2..=7).contains(&compare);
-    let reduction = match mode {
-        1 => 2,
-        2 => 3,
-        _ => u32::from(compares),
-    };
-    // victory-gpu `sampler::Fields::host`: anisotropic with point mips (Vulkan has it, so its
-    // `aniso_point_mip` is true here), LODs made finite, max at least min, and no mip filter
-    // clamping sampling to the minimum LOD.
-    let filter = if aniso { 0x54 | u32::from(mip == 2) } else { linear(min) << 4 | linear(mag) << 2 | u32::from(mip == 2) };
-    let lod = |w: u32, fallback: f32| {
-        let v = f32::from_bits(w);
-        if v.is_nan() { fallback } else { v.clamp(-f32::MAX, f32::MAX) }
-    };
-    let min_lod = lod(words[9], 0.0);
-    let max_lod = if mip == 0 { min_lod } else { lod(words[10], min_lod).max(min_lod) };
-    let bias = f32::from_bits(words[11]);
-    let bias = if bias.is_nan() { 0.0 } else { bias.clamp(-16.0, 15.99) };
-    // Address modes outside 1..=5 become clamp, as there (victory-gpu sampler.rs `address_mode`). The
-    // console's encoding of these words is not proven (the reference's 1..=5 are D3D12's enum): a value
-    // outside it is a rule-32 error, so a title that uses another encoding shows up at once.
-    let address = |m: u32| {
-        if (1..=5).contains(&m) {
-            m
-        } else {
-            umem::loud::fail("console sampler address mode outside 1..5 (clamp taken)", || format!("vkback: mode {m}; sampler words {words:x?}"));
-            3
-        }
-    };
-    if aniso && !(1..=16).contains(&words[13]) {
-        // victory-gpu `Fields::host` clamps to 1..=16 too; a log2 encoding would land here (rule 32).
-        umem::loud::fail("console sampler anisotropy outside 1..16 (clamped)", || format!("vkback: anisotropy word {}; sampler words {words:x?}", words[13]));
-    }
-    [
-        reduction << 7 | filter,
-        address(words[6]),
-        address(words[7]),
-        address(words[8]),
-        bias.to_bits(),
-        if aniso { words[13].clamp(1, 16) } else { 1 },
-        if reduction == 1 { compare } else { 1 },
-        words[17],
-        words[18],
-        words[19],
-        words[20],
-        min_lod.to_bits(),
-        max_lod.to_bits(),
-    ]
-}
 
 /// victory-gpu's `resource::pc_format`: the console's depth formats 118-120 as the PC's 45-47.
 fn pc_format(format: u32) -> u32 {

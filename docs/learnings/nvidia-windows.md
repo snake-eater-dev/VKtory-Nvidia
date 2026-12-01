@@ -102,7 +102,7 @@ Measured with `vk-scopetest 18 8` (262,144 leaves, 8,192 workgroups of 32, 8 rou
 ### 12. NVIDIA Wave32 shader correctness, native float lowering, and quality-of-life features (*Solid*)
 
 - **Wave32 shader fixes (`crates/victory-shader`):**
-  - `emit/water_tile_append.rs` (`VICTORY_WATER_APPEND=0` opt-out) and `emit/water_light_writers.rs` (`VICTORY_WATER_LIGHT_WRITERS=0` opt-out) rewrite console 64-lane water tile append/light-writer passes to safe 32-lane Vulkan subgroups when `host_max_wave() == 32`.
+  - `emit/water_tile_append.rs` (`VICTORY_WATER_TILE_APPEND=0` and `VICTORY_WATER_LOCAL_PLAIN=0` opt-outs) and `emit/water_light_writers.rs` (`VICTORY_WATER_ALL_WRITE=0` opt-out) rewrite console 64-lane water tile append/light-writer passes to safe 32-lane Vulkan subgroups when `host_max_wave() == 32` and route local-light water tiles through the plain `_Tiled` pass.
   - Ten 64-thread `scene_kernel` water/volumetric/particle shader digests (`emit/mod.rs`) widen safely with group barriers on 32-lane hosts, and `emit_program`'s loop-retry guard respects `lower::host_max_wave()`.
   - `resource.rs` tracks per-instruction lane guards (`guards[block][inst]`) and `restored_lanes` (`s_or_b64` / `s_or_b32` exec restores), fixing dead-lane descriptor join exclusions and `valu` restored-lane tracking.
 - **NVIDIA native float lowering (`VICTORY_HOST_FLOAT`, `crates/victory-shader`):**
@@ -115,3 +115,28 @@ Measured with `vk-scopetest 18 8` (262,144 leaves, 8,192 workgroups of 32, 8 rou
   - `victory-hle/src/modules/dsp/convolve.rs` computes 2048-point partitioned FFT mono convolution on CPU (`VICTORY_DSP_CONVOLVE=0` opt-out, `VICTORY_DSP_GAIN` default `2.0`).
   - `victory-hle/src/modules/gameinput/hid.rs` adds native DualShock 4 / DualSense / DualSense Edge USB & Bluetooth HID + rumble (`VICTORY_HID_PADS=0` opt-out).
   - `lifecycle.rs` adds `SetThreadExecutionState` keep-awake (`VICTORY_KEEP_AWAKE=0` opt-out) and `VICTORY_DISPLAY=fullscreen|borderless`; `xuser.rs` adds `VICTORY_GAMERTAG`; `windows.rs` adds case-insensitive `file_in()`; `vklive.rs` logs `victory_gpu::frame_times` p50/p95/p99/max; `watch.rs` retries recently opened fault blocks once before calling `VirtualQuery` (`VICTORY_FAULT_ASK=1` opt-out).
+
+### 13. Win32 placeholder split/coalesce (`pool_window` `0xc0000005` / Win32 error 487) (*Solid*)
+
+- Unconditionally issuing blind `MEM_RELEASE | MEM_COALESCE_PLACEHOLDERS` and `MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER` before `MapViewOfFile3` (or mapping over overlapping views without splitting overhangs) left Win32 placeholder boundaries misaligned, failing `pool_window` maps with Win32 error 487 and triggering `0xc0000005` on title access.
+- **Fix (`umem/src/os.rs`, `umem/src/lazy.rs`, `crates/victory-hle/src/modules/umem.rs`):** `prepare_placeholder_range` inspects `VirtualQuery` placeholder bounds (`AllocationBase` .. `BaseAddress + RegionSize`), trims boundary overhangs with `MEM_PRESERVE_PLACEHOLDER`, coalesces sub-placeholders within the exact range via `MEM_COALESCE_PLACEHOLDERS`, and defers redundant whole-range coalescing in `clear_views_locked`.
+
+### 14. Odd-origin `blend.frag` helper-lane OOB BDA read (*Solid*)
+
+- On NVIDIA, fragment shader 2x2 quad helper lanes outside a rectangle or odd-origin swapchain edge executed the `Px(p.addr)` buffer-device-address read with negative or out-of-bounds `q = ivec2(gl_FragCoord.xy) - p.origin`, causing OOB device-memory faults during present composition.
+- **Fix (`vkback/src/present/blend.frag`, `vkback/src/present/blend.rs`, `vkback/src/present/blend.vert`):** Pass `uvec2 size` in push constants, return `vec4(0.0)` early when `q` lies outside `[0, size)`, and clamp `cq` to `[0, size - 1]` before indexing `Px(p.addr).v`.
+
+### 15. Cold shader compile stall, DWM window ghosting & `VkPipelineCache` persistence (*Solid*)
+
+- Compiling a list's pipelines strictly inline stalled the title window long enough for Windows DWM to replace it with a frozen ghost window (`Not Responding`), while saving `VkPipelineCache` only during running `warm_step` left cold-compile progress unsaved if a session stopped early.
+- **Fix (`vkback/src/pipewait.rs`, `vkback/src/xlate.rs`, `vkback/src/live.rs`, `crates/victory-hle/src/modules/lifecycle.rs`):**
+  - `Live::prewarm_lists` + `VulkanBackend::prewarm_pipelines` + `pump_prewarm` enqueue all shaders and pipelines referenced by incoming command lists concurrently ahead of draws, scaling `xlate.rs` workers via `default_threads(cores)` (`4..=8`).
+  - `overlay_tick` calls `maybe_save_pcache()` during stalls (every 30s on `vkback-pcache`) so compiled pipelines persist across runs.
+  - `lifecycle.rs` calls `DisableProcessWindowsGhosting()` once when the title's top-level window is created.
+
+### 16. Mid-recording `flush_setup()` GPU use-after-free & fault diagnostics (*Solid*)
+
+- When `flush_setup()` submitted a mid-recording setup command buffer on `serial`, any buffers freed, exact-cache homes detached, or `umem` chunks buried during the still-unsubmitted command list also carried `serial`, allowing `retire()` / `reap()` to free them while the recorded list still referenced them (`WRITE_INVALID`).
+- **Fix (`vkback/src/submit.rs`, `vkback/src/exact.rs`, `greenfield/umem/src/binds.rs`, `greenfield/umem/src/lib.rs`, `vkback/src/fault.rs`):**
+  - `defer_unsubmitted_retirements(taken)` pushes list-owned entries in `retired`, `inflight_temps`, `exact::Homes::defer_serial`, and `umem::Memory::defer_reader_buried` forward from `taken` to `taken + 1` whenever `cb.is_some() || !ended.is_empty()`.
+  - `umem::Memory::device_fault_report()` annotates `title_win=bias..end` and title-window mapping/materialization state, and `VulkanBackend::recent_ops_report()` (`fault.rs`) records the last 32 draws/dispatches for `VK_ERROR_DEVICE_LOST` triage.
