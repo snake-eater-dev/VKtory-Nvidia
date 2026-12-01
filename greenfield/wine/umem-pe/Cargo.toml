@@ -10,3 +10,6 @@ crate-type = ["cdylib"]
 [[bin]]
 name = "umem-test"
 path = "src/bin/umem-test.rs"
+
+[lints]
+workspace = true

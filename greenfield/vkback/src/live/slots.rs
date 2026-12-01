@@ -8,6 +8,9 @@ impl Live {
     /// The slots the backend did not write as their words say leave the cache (`uncache`); those
     /// nulled by a supersede leave it too and their words are remembered (`stale_words`).
     fn forget_slots(&mut self) {
+        if self.be.superseded.is_empty() && self.be.uncache.is_empty() {
+            return;
+        }
         // (Those first: their words are read from the cache.)
         for a in self.be.superseded.drain(..) {
             let words = self.slot_cache.get(a);
@@ -15,11 +18,9 @@ impl Live {
                 self.stale_words.insert(a, words);
                 self.slot_cache.remove(a);
             }
-            self.miss_cache.remove(a);
         }
         for a in self.be.uncache.drain(..) {
             self.slot_cache.remove(a);
-            self.miss_cache.remove(a);
         }
     }
 
@@ -66,6 +67,7 @@ impl Live {
 
     fn slot_reads_inner(&mut self, slots: &[SlotRead], seq: u64) {
         self.ev_counts[4] += slots.len() as u64;
+        let mut written = 0u64;
         for r in slots {
             // A read the PE side left out (`VICTORY_VKBACK_DEDUPE=check`, address bit 63): not
             // processed (as with the dedupe on), only checked: it must neither change the slot
@@ -81,12 +83,9 @@ impl Live {
                 }
                 continue;
             }
-            // The words this slot last resolved to a view with (or failed to resolve at this
-            // view-table generation): nothing to resolve or write again, only the read to note.
-            if self.trace.is_none()
-                && (self.slot_cache.holds(r.addr, r.words)
-                    || self.miss_cache.holds(r.addr, crate::slotcache::MissSlot { words: r.words, epoch: self.table_gen }))
-            {
+            // The words this slot last resolved with (or words that are no view): nothing to resolve or
+            // write again, only the read to note.
+            if self.trace.is_none() && self.slot_cache.holds(r.addr, r.words) {
                 self.ev_counts[6] += 1;
                 self.be.slot_read_at(r.addr);
                 continue;
@@ -105,39 +104,40 @@ impl Live {
                     self.be.note("slot of a superseded placed texture read by a list with its old words (written again)", || format!("{:#x}", r.addr));
                 }
             }
-            let resolved = self.resolve(r.words);
-            let sv = SlotView { addr: r.addr, words: r.words, resolved: resolved.clone() };
+            let sv = SlotView { addr: r.addr, words: r.words, resolved: self.resolve(r.words) };
             if let Some(t) = self.trace.as_mut() {
                 use std::io::Write;
-                let mut line = format!("    slot {:#x} {:x?} -> {:?}", r.addr, r.words, resolved);
+                let mut line = format!("    slot {:#x} {:x?} -> {:?}", r.addr, r.words, sv.resolved);
                 line.truncate(400);
                 let _ = writeln!(t, "{line}");
             }
             self.be.slot_read(&sv);
-            if self.slot_cache.holds(r.addr, r.words) {
+            if self.trace.is_some() && self.slot_cache.holds(r.addr, r.words) {
                 continue;
             }
-            // Resolved views go into `slot_cache`; non-view slots go into `miss_cache` keyed by
-            // `(words, table_gen)` so unchanged non-view index slots skip repeated resolve/null writes
-            // until their words or the view table change. `forget_slots` removes any slot `write_view`
-            // asked to uncache/retry.
-            if matches!(resolved, Resolved::View(_)) {
+            // Cached: slots that resolved, and slots whose words are no view at all (`NotAView`: the tag alone
+            // says so, whatever the view table holds, and the write is the same null each time; ~11.5k index slots a
+            // present were resolved and nulled again, prison30.md). A slot whose answer depends on the table (stale
+            // generation, past the table, bad shape) is tried again. The backend's own writes to a slot uncache it
+            // (`forget_slots`), as for views.
+            if let Resolved::View(v) = &sv.resolved {
                 self.slot_cache.insert(r.addr, r.words);
-                self.miss_cache.remove(r.addr);
-            } else {
-                (self.ev_counts[7], self.ev_counts[8]) = (self.ev_counts[7] + 1, self.ev_counts[8] + u64::from(self.be.index_slots));
-                self.slot_cache.remove(r.addr);
-                self.miss_cache.insert(r.addr, crate::slotcache::MissSlot { words: r.words, epoch: self.table_gen });
-            }
-            if let Resolved::View(v) = &resolved {
                 for res in v.resources() {
                     if res != 0 {
                         self.obj(res, seq);
                     }
                 }
+            } else if matches!(sv.resolved, Resolved::NotAView(_)) {
+                (self.ev_counts[7], self.ev_counts[8]) = (self.ev_counts[7] + 1, self.ev_counts[8] + u64::from(self.be.index_slots));
+                self.slot_cache.insert(r.addr, r.words);
+            } else {
+                (self.ev_counts[7], self.ev_counts[8]) = (self.ev_counts[7] + 1, self.ev_counts[8] + u64::from(self.be.index_slots));
+                self.slot_cache.remove(r.addr);
             }
-            self.be.write_view(&sv);
+            self.be.write_slot_uncounted(&sv);
+            written += 1;
             self.forget_slots();
         }
+        self.be.pf_count_n("be: write_view (descriptor writes; count only)", written);
     }
 }

@@ -158,4 +158,17 @@ if ($AutoJob) {
 $ExitCode = if ($Proc.HasExited) { $Proc.ExitCode } else { 124 }
 Add-Content -Path $LogPath -Value "`nEXIT $ExitCode"
 Write-Host "Exited with code $ExitCode (logs: $LogPath, $($env:VKB_LIVE_LOG))"
+
+$LoudScript = Join-Path $Root "greenfield\tools\loud\loud-summary.py"
+if (Test-Path $LoudScript) {
+    $PyCmd = @("python", "python3", "py") | ForEach-Object { Get-Command $_ -ErrorAction SilentlyContinue } | Select-Object -First 1
+    if ($PyCmd) {
+        $prevEap = $ErrorActionPreference
+        $ErrorActionPreference = "Continue"
+        $LoudArgs = if ($PyCmd.Name -eq "py.exe" -or $PyCmd.Name -eq "py") { @("-3", "-I", $LoudScript, $RunDir) } else { @("-I", $LoudScript, $RunDir) }
+        if ($env:LOUD_ISSUES -and $env:LOUD_ISSUES -ne "0") { $LoudArgs += "--issues" }
+        & $PyCmd.Source @LoudArgs
+        $ErrorActionPreference = $prevEap
+    }
+}
 exit $ExitCode

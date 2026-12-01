@@ -51,7 +51,7 @@ pub(crate) struct Life {
     /// The start of the view heap a placed view was last written into (`write_slot`): slot addresses of nulled slots.
     pub(crate) heap: u64,
     /// Images in GTT memory now, with their approximate bytes.
-    gtt: HashMap<vk::Image, u64>,
+    pub(crate) gtt: HashMap<vk::Image, u64>,
     /// Textures made in GTT, refused past both lines (counters).
     pub(crate) spilled: u64,
     pub(crate) refused_both: u64,
@@ -179,8 +179,7 @@ impl VulkanBackend {
                 self.write_null_slot(s);
                 let at = heap + u64::from(s) * 32;
                 // Rule 24: the words leave the slot cache when the retry comes (`take_retry_slots` uncaches them).
-                self.slot_retry.clock(self.frame_no);
-                self.slot_retry.failed(at);
+                self.slot_retry_fail(at);
                 self.life.slots_nulled += 1;
             }
         }

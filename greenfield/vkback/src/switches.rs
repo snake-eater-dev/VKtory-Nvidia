@@ -29,36 +29,28 @@ pub struct Toggles {
 }
 
 impl Toggles {
-    /// Whether a periodic toggle mark line is active (once a toggle file has been applied).
-    pub fn has_mark(&self) -> bool {
-        self.last_mark.is_some()
-    }
-
-    /// Writes the periodic mark line without touching the filesystem (used when `vkback-shotreq`
-    /// reports no `<base>.toggle` file present).
-    pub fn tick_mark(&mut self, present: u64, log: &mut dyn FnMut(&str)) {
+    /// At each present: applies `<base>.toggle` when its trigger fired (`triggers.rs` polls the
+    /// file off the renderer thread), and writes the mark line once a second.
+    pub fn at_present(&mut self, base: &std::path::Path, apply: bool, present: u64, log: &mut dyn FnMut(&str)) {
+        if apply {
+            let path = base.with_extension("toggle");
+            if let Ok(text) = std::fs::read_to_string(&path) {
+                let _ = std::fs::remove_file(&path);
+                for line in apply_lines(&text, unix_now(), present) {
+                    log(&line);
+                }
+                self.last_mark = Some(std::time::Instant::now());
+            }
+        }
         if self.last_mark.is_some_and(|t| t.elapsed().as_secs() >= 1) {
             log(&format!("vkback live: toggle mark t={:.3} present {present}", unix_now()));
             self.last_mark = Some(std::time::Instant::now());
         }
     }
-
-    /// At each present: applies `<base>.toggle` if it exists and writes the mark line once a second.
-    pub fn at_present(&mut self, base: &std::path::Path, present: u64, log: &mut dyn FnMut(&str)) {
-        let path = base.with_extension("toggle");
-        if let Ok(text) = std::fs::read_to_string(&path) {
-            let _ = std::fs::remove_file(&path);
-            for line in apply(&text, unix_now(), present) {
-                log(&line);
-            }
-            self.last_mark = Some(std::time::Instant::now());
-        }
-        self.tick_mark(present, log);
-    }
 }
 
 /// The log lines for applying a toggle file's text at time `t` (unix seconds) and present `present`.
-pub fn apply(text: &str, t: f64, present: u64) -> Vec<String> {
+pub fn apply_lines(text: &str, t: f64, present: u64) -> Vec<String> {
     let all = all();
     text.lines()
         .map(str::trim)
@@ -75,7 +67,7 @@ mod tests {
     #[test]
     fn toggle_file_lines() {
         // VKB_REC_THREADS: no other unit test reads it.
-        let lines = super::apply("# arm B\nVKB_REC_THREADS=1\n\nVKB_NOPE=1\nVKB_REC_THREADS=3\n", 12.5, 7);
+        let lines = super::apply_lines("# arm B\nVKB_REC_THREADS=1\n\nVKB_NOPE=1\nVKB_REC_THREADS=3\n", 12.5, 7);
         assert_eq!(lines.len(), 3);
         assert_eq!(lines[0], "vkback live: toggle t=12.500 present 7 VKB_REC_THREADS=1 (was 3)");
         assert!(lines[1].contains("refused: VKB_NOPE: not a runtime switch"), "{}", lines[1]);

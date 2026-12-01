@@ -33,9 +33,9 @@ No tests has been made yet. Expect personal tests in 3 days
 ### 2. Roadmap Improvements Applied
 
 1. **Skip GPU sparse binds for `host_range` pool windows (`docs/ROADMAP.md`, `greenfield/umem/src/lib.rs`):** Avoids unnecessary sparse page-table updates for CPU-only pool mappings.
-2. **Negative miss cache for "not a view" descriptor slots (`slotcache.rs`, `live.rs`, `live/slots.rs`):** Tracks `[u32; 3]` slot words + `table_gen` so repeated non-view slots resolve in O(1) without re-walking the descriptor table.
+2. **Negative miss cache for "not a view" descriptor slots (`slotcache.rs`, `live/slots.rs`):** Unified `SlotCache` (16-entry `recent` page cache + direct `NotAView` caching + packed `SlotFlags`) skips repeated resolve/null work on non-view slots in O(1) without scanning descriptors or touching `miss_cache`.
 3. **Only bind declared static samplers in set 2 (`layout.rs`):** Eliminates dummy immutable sampler bindings when a pipeline uses fewer than 9 static samplers.
-4. **Move debug trigger file polling off the renderer thread (`shot.rs`, `live/present.rs`, `switches.rs`, `pixprobe.rs`):** Background `vkback-shotreq` thread polls `.rdc`/`.gpuprof`/`.texcheck`/`.dump`/`.trace`/`.skip`/`.toggle`/`.probe` into an atomic bitmask, leaving normal presents with zero filesystem syscalls on the renderer thread.
+4. **Move debug trigger file polling off the renderer thread (`triggers.rs`, `live/present.rs`, `switches.rs`):** Background `vkback-triggers` thread polls `.rdc`/`.gpuprof`/`.texcheck`/`.dump`/`.trace`/`.skip`/`.toggle`/`.probe` into an atomic bitmask (`take()`), leaving normal presents with zero filesystem syscalls on the renderer thread.
 5. **Wake pending fence/remap waiters if the renderer stops or panics (`vkback-unix/src/lib.rs`):** Prevents deadlocks on title threads if the Vulkan renderer exits unexpectedly.
 6. **Ignore host XInput controllers during scripted `VICTORY_KEYS_FILE` runs (`gameinput.rs`)** and **log + count silenced DSP stream commands (`dsp.rs`)**.
 
