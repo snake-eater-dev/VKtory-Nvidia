@@ -46,8 +46,8 @@ mod codes {
     include!("../../../../greenfield/wine/codes.rs");
 }
 use codes::{
-    Call, OP_BUDGET, OP_COMMIT_ATTR, OP_CPU_READ_SLOW, OP_DECOMMIT, OP_INIT, OP_LAST_ERROR, OP_POOL_CREATE, OP_POOL_KIND,
-    OP_POOL_RELEASE, OP_POOL_VIEW, OP_STATS, OP_UNVIEW,
+    Call, OP_BUDGET, OP_COMMIT_ATTR, OP_CPU_READ_SLOW, OP_DECOMMIT, OP_ENSURE, OP_INIT, OP_LAST_ERROR, OP_POOL_CREATE,
+    OP_POOL_KIND, OP_POOL_RELEASE, OP_POOL_VIEW, OP_STATS, OP_UNVIEW,
 };
 
 const MIB: u64 = 1 << 20;
@@ -220,9 +220,29 @@ fn load() -> Option<Client> {
         return None;
     }
     tracing::info!(backend = %label, capture_replay = init.o[1], device_bias = %format!("{:#x}", init.o[0]), "umem: on (title GPU memory placed by umem by its attributes, VRAM title memory at most {} MiB)", TITLE_VRAM_MAX / MIB);
+    if !super::xmem::on_wine() {
+        victory_gpu::set_lazy_fault(on_lazy_fault);
+    }
     std::thread::Builder::new().name("umem-summary".into()).spawn(summary).ok();
     super::cpuprobe::start();
     Some(c)
+}
+
+/// Fault hook passed to `victory_gpu::set_lazy_fault` so `safecopy` faults on unmaterialized
+/// Windows lazy pool views materialize them instead of failing the copy.
+fn on_lazy_fault(addr: usize) -> bool {
+    let Some(Some(c)) = CLIENT.get() else { return false };
+    call(c, OP_ENSURE, &[addr as u64, 0]).ret == 1
+}
+
+/// Materializes any lazy Windows `umem` pool chunks overlapping `[at, at + len)` before a kernel
+/// write (`ReadFile`) that would otherwise fail with `ERROR_NOACCESS` instead of faulting into VEH.
+pub(crate) fn ensure_range(at: usize, len: usize) {
+    if len == 0 || super::xmem::on_wine() {
+        return;
+    }
+    let Some(Some(c)) = CLIENT.get() else { return };
+    let _ = call(c, OP_ENSURE, &[at as u64, len as u64]);
 }
 
 /// The checked entry point for CPU reads of title memory by our own code (HLE): false when part
@@ -274,11 +294,13 @@ fn summary() {
         std::thread::sleep(std::time::Duration::from_secs(5));
         let Some(Some(c)) = CLIENT.get() else { return };
         let s = call(c, OP_STATS, &[]);
+        let held_mb: u64 = (0..3).map(|k| call(c, OP_BUDGET, &[k]).o[2]).sum::<u64>() / MIB;
         let kinds = ["vram", "gtt", "gtt-wc"];
         let per: Vec<String> = (0..3).map(|k| format!("{} {} blocks {} MB", kinds[k], BLOCKS[k].load(Ordering::Relaxed), BYTES[k].load(Ordering::Relaxed) / MIB)).collect();
         tracing::info!(
-            "umem: {} | spills {} chunks {} (freed {}) | not taken {} ({} MB) partial decommits {} | errors {}",
+            "umem: {} (held {} MB) | spills {} chunks {} (freed {}) | not taken {} ({} MB) partial decommits {} | errors {}",
             per.join(", "),
+            held_mb,
             s.o[0],
             s.o[1],
             s.o[2],
@@ -382,9 +404,36 @@ pub(crate) fn remap_failed(at: usize, len: usize) {
     call(c, OP_UNVIEW, &[at as u64, len as u64, 1]);
 }
 
+/// Whether `commit_range` on native Windows will take an allocation of `len` bytes with console
+/// protection `attributes` into `umem` lazily (allowing `XMemVirtualAlloc` to reserve a Win32
+/// placeholder instead of committing pagefile/WDDM memory upfront).
+pub(crate) fn will_commit_lazy(attributes: u32, len: usize) -> bool {
+    const GPU_CACHED: u32 = 0x2000;
+    const GPU_NO_CPU: u32 = 0x800;
+    if attributes & (GPU_CACHED | GPU_NO_CPU) == 0 || len < (64 << 10) || len % (64 << 10) != 0 {
+        return false;
+    }
+    if std::env::var_os("UMEM_LAZY_COMMIT_MB").is_some_and(|v| v == "0") {
+        return false;
+    }
+    let Some(c) = client() else { return false };
+    let len64 = len as u64;
+    let total: u64 = BYTES.iter().map(|b| b.load(Ordering::Relaxed)).sum();
+    len64 <= c.max_alloc && total + len64 <= c.max_total
+}
+
+/// The `(start, len)` of the direct `umem` block covering `at`, if any.
+pub(crate) fn block_range(at: usize) -> Option<(usize, usize)> {
+    mine()
+        .range(..=at)
+        .next_back()
+        .filter(|(s, b)| at < **s + b.len)
+        .map(|(&s, b)| (s, b.len))
+}
+
 /// Whether `at` lies in a block umem committed for the title (`commit_range`): the GPU sees it.
 pub(crate) fn backs(at: usize) -> bool {
-    mine().range(..=at).next_back().is_some_and(|(&s, b)| at < s + b.len)
+    block_range(at).is_some()
 }
 
 /// The title frees (`release`) or decommits `[at, at + len)` (len 0: from `at` to the end of its
@@ -479,7 +528,10 @@ fn create_pool(c: &Client) -> Option<PagePool> {
     // it is 0.37 ms, ~5 ms a present, for 72 MB more held (cpu-perf-1 l3 against c1, 2026-11-28).
     // It also takes the pool far from the copy numbers' limit (4,095 chunks, audit U1).
     // 64 MiB chunks (cpu-perf-1 measured them; `VICTORY_UMEM_POOL_CHUNK_MB`, never set, removed).
-    let chunk = 64 * MIB;
+    // On native Windows, lazy first-touch pool chunks use 4 MiB granularity so touching sparse
+    // tiles inside the 6.2 GiB TileHeap only imports touched 4 MiB chunks into WDDM Shared GPU
+    // Memory (~7.96 GiB cap on 16 GB RAM PCs) instead of pinning 64 MiB per touched page.
+    let chunk = if cfg!(windows) && !super::xmem::on_wine() { 4 * MIB } else { 64 * MIB };
     // GTT cached; chunks first shown through a write-combined space go to VRAM ([`pool_show`]).
     // (`VICTORY_UMEM_POOL_KIND=vram|gttwc`, never used by a measured run, removed with the placement
     // switches, [`TITLE_VRAM_MAX`].)

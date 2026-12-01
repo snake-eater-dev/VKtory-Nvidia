@@ -159,15 +159,33 @@ pub extern "system" fn XMemVirtualAlloc(
         kind |= MEM_COMMIT;
         protect = PAGE_READWRITE;
     }
+    // On native Windows with umem enabled, reserve GPU-attribute allocations as Win32 placeholders
+    // (0 RAM, 0 pagefile commit) so umem::commit_prot can back them with 4 MiB SEC_RESERVE lazy
+    // chunks, importing into WDDM Shared GPU Memory only on first CPU fault or GPU reference.
+    let lazy_gpu = cfg!(windows)
+        && !on_wine()
+        && constrained
+        && !placeholder
+        && kind & MEM_COMMIT != 0
+        && protect == PAGE_READWRITE
+        && size >= (64 << 10)
+        && size % (64 << 10) == 0
+        && super::umem::will_commit_lazy(asked, size);
+    let alloc_kind = if lazy_gpu {
+        (kind & !(MEM_COMMIT | MEM_WRITE_WATCH)) | MEM_RESERVE | MEM_RESERVE_PLACEHOLDER
+    } else {
+        kind
+    };
+    let alloc_protect = if lazy_gpu { PAGE_NOACCESS } else { protect };
     // SAFETY: the title's own arguments, cleaned of console bits; the
     // parameter points at `requirements`, which outlives the call.
-    let at = unsafe {
+    let mut at = unsafe {
         VirtualAlloc2(
             GetCurrentProcess(),
             base,
             size,
-            kind,
-            protect,
+            alloc_kind,
+            alloc_protect,
             if constrained {
                 &mut parameter
             } else {
@@ -205,7 +223,26 @@ pub extern "system" fn XMemVirtualAlloc(
     // `VICTORY_UMEM=1`: a buffer object of GPU memory under what Wine committed (every
     // reservation is committed whole then, `commit_whole`).
     if !at.is_null() && !placeholder && constrained && kind & MEM_COMMIT != 0 {
-        super::umem::commit_range(asked, protect, false, at as usize, size);
+        let committed = super::umem::commit_range(asked, protect, false, at as usize, size);
+        if lazy_gpu && !committed {
+            // Replace the placeholder with ordinary committed memory so the title never gets an
+            // uncommitted PAGE_NOACCESS placeholder if umem unexpectedly declined.
+            let replaced = unsafe {
+                VirtualAlloc2(
+                    GetCurrentProcess(),
+                    at,
+                    size,
+                    MEM_RESERVE | MEM_COMMIT | MEM_REPLACE_PLACEHOLDER,
+                    protect,
+                    std::ptr::null_mut(),
+                    0,
+                )
+            };
+            if replaced.is_null() {
+                unsafe { VirtualFree(at, 0, MEM_RELEASE) };
+                at = std::ptr::null_mut();
+            }
+        }
     }
     if whole && !at.is_null() {
         committed_whole().insert(at as usize, size);
@@ -329,6 +366,20 @@ pub extern "system" fn XMemVirtualQuery(
                 info.host.Protect = PAGE_READWRITE;
                 info.host.Type = MEM_PRIVATE;
             }
+        } else if let Some((b, bsize)) = super::umem::block_range(at) {
+            // Direct umem blocks backed by lazy SEC_RESERVE chunks on native Windows stay
+            // MEM_RESERVE until first touch; report them as the contiguous committed graphics
+            // allocation the title asked for (e.g. for xboxbvhbuilder.dll).
+            let page = at / PAGE * PAGE;
+            info.host.BaseAddress = page as *mut c_void;
+            info.host.AllocationBase = b as *mut c_void;
+            info.host.AllocationProtect = PAGE_READWRITE;
+            info.host.RegionSize = b + bsize - page;
+            if info.host.State != MEM_COMMIT {
+                info.host.State = MEM_COMMIT;
+                info.host.Protect = PAGE_READWRITE;
+            }
+            info.host.Type = MEM_PRIVATE;
         }
         info.flags = if info.host.State == MEM_COMMIT {
             GRAPHICS
@@ -2602,9 +2653,29 @@ extern "system" fn title_virtual_free(address: *mut c_void, size: usize, kind: u
             } else {
                 let end = if size == 0 { base + bytes } else { at.saturating_add(size).min(base + bytes) };
                 drop(whole);
-                // SAFETY: committed read-write memory of the title's, which
-                // it gives up.
-                unsafe { std::ptr::write_bytes(at as *mut u8, 0, end - at) };
+                // Zero only already-committed pages so untouched lazy SEC_RESERVE chunks
+                // (already all zeros) are not materialized just to write zeros.
+                let mut cur = at;
+                while cur < end {
+                    let mut mbi = MEMORY_BASIC_INFORMATION::default();
+                    let ok = unsafe {
+                        VirtualQueryEx(
+                            GetCurrentProcess(),
+                            cur as *const c_void,
+                            &mut mbi,
+                            size_of::<MEMORY_BASIC_INFORMATION>(),
+                        )
+                    };
+                    if ok == 0 || mbi.RegionSize == 0 {
+                        break;
+                    }
+                    let next = (mbi.BaseAddress as usize).saturating_add(mbi.RegionSize).min(end);
+                    if mbi.State == MEM_COMMIT && (mbi.Protect & 0xff) == PAGE_READWRITE && next > cur {
+                        // SAFETY: committed read-write memory of the title's, which it gives up.
+                        unsafe { std::ptr::write_bytes(cur as *mut u8, 0, next - cur) };
+                    }
+                    cur = next.max(cur + 4096);
+                }
                 return 1;
             }
         }

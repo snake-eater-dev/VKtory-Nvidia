@@ -1,0 +1,1 @@
+powershell -ExecutionPolicy Bypass -File .\tools\play.ps1 -NoAutoPress

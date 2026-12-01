@@ -10,6 +10,8 @@ param(
     [string]$BinDir = "",
     [string]$TitleExe = "",
     [int]$RunSecs = 0,
+    [ValidateSet("", "series-x", "series-s")]
+    [string]$Console = "",
     [switch]$NoStoreWarm,
     [switch]$NoAutoPress
 )
@@ -81,22 +83,30 @@ $env:VKB_LIVE_SHOT = Join-Path $RunDir "shot"
 $env:VKB_STATS     = "1"
 
 $KeysFile = Join-Path $RunDir "keys.txt"
-if (-not $NoAutoPress -and $env:AUTOPRESS -ne "0") {
+if ($NoAutoPress -and $env:AUTOPRESS -ne "0") {
     Set-Content -Path $KeysFile -Value "" -Encoding ASCII
     $env:VICTORY_KEYS_FILE = $KeysFile
 }
+
+if (-not $Console -and $env:VKTORY_CONSOLE) { $Console = $env:VKTORY_CONSOLE }
+if ($Console -and $Console -notin @("series-x", "series-s")) {
+    throw "Invalid VKTORY_CONSOLE / -Console value '$Console' (expected 'series-x' or 'series-s')"
+}
+
+$VictoryArgs = @("run", "`"$TitleExe`"", "--execute")
+if ($Console) { $VictoryArgs += @("--console", $Console) }
 
 $LogPath = Join-Path $RunDir "log.txt"
 Write-Host "Run folder: $RunDir"
 
 $Proc = Start-Process -FilePath $VictoryExe `
-    -ArgumentList @("run", "`"$TitleExe`"", "--execute") `
+    -ArgumentList $VictoryArgs `
     -RedirectStandardOutput $LogPath `
     -RedirectStandardError (Join-Path $RunDir "stderr.txt") `
     -PassThru
 
 $AutoJob = $null
-if (-not $NoAutoPress -and $env:AUTOPRESS -ne "0") {
+if ($NoAutoPress -and $env:AUTOPRESS -ne "0") {
     $AutoJob = Start-Job -ArgumentList $KeysFile, $LogPath, $Proc.Id -ScriptBlock {
         param($kfile, $lfile, $procId)
         Start-Sleep -Seconds 5
@@ -116,6 +126,7 @@ if (-not $NoAutoPress -and $env:AUTOPRESS -ne "0") {
 if ($RunSecs -gt 0) {
     if (-not $Proc.WaitForExit($RunSecs * 1000)) {
         Stop-Process -Id $Proc.Id -Force -ErrorAction SilentlyContinue
+        $Proc.WaitForExit(5000) | Out-Null
     }
 } else {
     $Proc.WaitForExit()

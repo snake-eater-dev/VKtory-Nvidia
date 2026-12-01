@@ -15,6 +15,7 @@ pub mod lockwait;
 use std::sync::atomic::Ordering::Relaxed;
 mod binds;
 pub mod switches;
+mod lazy;
 mod mapping;
 mod os;
 pub mod loud;
@@ -122,6 +123,10 @@ pub struct Config {
     /// `TITLE_VRAM_MAX`). For callers that still read the memory with the CPU (VRAM reads: 0.01 GB/s).
     /// Pools keep the kind they are created with (their creator chooses).
     pub force_kind: Option<Kind>,
+    /// Windows: when set (e.g. `Some(4 * MIB)`), `commit_prot` into a Win32 placeholder backs the
+    /// range with `SEC_RESERVE` lazy chunks of at most this size (0 RAM, 0 pagefile commit, and
+    /// 0 WDDM GPU memory until first CPU fault or GPU reference). `None` keeps eager allocation.
+    pub lazy_commit_chunk: Option<u64>,
     pub log: LogFn,
 }
 impl Default for Config {
@@ -135,6 +140,7 @@ impl Default for Config {
             device_index: None,
             full_features: false,
             force_kind: None,
+            lazy_commit_chunk: None,
             log: Arc::new(|s| eprintln!("umem: {s}")),
         }
     }
@@ -311,6 +317,8 @@ struct State {
     /// outside the lock now (`mapping`); `Memory::idle` is signalled when one is dropped.
     busy: BTreeMap<usize, usize>,
     busy_chunks: HashMap<u32, u32>,
+    /// Lazy chunks currently being committed and imported into Vulkan (`lazy.rs`).
+    materializing: std::collections::HashSet<u32>,
     /// `UMEM_LAZY_UNBIND`: title ranges unviewed but left bound on the GPU (start -> end, chunk,
     /// chunk offset of start). A bind of the range replaces its entry; the ones naming a chunk range
     /// are unbound before that range is freed (`unbind_stale`).
@@ -354,7 +362,7 @@ impl State {
         State { next_block: 0, next_chunk: 0, blocks: HashMap::new(), maps: BTreeMap::new(), chunks: HashMap::new(),
             pools: HashMap::new(), windows: HashMap::new(), pending: Vec::new(), pending_ranges: BTreeMap::new(), graveyard: Vec::new(),
             by_kind: Default::default(), stats: Stats::default(),
-            busy: BTreeMap::new(), busy_chunks: HashMap::new(), stale: BTreeMap::new(), stale_age: std::collections::VecDeque::new(), stale_count: 0, lazy_now: false, host: BTreeMap::new() }
+            busy: BTreeMap::new(), busy_chunks: HashMap::new(), materializing: std::collections::HashSet::new(), stale: BTreeMap::new(), stale_age: std::collections::VecDeque::new(), stale_count: 0, lazy_now: false, host: BTreeMap::new() }
     }
 }
 
@@ -854,7 +862,13 @@ impl Memory {
     }
 
     #[cfg(windows)]
-    unsafe fn import_host_backing(&self, kind: Kind, backing: os::Backing) -> Result<RawChunk> {
+    pub(crate) unsafe fn make_lazy_chunk(&self, size: u64) -> Result<RawChunk> {
+        let backing = os::Backing::create_section_reserved(size)?;
+        Ok(RawChunk { memory: vk::DeviceMemory::null(), buffer: vk::Buffer::null(), backing, device_address: 0 })
+    }
+
+    #[cfg(windows)]
+    pub(crate) unsafe fn import_host_backing(&self, kind: Kind, backing: os::Backing) -> Result<RawChunk> {
         let ty = self.types[kind.index()].ok_or(Error::NoMemoryType(kind))?;
         let mut flags = vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
         let mut imp = vk::ImportMemoryHostPointerInfoEXT::default()
@@ -910,8 +924,8 @@ impl Memory {
 
     /// Frees a chunk made by [`Self::make_chunk`] that was never booked (no mapping, bind or GPU use named it).
     pub(crate) unsafe fn free_raw_chunk(&self, raw: RawChunk) {
-        self.device.destroy_buffer(raw.buffer, None);
-        self.device.free_memory(raw.memory, None);
+        if raw.buffer != vk::Buffer::null() { self.device.destroy_buffer(raw.buffer, None); }
+        if raw.memory != vk::DeviceMemory::null() { self.device.free_memory(raw.memory, None); }
         raw.backing.close();
     }
 
@@ -925,7 +939,9 @@ impl Memory {
         st.chunks.insert(id, Chunk { kind, memory, buffer, backing, size, device_address: da,
             free: FreeList::new(size), dedicated });
         st.by_kind[kind.index()].push(id);
-        self.held[kind.index()].fetch_add(size, Relaxed);
+        if memory != vk::DeviceMemory::null() {
+            self.held[kind.index()].fetch_add(size, Relaxed);
+        }
         st.stats.chunks_created += 1;
         id
     }
@@ -934,9 +950,13 @@ impl Memory {
         self.unbind_stale(st, id, 0, u64::MAX);
         if let Some(c) = st.chunks.remove(&id) {
             bindlog::line(format_args!("chunk dead {id} da={:#x} size={:#x}", c.device_address, c.size));
-            self.bury(st, c.backing, c.buffer, c.memory);
+            if c.memory == vk::DeviceMemory::null() {
+                c.backing.close();
+            } else {
+                self.bury(st, c.backing, c.buffer, c.memory);
+                self.held[c.kind.index()].fetch_sub(c.size, Relaxed);
+            }
             st.by_kind[c.kind.index()].retain(|&x| x != id);
-            self.held[c.kind.index()].fetch_sub(c.size, Relaxed);
             st.stats.chunks_freed += 1;
         }
     }
@@ -1121,20 +1141,23 @@ impl Memory {
                 // overestimate by the first record's length; `locate_span` cuts at the window's end.)
                 let c = &st.chunks[&chunk];
                 let off = chunk_off + (s - start as u64);
+                let mem_raw = vk::Handle::as_raw(c.memory);
+                let backing_da = if mem_raw == 0 { 0 } else { c.device_address + off };
                 let _l = crate::span!("book lookup insert");
                 let rec = self.lookup.insert(RecordData { start: s, len: hi - s, buffer: vk::Handle::as_raw(w.buffer),
-                    buffer_offset: s - (idx << WIN_SHIFT), device_base: w.da, run, backing: c.device_address + off,
-                    memory: vk::Handle::as_raw(c.memory), memory_off: off, memory_size: c.size, kind: c.kind.index() as u64 }).map_err(Error::Invalid)?;
+                    buffer_offset: s - (idx << WIN_SHIFT), device_base: w.da, run, backing: backing_da,
+                    memory: mem_raw, memory_off: off, memory_size: c.size, kind: c.kind.index() as u64 }).map_err(Error::Invalid)?;
                 recs.push((rec, s, hi - s));
                 s = hi;
             }
         }
         crate::timeline::mapped(start as u64, len);
         if bind && !host_only {
-            let c = &st.chunks[&chunk];
-            let mem = c.memory;
-            let _q = crate::span!("book queue_bind");
-            self.queue_bind(st, start, len, mem, chunk_off)?;
+            let mem = st.chunks[&chunk].memory;
+            if mem != vk::DeviceMemory::null() {
+                let _q = crate::span!("book queue_bind");
+                self.queue_bind(st, start, len, mem, chunk_off)?;
+            }
         }
         st.maps.insert(start, Mapping { len, block, recs, chunk, chunk_off, run, cpu });
         st.stats.maps_entered += 1;
@@ -1159,7 +1182,7 @@ impl Memory {
             let me = ms + m.len as usize;
             removed.push((ms.max(s), (me.min(e) - ms.max(s)) as u64, m.cpu));
             crate::timeline::unmapped(ms.max(s) as u64, (me.min(e) - ms.max(s)) as u64);
-            if unbind {
+            if unbind && st.chunks.get(&m.chunk).is_some_and(|c| c.memory != vk::DeviceMemory::null()) {
                 let (from, to) = (ms.max(s), me.min(e));
                 if st.lazy_now {
                     // Left bound on the GPU (`UMEM_LAZY_UNBIND`): unbound when its window ends, before its
@@ -1296,7 +1319,12 @@ impl Memory {
     /// call while textures stream in, most of it waiting for the lock; streaming.md, s1). The bytes that follow
     /// are the record's run (mappings that continue in the same chunk), cut at the chunk's end.
     pub fn memory_of(&self, cpu: usize) -> Option<(vk::DeviceMemory, u64, u64, u32)> {
-        let d = self.lookup.get(cpu as u64)?;
+        let mut d = self.lookup.get(cpu as u64)?;
+        if d.memory == 0 {
+            let _ = self.ensure_materialized_at(cpu);
+            d = self.lookup.get(cpu as u64)?;
+            if d.memory == 0 { return None; }
+        }
         let delta = cpu as u64 - d.start;
         let off = d.memory_off + delta;
         if off >= d.memory_size {
@@ -1333,7 +1361,12 @@ impl Memory {
     /// one lookup for both.
     #[inline]
     pub fn locate_span(&self, cpu: usize, len: u64) -> Option<GpuLocation> {
-        let d = self.lookup.get(cpu as u64)?;
+        let mut d = self.lookup.get(cpu as u64)?;
+        if d.memory == 0 {
+            let _ = self.ensure_materialized_at(cpu);
+            d = self.lookup.get(cpu as u64)?;
+            if d.memory == 0 { return None; }
+        }
         let delta = cpu as u64 - d.start;
         let offset = d.buffer_offset + delta;
         let mut remaining = d.len - delta;
@@ -1358,11 +1391,17 @@ impl Memory {
         let cpu = cpu as u64;
         let win = WIN_SIZE - (cpu & (WIN_SIZE - 1));
         let want = len.min(win);
+        let materialize = want <= 128 * MIB;
         let Some(d) = self.lookup.get(cpu) else { return 0 };
         let mut end = d.start + d.run;
         while end - cpu < want {
             match self.lookup.get(end) {
-                Some(n) if n.start == end => end = n.start + n.run,
+                Some(n) if n.start == end => {
+                    if materialize && n.memory == 0 {
+                        let _ = self.ensure_materialized_at(end as usize);
+                    }
+                    end = n.start + n.run;
+                }
                 _ => break,
             }
         }
@@ -1378,7 +1417,12 @@ impl Memory {
     /// `title_written` asks per 64 KiB page. Bytes left: to the end of the record (a mapping's part in one window),
     /// at most the mapping's; a record read while its mapping is replaced reads as not mapped.
     pub fn backing_of(&self, cpu: usize) -> Option<(u64, u64)> {
-        let d = self.lookup.get(cpu as u64)?;
+        let mut d = self.lookup.get(cpu as u64)?;
+        if d.memory == 0 {
+            let _ = self.ensure_materialized_at(cpu);
+            d = self.lookup.get(cpu as u64)?;
+            if d.memory == 0 { return None; }
+        }
         let delta = cpu as u64 - d.start;
         Some((d.backing + delta, d.len - delta))
     }
@@ -1386,7 +1430,12 @@ impl Memory {
     /// Like `gpu_address_of`, plus how many bytes remain in the mapping.
     #[inline]
     pub fn locate(&self, cpu: usize) -> Option<GpuLocation> {
-        let d = self.lookup.get(cpu as u64)?;
+        let mut d = self.lookup.get(cpu as u64)?;
+        if d.memory == 0 {
+            let _ = self.ensure_materialized_at(cpu);
+            d = self.lookup.get(cpu as u64)?;
+            if d.memory == 0 { return None; }
+        }
         let delta = cpu as u64 - d.start;
         let offset = d.buffer_offset + delta;
         Some(GpuLocation { buffer: <vk::Buffer as vk::Handle>::from_raw(d.buffer), offset,
@@ -1396,6 +1445,7 @@ impl Memory {
 
 impl Drop for Memory {
     fn drop(&mut self) {
+        lazy::unregister(self);
         unsafe {
             let mut st = crate::lockwait::lock(&self.state).unwrap();
             for (&s, m) in st.maps.iter() { os::map_none(s, m.len); }

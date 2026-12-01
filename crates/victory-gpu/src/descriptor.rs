@@ -251,8 +251,8 @@ impl View {
 
 
 /// The view recorded at `handle`, if one is (and its resource is alive).
-#[cfg(test)]
-fn view(handle: u64) -> Option<View> {
+#[cfg(any(windows, test))]
+pub(crate) fn view(handle: u64) -> Option<View> {
     if handle == 0 {
         return None;
     }

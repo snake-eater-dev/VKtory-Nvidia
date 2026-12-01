@@ -103,15 +103,46 @@ impl Memory {
     }
 
     /// Step 3 of the unmapping operations: replace the removed pieces mapped for the CPU by reservations
-    /// (a GPU-only piece has nothing mapped), then drop the claim.
+    /// (a GPU-only piece has nothing mapped), then drop the claim. Contiguous CPU pieces are merged first
+    /// so Windows coalesces adjacent sub-placeholders back into one placeholder.
     fn finish_unmap(&self, removed: &[(usize, u64, bool)], c: Claim) {
-        for &(a, l, cpu) in removed {
-            if cpu {
-                unsafe { os::map_none(a, l) };
+        let mut cpu_ranges: Vec<(usize, u64)> = removed.iter().filter(|r| r.2).map(|&(a, l, _)| (a, l)).collect();
+        cpu_ranges.sort_unstable_by_key(|&(a, _)| a);
+        let mut merged: Vec<(usize, u64)> = Vec::with_capacity(cpu_ranges.len());
+        for (a, l) in cpu_ranges {
+            if let Some(last) = merged.last_mut() {
+                if last.0.saturating_add(last.1 as usize) == a {
+                    last.1 += l;
+                    continue;
+                }
             }
+            merged.push((a, l));
+        }
+        for (a, l) in merged {
+            unsafe { os::map_none(a, l) };
         }
         let mut st = self.lock_state();
         self.unclaim(&mut st, c);
+    }
+
+    #[cfg(windows)]
+    unsafe fn make_lazy_extents(&self, len: u64, chunk_size: u64) -> Result<Vec<(u64, u64, crate::RawChunk)>> {
+        let mut out = Vec::new();
+        let mut off = 0u64;
+        while off < len {
+            let n = (len - off).min(chunk_size);
+            match self.make_lazy_chunk(n) {
+                Ok(raw) => out.push((off, n, raw)),
+                Err(e) => {
+                    for (_, _, raw) in out {
+                        self.free_raw_chunk(raw);
+                    }
+                    return Err(e);
+                }
+            }
+            off += n;
+        }
+        Ok(out)
     }
 
     /// Allocate `len` bytes of `kind` and map them at exactly `addr`.
@@ -143,48 +174,99 @@ impl Memory {
         let existing_host = os::is_committed_private(addr, len);
         #[cfg(not(windows))]
         let existing_host = false;
-        let (kind_got, extents) = unsafe {
-            if existing_host {
-                #[cfg(windows)]
-                {
-                    let (k, e) = self.alloc_existing_host(&mut st, kind, addr, len)?;
-                    (k, e)
-                }
-                #[cfg(not(windows))]
-                unreachable!()
-            } else {
-                match self.alloc_extents(&mut st, kind, len) {
-                    Ok(e) => (kind, e),
-                    Err(Error::OutOfMemory(_)) if kind == Kind::Vram && self.has_kind(Kind::GttWriteCombined) => {
-                        st.stats.spills += 1;
-                        self.log(&format!("VRAM full ({} MiB held), spilling {} KiB commit at {addr:#x} to GTT write-combined",
-                            self.held[0].load(Relaxed) >> 20, len >> 10));
-                        (Kind::GttWriteCombined, self.alloc_extents(&mut st, Kind::GttWriteCombined, len)?)
+        #[cfg(windows)]
+        let lazy_chunk = if !existing_host && prot == Prot::ReadWrite && addr % 65536 == 0 && len % 65536 == 0 {
+            self.cfg.lazy_commit_chunk.map(|cs| (cs.min(self.max_bo).max(65536) / 65536) * 65536)
+        } else {
+            None
+        };
+        #[cfg(not(windows))]
+        let lazy_chunk: Option<u64> = None;
+
+        let (kind_got, extents, claim) = if let Some(cs) = lazy_chunk {
+            #[cfg(windows)]
+            {
+                crate::lazy::register(self);
+                let mut claim = st.claim(vec![(addr, end)], vec![]);
+                drop(held);
+                drop(st);
+                let raw_chunks = match unsafe { self.make_lazy_extents(len, cs) } {
+                    Ok(v) => v,
+                    Err(e) => {
+                        let mut st = self.lock_state();
+                        self.unclaim(&mut st, claim);
+                        return Err(e);
                     }
-                    Err(e) => return Err(e),
+                };
+                st = self.lock_state();
+                let mut extents = Vec::with_capacity(raw_chunks.len());
+                for (off, n, raw) in raw_chunks {
+                    let id = self.enter_chunk(&mut st, kind, n, true, raw);
+                    st.chunks.get_mut(&id).unwrap().free.alloc(n, PAGE).unwrap();
+                    self.used[kind.index()].fetch_add(n, Relaxed);
+                    *st.busy_chunks.entry(id).or_insert(0) += 1;
+                    claim.chunks.push(id);
+                    extents.push(crate::ExtentState { block_off: off, len: n, chunk: id, chunk_off: 0 });
                 }
+                (kind, extents, claim)
             }
+            #[cfg(not(windows))]
+            {
+                let _ = cs;
+                unreachable!()
+            }
+        } else {
+            let (kind_got, extents) = unsafe {
+                if existing_host {
+                    #[cfg(windows)]
+                    {
+                        self.alloc_existing_host(&mut st, kind, addr, len)?
+                    }
+                    #[cfg(not(windows))]
+                    unreachable!()
+                } else {
+                    match self.alloc_extents(&mut st, kind, len) {
+                        Ok(e) => (kind, e),
+                        Err(Error::OutOfMemory(_)) if kind == Kind::Vram && self.has_kind(Kind::GttWriteCombined) => {
+                            st.stats.spills += 1;
+                            self.log(&format!("VRAM full ({} MiB held), spilling {} KiB commit at {addr:#x} to GTT write-combined",
+                                self.held[0].load(Relaxed) >> 20, len >> 10));
+                            (Kind::GttWriteCombined, self.alloc_extents(&mut st, Kind::GttWriteCombined, len)?)
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
+            };
+            let claim = st.claim(vec![(addr, end)], extents.iter().map(|x| x.chunk).collect());
+            drop(held);
+            (kind_got, extents, claim)
         };
         let id = st.next_block;
         st.next_block += 1;
         let backings: Vec<Backing> = extents.iter().map(|x| st.chunks[&x.chunk].backing).collect();
-        let claim = st.claim(vec![(addr, end)], extents.iter().map(|x| x.chunk).collect());
-        drop(held);
+        let lazy_commit = lazy_chunk.is_some();
         drop(st);
 
         let mut mapped = 0;
         let mut res = Ok(());
         for (x, &backing) in extents.iter().zip(&backings) {
-            if let Err(e) = unsafe { backing.map_at(x.chunk_off, x.len, addr + x.block_off as usize, prot) } {
+            let r = if lazy_commit {
+                #[cfg(windows)]
+                { unsafe { backing.map_at_lazy(x.chunk_off, x.len, addr + x.block_off as usize) } }
+                #[cfg(not(windows))]
+                unreachable!()
+            } else {
+                unsafe { backing.map_at(x.chunk_off, x.len, addr + x.block_off as usize, prot) }
+            };
+            if let Err(e) = r {
                 res = Err(e);
                 break;
             }
             mapped += 1;
         }
-        if res.is_err() {
-            for x in extents.iter().take(mapped) {
-                unsafe { os::map_none(addr + x.block_off as usize, x.len) };
-            }
+        if res.is_err() && mapped > 0 {
+            let mapped_len: u64 = extents.iter().take(mapped).map(|x| x.len).sum();
+            unsafe { os::map_none(addr, mapped_len) };
         }
 
         let mut st = self.lock_state();
@@ -212,14 +294,22 @@ impl Memory {
         Ok(Block { id, kind: kind_got, requested, addr, len, extents: out })
     }
 
-    /// Step 2 and 3 of the mapping operations: map each piece `(dst, len, chunk, chunk_off, backing)`
+    /// Step 2 and 3 of the mapping operations: map each piece `(dst, len, chunk, chunk_off, backing, lazy)`
     /// read-write (`cpu`; a GPU-only view maps nothing), then enter the ones mapped (in order, up to the
     /// first failure) and drop the claim.
-    fn map_pieces(&self, block: u64, pieces: &[(usize, u64, u32, u64, Backing)], claim: Claim, pool: bool, cpu: bool) -> Result<()> {
+    fn map_pieces(&self, block: u64, pieces: &[(usize, u64, u32, u64, Backing, bool)], claim: Claim, pool: bool, cpu: bool) -> Result<()> {
         let mut res = Ok(());
         let mut mapped = if cpu { 0 } else { pieces.len() };
-        for &(dst, len, _, chunk_off, backing) in pieces.iter().take_while(|_| cpu) {
-            if let Err(e) = unsafe { backing.map_at(chunk_off, len, dst, Prot::ReadWrite) } {
+        for &(dst, len, _, chunk_off, backing, lazy) in pieces.iter().take_while(|_| cpu) {
+            let r = if lazy {
+                #[cfg(windows)]
+                { unsafe { backing.map_at_lazy(chunk_off, len, dst) } }
+                #[cfg(not(windows))]
+                { unsafe { backing.map_at(chunk_off, len, dst, Prot::ReadWrite) } }
+            } else {
+                unsafe { backing.map_at(chunk_off, len, dst, Prot::ReadWrite) }
+            };
+            if let Err(e) = r {
                 res = Err(e);
                 break;
             }
@@ -228,13 +318,20 @@ impl Memory {
         let mut st = self.lock_state();
         let _held = if pool { crate::span!("held pool_view") } else { crate::span!("held view") };
         self.unclaim(&mut st, claim);
-        for &(dst, len, chunk, chunk_off, _) in &pieces[..mapped] {
+        for &(dst, len, chunk, chunk_off, _, lazy) in &pieces[..mapped] {
             // A CPU view replaced by a GPU-only one leaves its old CPU mapping behind; the callers unview
             // first (victory-hle xmem `hide`), so that is our own bookkeeping gone wrong (rule 32).
             let old = self.carve(&mut st, dst, dst + len as usize, false)?;
             if !cpu && old.iter().any(|r| r.2) {
                 crate::loud::fail("umem: GPU-only view over a CPU-mapped range (its CPU mapping stays)", || format!("{dst:#x}+{len:#x}"));
             }
+            #[cfg(windows)]
+            if cpu && lazy && st.chunks[&chunk].memory != ash::vk::DeviceMemory::null() {
+                if let Err(e) = unsafe { os::commit_view(dst, len) } {
+                    res = Err(e);
+                }
+            }
+            let _ = lazy;
             self.insert_mapping(&mut st, dst, len, block, chunk, chunk_off, true, cpu)?;
         }
         res
@@ -250,7 +347,10 @@ impl Memory {
             return Err(Error::Invalid("view outside block / unaligned offset"));
         }
         let st = self.lock_state();
-        let mut st = self.wait_for(st, |st| st.range_free(at, at + len as usize));
+        let mut st = self.wait_for(st, |st| {
+            st.range_free(at, at + len as usize)
+                && st.blocks.get(&block.id).is_none_or(|bs| !bs.extents.iter().any(|x| st.materializing.contains(&x.chunk)))
+        });
         let held = crate::span!("held view");
         let Some(bs) = st.blocks.get(&block.id) else { return Err(Error::UnknownBlock) };
         let mut pieces = vec![];
@@ -260,7 +360,9 @@ impl Memory {
             if lo >= hi {
                 continue;
             }
-            pieces.push((at + (lo - offset) as usize, hi - lo, x.chunk, x.chunk_off + (lo - x.block_off), st.chunks[&x.chunk].backing));
+            let c = &st.chunks[&x.chunk];
+            let lazy = c.memory == ash::vk::DeviceMemory::null();
+            pieces.push((at + (lo - offset) as usize, hi - lo, x.chunk, x.chunk_off + (lo - x.block_off), c.backing, lazy));
         }
         let claim = st.claim(vec![(at, at + len as usize)], pieces.iter().map(|p| p.2).collect());
         drop(held);
@@ -318,7 +420,8 @@ impl Memory {
         let claim = st.claim(removed.iter().map(|&(a, l, _)| (a, a + l as usize)).collect(), vec![]);
         let bs = st.blocks.remove(&block.id).unwrap();
         for x in bs.extents {
-            self.used[bs.kind.index()].fetch_sub(x.len, Relaxed);
+            let ck = st.chunks.get(&x.chunk).map_or(bs.kind, |c| c.kind);
+            self.used[ck.index()].fetch_sub(x.len, Relaxed);
             unsafe { self.free_piece(&mut st, x.chunk, x.chunk_off, x.len) };
         }
         drop(held);
@@ -331,13 +434,17 @@ impl Memory {
     /// Only the parts this library maps are touched; GPU access is unaffected.
     pub fn protect(&self, addr: usize, len: u64, prot: Prot) -> Result<()> {
         Self::check_range(addr, len)?;
+        if prot != Prot::None {
+            self.ensure_materialized_range(addr, len)?;
+        }
         let (s, e) = (addr, addr + len as usize);
         let st = self.lock_state();
         let mut st = self.wait_for(st, |st| st.range_free(s, e));
         let held = crate::span!("held protect");
         // (A GPU-only view has no CPU mapping to protect: an mprotect there would change the caller's reservation.)
         let parts: Vec<(usize, usize)> = st.maps.range(..e).rev().take_while(|(&ms, m)| ms + m.len as usize > s)
-            .filter(|(_, m)| m.cpu).map(|(&ms, m)| (ms.max(s), (ms + m.len as usize).min(e))).collect();
+            .filter(|(_, m)| m.cpu && !(prot == Prot::None && st.chunks[&m.chunk].memory == ash::vk::DeviceMemory::null()))
+            .map(|(&ms, m)| (ms.max(s), (ms + m.len as usize).min(e))).collect();
         let claim = st.claim(vec![(s, e)], vec![]);
         drop(held);
         drop(st);
@@ -368,9 +475,14 @@ impl Memory {
             };
             let n = (out.len() - done).min(ms + m.len as usize - a);
             let off = m.chunk_off + (a - ms) as u64;
-            let backing = st.chunks[&m.chunk].backing;
-            // SAFETY: reads `n` bytes from our own chunk backing.
-            unsafe { backing.read_at(off, &mut out[done..done + n]) }?;
+            let c = &st.chunks[&m.chunk];
+            if c.memory == ash::vk::DeviceMemory::null() {
+                // Untouched lazy chunk: all pages are zero.
+                out[done..done + n].fill(0);
+            } else {
+                // SAFETY: reads `n` bytes from our own chunk backing.
+                unsafe { c.backing.read_at(off, &mut out[done..done + n]) }?;
+            }
             done += n;
         }
         Ok(())
@@ -430,12 +542,29 @@ impl Memory {
         let mut made: Vec<(usize, crate::RawChunk, Kind)> = Vec::new();
         let result = loop {
             let st = self.lock_state();
-            let mut st = self.wait_for(st, |st| st.range_free(at, at + len as usize));
+            let mut st = self.wait_for(st, |st| {
+                if !st.range_free(at, at + len as usize) {
+                    return false;
+                }
+                if let Some(p) = st.pools.get(&pool.0) {
+                    if offset % PAGE == 0 && offset.checked_add(len).is_some_and(|e| e <= p.size) {
+                        let (first, last) = ((offset / p.chunk_size) as usize, ((offset + len - 1) / p.chunk_size) as usize);
+                        if (first..=last).any(|i| p.backing[i].is_some_and(|(c, _)| st.materializing.contains(&c))) {
+                            return false;
+                        }
+                    }
+                }
+                true
+            });
             let held = crate::span!("held pool_view");
             let Some(p) = st.pools.get(&pool.0) else { break Err(Error::UnknownBlock) };
             let (size, cs, block, kind) = (p.size, p.chunk_size, p.block, want.unwrap_or(p.kind));
             if offset % PAGE != 0 || offset.checked_add(len).map_or(true, |e| e > size) {
                 break Err(Error::Invalid("pool view outside pool / unaligned offset"));
+            }
+            let lazy_ok = cfg!(windows) && cpu && !st.in_host(at, len);
+            if lazy_ok {
+                crate::lazy::register(self);
             }
             let (first, last) = ((offset / cs) as usize, ((offset + len - 1) / cs) as usize);
             let missing: Vec<usize> = (first..=last)
@@ -444,7 +573,15 @@ impl Memory {
             if !missing.is_empty() {
                 drop(held);
                 drop(st);
-                match unsafe { self.make_pool_chunks(&missing, kind, cs) } {
+                let res = if lazy_ok {
+                    #[cfg(windows)]
+                    { unsafe { self.make_pool_chunks_lazy(&missing, kind, cs) } }
+                    #[cfg(not(windows))]
+                    { unsafe { self.make_pool_chunks(&missing, kind, cs) } }
+                } else {
+                    unsafe { self.make_pool_chunks(&missing, kind, cs) }
+                };
+                match res {
                     Ok(mut m) => { made.append(&mut m); continue; }
                     Err(e) => break Err(e),
                 }
@@ -463,13 +600,29 @@ impl Memory {
                 self.used[got.index()].fetch_add(cs, Relaxed);
                 st.pools.get_mut(&pool.0).unwrap().backing[idx] = Some((c, got));
             }
+            if !lazy_ok {
+                let to_mat: Vec<u32> = (first..=last)
+                    .filter_map(|i| st.pools[&pool.0].backing[i].map(|(c, _)| c))
+                    .filter(|c| st.chunks[c].memory == ash::vk::DeviceMemory::null())
+                    .collect();
+                if !to_mat.is_empty() {
+                    drop(held);
+                    drop(st);
+                    if let Err(e) = self.materialize_chunks(&to_mat) {
+                        break Err(e);
+                    }
+                    continue;
+                }
+            }
             let mut pieces = vec![];
             let mut lo = offset;
             while lo < offset + len {
                 let idx = (lo / cs) as usize;
                 let hi = (offset + len).min((idx as u64 + 1) * cs);
                 let chunk = st.pools[&pool.0].backing[idx].expect("pool chunk backed above").0;
-                pieces.push((at + (lo - offset) as usize, hi - lo, chunk, lo - idx as u64 * cs, st.chunks[&chunk].backing));
+                let c = &st.chunks[&chunk];
+                let lazy = c.memory == ash::vk::DeviceMemory::null();
+                pieces.push((at + (lo - offset) as usize, hi - lo, chunk, lo - idx as u64 * cs, c.backing, lazy));
                 lo = hi;
             }
             let claim = st.claim(vec![(at, at + len as usize)], pieces.iter().map(|p| p.2).collect());
@@ -482,6 +635,24 @@ impl Memory {
             unsafe { self.free_raw_chunk(raw) };
         }
         result
+    }
+
+    /// Windows: creates `SEC_RESERVE` lazy chunks (no Vulkan allocation until first touch).
+    #[cfg(windows)]
+    unsafe fn make_pool_chunks_lazy(&self, missing: &[usize], kind: Kind, size: u64) -> Result<Vec<(usize, crate::RawChunk, Kind)>> {
+        let mut made = Vec::with_capacity(missing.len());
+        for &idx in missing {
+            match self.make_lazy_chunk(size) {
+                Ok(raw) => made.push((idx, raw, kind)),
+                Err(e) => {
+                    for (_, raw, _) in made {
+                        self.free_raw_chunk(raw);
+                    }
+                    return Err(e);
+                }
+            }
+        }
+        Ok(made)
     }
 
     /// Makes the pool chunks `missing` (indices) of `size` bytes in `kind`, without the state lock:

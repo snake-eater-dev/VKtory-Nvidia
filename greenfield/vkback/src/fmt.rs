@@ -1,5 +1,26 @@
 //! DXGI format numbers to Vulkan formats.
 use ash::vk::Format as F;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+/// Whether the live Vulkan device supports `VK_FORMAT_D16_UNORM_S8_UINT` as a depth/stencil
+/// attachment (AMD RDNA offers it; NVIDIA GPUs do not and divide by zero in `nvoglv64.dll` if
+/// passed to `vkCreateImage`). Defaults to `true` for offline/unit tests; set by `Dev::new` /
+/// `Dev::from_umem`. When `false`, console D16S8 (DXGI 118..=120) maps to `D32_SFLOAT_S8_UINT`,
+/// matching D24S8 (DXGI 44..=47).
+static D16S8_SUPPORTED: AtomicBool = AtomicBool::new(true);
+
+pub fn set_d16s8_supported(ok: bool) {
+    D16S8_SUPPORTED.store(ok, Ordering::Relaxed);
+}
+
+#[inline]
+fn d16s8_format() -> F {
+    if D16S8_SUPPORTED.load(Ordering::Relaxed) {
+        F::D16_UNORM_S8_UINT
+    } else {
+        F::D32_SFLOAT_S8_UINT
+    }
+}
 
 /// (Vulkan format, bytes per texel). `depth_ok`: the resource may be a depth
 /// target, so typeless formats with a depth twin map to the depth format.
@@ -74,10 +95,11 @@ pub fn dxgi(f: u32, depth_ok: bool) -> Option<(F, u32)> {
         99 => (F::BC7_SRGB_BLOCK, 16),
         87 => (F::B8G8R8A8_UNORM, 4),
         // Console formats (d3d12_x): D16_UNORM_S8_UINT and its depth and stencil views.
-        118 => (F::D16_UNORM_S8_UINT, 4),
-        119 if depth_ok => (F::D16_UNORM_S8_UINT, 4),
+        // Falls back to D32_SFLOAT_S8_UINT on GPUs without D16_UNORM_S8_UINT (e.g. NVIDIA).
+        118 => (d16s8_format(), 4),
+        119 if depth_ok => (d16s8_format(), 4),
         119 => (F::R16_UNORM, 2),
-        120 if depth_ok => (F::D16_UNORM_S8_UINT, 4),
+        120 if depth_ok => (d16s8_format(), 4),
         120 => (F::R8_UINT, 1),
         91 => (F::B8G8R8A8_SRGB, 4),
         _ => {
@@ -304,5 +326,42 @@ mod tests {
         assert_eq!(dxgi(115, false).map(|f| f.1), frame::tiling::format(115).map(|t| t.bytes));
         assert_eq!(dxgi(115, false).unwrap().1, 2);
         assert_eq!(dxgi(45, true).unwrap().0, F::D32_SFLOAT_S8_UINT);
+    }
+
+    #[test]
+    fn d16s8_falls_back_to_d32s8_when_unsupported() {
+        let prev = D16S8_SUPPORTED.load(Ordering::Relaxed);
+        set_d16s8_supported(true);
+        assert_eq!(dxgi(118, true), Some((F::D16_UNORM_S8_UINT, 4)));
+        assert_eq!(dxgi(119, true), Some((F::D16_UNORM_S8_UINT, 4)));
+        assert_eq!(dxgi(120, true), Some((F::D16_UNORM_S8_UINT, 4)));
+        set_d16s8_supported(false);
+        assert_eq!(dxgi(118, true), Some((F::D32_SFLOAT_S8_UINT, 4)));
+        assert_eq!(dxgi(119, true), Some((F::D32_SFLOAT_S8_UINT, 4)));
+        assert_eq!(dxgi(120, true), Some((F::D32_SFLOAT_S8_UINT, 4)));
+        assert_eq!(dxgi(119, false), Some((F::R16_UNORM, 2)));
+        assert_eq!(dxgi(120, false), Some((F::R8_UINT, 1)));
+        set_d16s8_supported(prev);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn host_gpu_supports_resolved_d16s8_format() {
+        let d = crate::dev::Dev::new().expect("Dev::new on Windows Vulkan");
+        let (f, _) = dxgi(118, true).expect("DXGI 118 mapped");
+        let feats = unsafe { d.instance.get_physical_device_format_properties(d.phys, f) }.optimal_tiling_features;
+        assert!(feats.contains(ash::vk::FormatFeatureFlags::DEPTH_STENCIL_ATTACHMENT), "resolved DXGI 118 format {f:?} must support DEPTH_STENCIL_ATTACHMENT");
+        // Every non-96-bit (RGB32) mapped DXGI format must be supported for optimal tiling on the host GPU.
+        for code in 1..=120u32 {
+            if matches!(code, 5..=8) {
+                continue;
+            }
+            for depth in [false, true] {
+                if let Some((vf, _)) = dxgi(code, depth) {
+                    let opt = unsafe { d.instance.get_physical_device_format_properties(d.phys, vf) }.optimal_tiling_features;
+                    assert!(!opt.is_empty(), "DXGI {code} (depth={depth}) -> {vf:?} has empty optimal_tiling_features");
+                }
+            }
+        }
     }
 }

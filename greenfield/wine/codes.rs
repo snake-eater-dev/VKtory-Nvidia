@@ -104,8 +104,11 @@ pub const OP_LIVE_HOTKEY: u32 = 30;
 /// the title's previous Present, a2 = the title thread's CPU us in that time, a3 = heap-sync us (all
 /// threads), a4 = DirectStorage requests, a5 = DirectStorage KiB. ret 0; never waits.
 pub const OP_LIVE_FRAME: u32 = 31;
+/// Windows lazy umem materialization: a0 = address, a1 = length (0: single-address VEH fault check,
+/// ret 1 if handled / 0 if not ours; >0: materialize every lazy chunk in `[a0, a0 + a1)`, ret 0 ok).
+pub const OP_ENSURE: u32 = 32;
 /// Entries of vkback-unix's call table (every call above).
-pub const LIVE_OP_COUNT: usize = OP_LIVE_FRAME as usize + 1;
+pub const LIVE_OP_COUNT: usize = OP_ENSURE as usize + 1;
 /// Entries of umem-unix's call table: OP_HELLO..=OP_LAST_ERROR; the OP_LIVE_* calls are vkback-unix's
 /// only. Both counts derive from the last call of their table, and each table's array type
 /// (`[Entry; N]`) makes a missing or extra entry a build error. (OP_COUNT 27 was hand-kept,

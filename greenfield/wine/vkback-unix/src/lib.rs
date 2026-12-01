@@ -152,6 +152,19 @@ extern "C" fn init(args: *mut c_void) -> i32 {
     let mut cfg = Config::default();
     // vkback renders on this device: every feature, and the surface extensions.
     cfg.full_features = true;
+    #[cfg(windows)]
+    {
+        // On Windows, WDDM caps Shared System GPU Memory at 50% of physical RAM (7.96 GiB on 16 GB).
+        // Backing placeholder commits with 4 MiB SEC_RESERVE lazy chunks keeps untouched regions of
+        // the title's multi-GB boot heaps at 0 bytes of RAM, pagefile commit, and WDDM GTT.
+        let mb: u64 = std::env::var("UMEM_LAZY_COMMIT_MB")
+            .ok()
+            .and_then(|s| s.trim().parse().ok())
+            .unwrap_or(4);
+        if mb > 0 {
+            cfg.lazy_commit_chunk = Some(mb * umem::MIB);
+        }
+    }
     if c.a[1] != 0 { cfg.vram_limit = Some(c.a[1]); }
     if c.a[2] != 0 { cfg.chunk_size = c.a[2]; }
     cfg.log = std::sync::Arc::new(|s| eprintln!("umem: {s}"));
@@ -339,11 +352,21 @@ extern "C" fn last_error(args: *mut c_void) -> i32 {
     0
 }
 
+extern "C" fn ensure(args: *mut c_void) -> i32 {
+    entry(args, |c, m| {
+        if c.a[1] == 0 {
+            i64::from(m.handle_fault(c.a[0] as usize))
+        } else {
+            m.ensure_materialized_range(c.a[0] as usize, c.a[1]).map_or_else(fail, |_| 0)
+        }
+    })
+}
+
 #[no_mangle]
 pub static __wine_unix_call_funcs: [Entry; LIVE_OP_COUNT] = [
     hello, create_bo, map_fd, close_fd, init, commit, commit_attr, view, unview, decommit, protect,
     pool_create, pool_view, pool_release, pool_destroy, pool_kind, locate, stats,
-    budget, gpu_copy, gpu_fill, last_error, live_events, live_stats, live_done, live_guards, cpu_read_slow, live_window, live_remap, live_remaps, live_hotkey, live_frame,
+    budget, gpu_copy, gpu_fill, last_error, live_events, live_stats, live_done, live_guards, cpu_read_slow, live_window, live_remap, live_remaps, live_hotkey, live_frame, ensure,
 ];
 
 /// Native Windows dispatcher with the exact `victory_gpu::unixgate::Dispatcher` signature so

@@ -201,24 +201,61 @@ pub(crate) fn frame_note(frame: u64) {
     unsafe { crate::unixgate::dispatch(c.dispatch, c.funcs, codes::OP_LIVE_FRAME, (&raw mut call).cast()) };
 }
 
+/// Once a second, alongside the frame-rate line: the spread of frame-to-frame
+/// intervals over that second (median, p95, p99, longest), and how many took
+/// over 50 and over 100 ms.
+fn frame_times_line(intervals: &mut Vec<f32>) {
+    if intervals.is_empty() {
+        return;
+    }
+    intervals.sort_unstable_by(f32::total_cmp);
+    let at = |q: f32| intervals[((intervals.len() - 1) as f32 * q).round() as usize];
+    let over = |ms: f32| intervals.iter().filter(|&&t| t > ms).count();
+    tracing::info!(
+        target: "victory_gpu::frame_times",
+        "frame times: {} frames, median {:.1} ms, p95 {:.1}, p99 {:.1}, longest {:.1}; {} over 50 ms, {} over 100 ms",
+        intervals.len(),
+        at(0.5),
+        at(0.95),
+        at(0.99),
+        intervals[intervals.len() - 1],
+        over(50.0),
+        over(100.0)
+    );
+    intervals.clear();
+}
+
 /// Standalone: at each present, once a second, the frame line in the host's format.
 pub(crate) fn frame_presented() {
     struct Line {
         since: std::time::Instant,
+        last_present: Option<std::time::Instant>,
+        intervals: Vec<f32>,
         frames: u64,
         last: [u64; 4],
     }
     static LINE: Mutex<Option<Line>> = Mutex::new(None);
+    let now_inst = std::time::Instant::now();
     let mut l = LINE.lock().unwrap_or_else(|e| e.into_inner());
     let line = l.get_or_insert_with(|| {
         send_window();
-        Line { since: std::time::Instant::now(), frames: 0, last: counters().unwrap_or_default() }
+        Line {
+            since: now_inst,
+            last_present: None,
+            intervals: Vec::with_capacity(128),
+            frames: 0,
+            last: counters().unwrap_or_default(),
+        }
     });
+    if let Some(prev) = line.last_present.replace(now_inst) {
+        line.intervals.push((now_inst - prev).as_secs_f32() * 1000.0);
+    }
     line.frames += 1;
     let elapsed = line.since.elapsed();
     if elapsed < std::time::Duration::from_secs(1) {
         return;
     }
+    frame_times_line(&mut line.intervals);
     send_window();
     let now = counters().unwrap_or_default();
     let frames = line.frames as f64;
@@ -256,7 +293,9 @@ pub(crate) fn frame_presented() {
         "vkback standalone fences: queue signals {} reached {} (pending {}), submits pending {}, done serial {}; blocking waits {} ({} ms total), event waits {}; timestamps written at completion {}; repeated slot reads left out {}",
         call.o[0], call.o[1], call.o[4], call.o[2], call.o[3], w(0), w(1) / 1000, w(2), STAMPS.load(Relaxed), crate::record::DEDUPED_READS.load(Relaxed)
     );
-    *line = Line { since: std::time::Instant::now(), frames: 0, last: now };
+    line.since = std::time::Instant::now();
+    line.frames = 0;
+    line.last = now;
 }
 
 static CLIENT: OnceLock<Option<Client>> = OnceLock::new();

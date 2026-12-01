@@ -2317,6 +2317,53 @@ pub(crate) use live::{live_guard, live_take_written};
 
 /// Registers the handler that takes writes to guarded blocks, once, ahead
 /// of the crash reporter's.
+static LAZY_FAULT: std::sync::OnceLock<fn(usize) -> bool> = std::sync::OnceLock::new();
+
+/// Registers the lazy-backing fault handler (Windows `umem::handle_fault`) so `safecopy` reads
+/// and writes of unmaterialized pool pages materialize them instead of failing the copy.
+pub fn set_lazy_fault(f: fn(usize) -> bool) {
+    let _ = LAZY_FAULT.set(f);
+}
+
+/// Whether a write fault that finds its block guarded no more asks Windows
+/// whether the address is writable before retrying the write
+/// (`VICTORY_FAULT_ASK=1`: always call `VirtualQuery`, as before; off by
+/// default: retry once via [`again`] first to avoid a 0.3-0.4 ms Windows
+/// address-space lock stall).
+fn fault_asks() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_FAULT_ASK").is_some_and(|v| v == "1"))
+}
+
+thread_local! {
+    /// The address this thread's last write fault was sent back to without a
+    /// `VirtualQuery` ([`again`]), how often in a row, and when last.
+    static AGAIN: std::cell::Cell<(usize, u32, Option<std::time::Instant>)> =
+        const { std::cell::Cell::new((0, 0, None)) };
+}
+
+/// Whether this thread's write to `at`, which faulted on a block that is no
+/// longer in `PROTECTED`, is retried once without calling `VirtualQuery`: up
+/// to `most` times in a row for the same address within 1 ms; after that
+/// returns `false` so the caller queries Windows as before (real read-only
+/// faults still reach `writable(at)` / the crash handler immediately after).
+fn again(at: usize, most: u32) -> bool {
+    const NEAR: std::time::Duration = std::time::Duration::from_millis(1);
+    let now = std::time::Instant::now();
+    let (last, times, when) = AGAIN.get();
+    let times = if last == at && when.is_some_and(|when| now.duration_since(when) < NEAR) {
+        times
+    } else {
+        0
+    };
+    if times >= most {
+        AGAIN.set((at, times, Some(now)));
+        return false;
+    }
+    AGAIN.set((at, times + 1, Some(now)));
+    true
+}
+
 pub(crate) fn install() {
     use windows_sys::Win32::Foundation::{EXCEPTION_ACCESS_VIOLATION, NTSTATUS};
     use windows_sys::Win32::System::Diagnostics::Debug::{
@@ -2343,6 +2390,13 @@ pub(crate) fn install() {
             || r.NumberParameters < 2
             || r.ExceptionInformation[0] != WRITE
         {
+            if ours.is_some()
+                && r.ExceptionCode == EXCEPTION_ACCESS_VIOLATION as NTSTATUS
+                && r.NumberParameters >= 2
+                && LAZY_FAULT.get().is_some_and(|f| f(r.ExceptionInformation[1]))
+            {
+                return EXCEPTION_CONTINUE_EXECUTION;
+            }
             return match ours {
                 Some(exit) => fail(exit),
                 None if r.ExceptionCode == EXCEPTION_ACCESS_VIOLATION as NTSTATUS
@@ -2368,8 +2422,13 @@ pub(crate) fn install() {
         // (then nothing waits for the lock), and a copy may have guarded it
         // again since that (then it is ours again, not read-only for some
         // other reason).
-        for _ in 0..3 {
-            if !PROTECTED.any(block, block + 1) && writable(at) {
+        for n in 0..3 {
+            // Guarded no more: opened since this thread faulted. Retry the
+            // write once before asking Windows via `VirtualQuery` (unless
+            // `VICTORY_FAULT_ASK=1` or it is our own safecopy).
+            if !PROTECTED.any(block, block + 1)
+                && ((n == 0 && ours.is_none() && !fault_asks() && again(at, 1)) || writable(at))
+            {
                 return EXCEPTION_CONTINUE_EXECUTION;
             }
             // (Let go again before the next look: the runtime wants the
@@ -2391,7 +2450,13 @@ pub(crate) fn install() {
             return EXCEPTION_CONTINUE_EXECUTION;
         }
         match ours {
-            Some(exit) => fail(exit),
+            Some(exit) => {
+                if LAZY_FAULT.get().is_some_and(|f| f(at)) {
+                    EXCEPTION_CONTINUE_EXECUTION
+                } else {
+                    fail(exit)
+                }
+            }
             None if came_back(at, true) => EXCEPTION_CONTINUE_EXECUTION,
             None => EXCEPTION_CONTINUE_SEARCH,
         }
@@ -2455,6 +2520,15 @@ mod parts_tests {
         // A page never written before: what was not named was never written.
         assert_eq!(j.note(9, 0b100, 9), 0);
         assert_eq!(j.parts_since(9, 5), 0b100);
+    }
+
+    #[test]
+    fn fault_again_retries_up_to_limit_for_same_address() {
+        assert!(again(0x1234_5000, 1));
+        assert!(!again(0x1234_5000, 1));
+        // A different address resets the streak immediately.
+        assert!(again(0x1234_6000, 1));
+        assert!(!again(0x1234_6000, 1));
     }
 }
 

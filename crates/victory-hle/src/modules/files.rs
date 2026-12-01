@@ -546,6 +546,7 @@ pub extern "system" fn ReadFile(
     overlapped: *mut c_void,
 ) -> i32 {
     title_read_into_gpu_only(buffer as usize, len as usize, "ReadFile");
+    super::umem::ensure_range(buffer as usize, len as usize);
     let writing = victory_gpu::kernel_writing(buffer as usize, len as usize);
     let done = host!("kernel32.dll", "ReadFile": extern "system" fn(*mut c_void, *mut u8, u32, *mut u32, *mut c_void) -> i32)(
         file, buffer, len, read, overlapped,
@@ -581,8 +582,10 @@ pub extern "system" fn ReadFile(
 /// own writes. Returns the items read, as the CRT does; the bytes of a
 /// partial last item are copied too, as the CRT leaves them.
 pub extern "C" fn fread(buffer: *mut u8, size: usize, count: usize, stream: File) -> usize {
-    title_read_into_gpu_only(buffer as usize, size.saturating_mul(count), "fread");
-    let _writing = victory_gpu::kernel_writing(buffer as usize, size.saturating_mul(count));
+    let bytes = size.saturating_mul(count);
+    title_read_into_gpu_only(buffer as usize, bytes, "fread");
+    super::umem::ensure_range(buffer as usize, bytes);
+    let _writing = victory_gpu::kernel_writing(buffer as usize, bytes);
     host!("ucrtbase.dll", "fread": extern "C" fn(*mut u8, usize, usize, File) -> usize)(
         buffer, size, count, stream,
     )

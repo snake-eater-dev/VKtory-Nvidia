@@ -330,6 +330,9 @@ impl Files {
     /// Reads at `offset`; as [`FileExt::seek_read`].
     fn read_at(&self, out: &mut [u8], offset: u64) -> std::io::Result<usize> {
         use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_NO_BUFFERING, FILE_FLAG_OVERLAPPED};
+        // Materialize any lazy Windows `umem` pool views before kernel `ReadFile`/`seek_read`,
+        // which fails with `ERROR_NOACCESS` (998) instead of triggering user-mode VEH.
+        super::umem::ensure_range(out.as_ptr() as usize, out.len());
         let flags = match self.io {
             Io::One | Io::Handles => 0,
             Io::Overlapped => FILE_FLAG_OVERLAPPED,
@@ -1591,6 +1594,7 @@ fn read_into(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
         }
         std::thread::sleep(std::time::Duration::from_millis(1 << tries));
         tries += 1;
+        super::umem::ensure_range(out.as_ptr() as usize + done, out.len() - done);
         victory_gpu::kernel_will_write(out.as_ptr() as usize + done, out.len() - done);
     };
     READING.fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);

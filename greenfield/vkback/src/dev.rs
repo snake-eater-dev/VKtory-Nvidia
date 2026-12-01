@@ -205,6 +205,11 @@ impl Dev {
             let limits = props.limits;
             let m5 = has_m5.then(|| ash::khr::maintenance5::Device::new(&instance, &dev));
             let depth_bounds = instance.get_physical_device_features(phys).depth_bounds == vk::TRUE;
+            let d16s8_ok = instance
+                .get_physical_device_format_properties(phys, vk::Format::D16_UNORM_S8_UINT)
+                .optimal_tiling_features
+                .contains(vk::FormatFeatureFlags::DEPTH_STENCIL_ATTACHMENT);
+            crate::fmt::set_d16s8_supported(d16s8_ok);
             crate::pipejob::set_subgroup_range(subgroup_range.0, subgroup_range.1);
             let sampler_pool = SamplerPool::new(dev.clone());
             Ok(Dev { entry, instance, phys, dev, queue, family, mem, pool, name, vendor_id, subgroup_range, bar_heap_size, limits, m5, min_lod: false, depth_bounds, conservative: false, custom_border: false, sampler_pool, keep: None })
@@ -236,6 +241,11 @@ impl Dev {
             let conservative = m.has_conservative();
             let custom_border = m.has_custom_border_color();
             crate::pipejob::DEPTH_CLIP_EXT.store(m.has_depth_clip_enable(), std::sync::atomic::Ordering::Relaxed);
+            let d16s8_ok = instance
+                .get_physical_device_format_properties(phys, vk::Format::D16_UNORM_S8_UINT)
+                .optimal_tiling_features
+                .contains(vk::FormatFeatureFlags::DEPTH_STENCIL_ATTACHMENT);
+            crate::fmt::set_d16s8_supported(d16s8_ok);
             crate::pipejob::set_subgroup_range(subgroup_range.0, subgroup_range.1);
             let depth_bounds = instance.get_physical_device_features(phys).depth_bounds == vk::TRUE;
             let sampler_pool = SamplerPool::new(dev.clone());

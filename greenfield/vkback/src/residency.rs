@@ -66,7 +66,7 @@ impl VulkanBackend {
             let free = if vram {
                 if budget >= (12 << 30) { (budget / 4).max(4 << 30) } else { (budget / 5).max(768 << 20) }
             } else {
-                (budget / 10).max(2 << 30)
+                if budget >= (12 << 30) { (budget / 10).max(2 << 30) } else { (budget / 10).max(512 << 20) }
             };
             budget / 100 * 100u64.saturating_sub((free * 100).div_ceil(budget.max(1))).clamp(50, 90)
         };

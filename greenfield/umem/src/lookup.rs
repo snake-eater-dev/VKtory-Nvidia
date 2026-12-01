@@ -213,6 +213,17 @@ impl Lookup {
         self.rec(i).run.store(run, Release);
     }
 
+    /// Publishes the Vulkan backing (`backing`, `memory`) of a record whose chunk was
+    /// materialized lazily (`0 -> nonzero`, once per chunk). Storing `backing` before
+    /// `memory` with `Release` (paired with `Acquire` on `memory` in `get_or_gap`) guarantees
+    /// lock-free readers that observe `memory != 0` also observe the published `backing`,
+    /// without bumping `seq` or causing transient `busy` answers.
+    pub fn set_backing(&self, i: u32, backing: u64, memory: u64) {
+        let r = self.rec(i);
+        r.backing.store(backing, Relaxed);
+        r.memory.store(memory, Release);
+    }
+
     /// Remove a mapping entered with `insert` (same range as given there).
     pub fn remove(&self, i: u32, start: u64, len: u64) {
         let mut w = crate::lockwait::lock(&self.writer).unwrap();
@@ -250,6 +261,7 @@ impl Lookup {
                 let r = self.rec((v >> 1) as u32);
                 let s1 = r.seq.load(Acquire);
                 if s1 & 1 == 1 { return self.busy(next_page); }
+                let memory = r.memory.load(Acquire);
                 let d = RecordData {
                     start: r.start.load(Relaxed),
                     len: r.len.load(Relaxed),
@@ -258,7 +270,7 @@ impl Lookup {
                     device_base: r.device_base.load(Relaxed),
                     run: r.run.load(Relaxed),
                     backing: r.backing.load(Relaxed),
-                    memory: r.memory.load(Relaxed),
+                    memory,
                     memory_off: r.memory_off.load(Relaxed),
                     memory_size: r.memory_size.load(Relaxed),
                     kind: r.kind.load(Relaxed),

@@ -1,0 +1,478 @@
+//! Windows first-touch lazy Vulkan import for `umem` pool chunks.
+//!
+//! On Windows, WDDM caps Shared System GPU Memory (`memoryHeaps[1]`) at 50% of physical RAM
+//! (~7.96 GiB on a 16 GB machine). The title reserves and maps its entire 6.2 GB `TileHeap` pool
+//! into virtual address space at boot even though 0 MB is used at boot and only ~2.2 GB is touched
+//! in-world. Backing pool chunks as `SEC_RESERVE` sections (0 bytes of RAM, pagefile commit, and
+//! WDDM GPU memory) and importing each chunk via `VK_EXT_external_memory_host` on first CPU fault
+//! (VEH) or first GPU reference keeps WDDM usage strictly proportional to touched memory.
+
+use crate::{Error, Kind, Memory, Result, State};
+use ash::vk;
+use std::sync::atomic::Ordering::Relaxed;
+
+#[cfg(windows)]
+mod win {
+    use super::*;
+    use std::sync::{Once, OnceLock, RwLock};
+    use windows_sys::Win32::Foundation::{EXCEPTION_ACCESS_VIOLATION, NTSTATUS};
+    use windows_sys::Win32::System::Diagnostics::Debug::{
+        AddVectoredExceptionHandler, EXCEPTION_CONTINUE_EXECUTION, EXCEPTION_CONTINUE_SEARCH,
+        EXCEPTION_POINTERS,
+    };
+
+    fn registry() -> &'static RwLock<Vec<usize>> {
+        static REG: OnceLock<RwLock<Vec<usize>>> = OnceLock::new();
+        REG.get_or_init(|| RwLock::new(Vec::new()))
+    }
+
+    unsafe extern "system" fn on_fault(info: *mut EXCEPTION_POINTERS) -> i32 {
+        let r = unsafe { &*(*info).ExceptionRecord };
+        if r.ExceptionCode != EXCEPTION_ACCESS_VIOLATION as NTSTATUS || r.NumberParameters < 2 {
+            return EXCEPTION_CONTINUE_SEARCH;
+        }
+        let addr = r.ExceptionInformation[1];
+        let guard = registry().read().unwrap_or_else(|e| e.into_inner());
+        for &ptr in guard.iter() {
+            // SAFETY: registered while `Memory` is alive and removed under `write()` in `Memory::drop`.
+            let mem = unsafe { &*(ptr as *const Memory) };
+            if mem.handle_fault(addr) {
+                return EXCEPTION_CONTINUE_EXECUTION;
+            }
+        }
+        EXCEPTION_CONTINUE_SEARCH
+    }
+
+    pub(crate) fn register(mem: &Memory) {
+        static VEH: Once = Once::new();
+        VEH.call_once(|| unsafe {
+            AddVectoredExceptionHandler(1, Some(on_fault));
+        });
+        let ptr = mem as *const Memory as usize;
+        {
+            let r = registry().read().unwrap_or_else(|e| e.into_inner());
+            if r.contains(&ptr) {
+                return;
+            }
+        }
+        let mut w = registry().write().unwrap_or_else(|e| e.into_inner());
+        if !w.contains(&ptr) {
+            w.push(ptr);
+        }
+    }
+
+    pub(crate) fn unregister(mem: &Memory) {
+        let ptr = mem as *const Memory as usize;
+        let mut w = registry().write().unwrap_or_else(|e| e.into_inner());
+        w.retain(|&p| p != ptr);
+    }
+}
+
+#[cfg(not(windows))]
+mod win {
+    use super::*;
+    pub(crate) fn register(_mem: &Memory) {}
+    pub(crate) fn unregister(_mem: &Memory) {}
+}
+
+pub(crate) use win::{register, unregister};
+
+impl Memory {
+    /// Handles a CPU `EXCEPTION_ACCESS_VIOLATION` at `addr`: if `addr` lies in a lazy `umem`
+    /// mapping, materializes its chunk (commits Win32 backing, imports via
+    /// `VK_EXT_external_memory_host`, binds all title views, commits CPU views) and returns `true`.
+    #[cfg(windows)]
+    pub fn handle_fault(&self, addr: usize) -> bool {
+        let Some(d) = self.lookup.get(addr as u64) else {
+            return false;
+        };
+        if d.memory != 0 {
+            // Another thread may have materialized the chunk right as this thread faulted;
+            // only claim the fault if the page is now committed RW (leave watch.rs guards alone).
+            return crate::os::is_committed_rw(addr);
+        }
+        match self.ensure_materialized_at(addr) {
+            Ok(true) => true,
+            Ok(false) => false,
+            Err(e) => {
+                self.log(&format!("umem: lazy materialize failed at {addr:#x}: {e}"));
+                false
+            }
+        }
+    }
+
+    #[cfg(not(windows))]
+    pub fn handle_fault(&self, _addr: usize) -> bool {
+        false
+    }
+
+    /// Ensures the chunk backing `addr` is imported into Vulkan and its CPU views are committed.
+    /// Returns `Ok(true)` if `addr` is in a `umem` mapping (now materialized), `Ok(false)` if not mapped.
+    pub fn ensure_materialized_at(&self, addr: usize) -> Result<bool> {
+        let chunk_id = {
+            let st = self.lock_state();
+            let Some((&ms, m)) = st.maps.range(..=addr).next_back() else {
+                return Ok(false);
+            };
+            if addr >= ms + m.len as usize {
+                return Ok(false);
+            }
+            if st.chunks[&m.chunk].memory != vk::DeviceMemory::null() {
+                return Ok(true);
+            }
+            m.chunk
+        };
+        self.materialize_chunk(chunk_id)
+    }
+
+    /// Ensures every lazy `umem` mapping overlapping `[start, start + len)` is materialized.
+    /// Returns `Ok(true)` if at least one lazy chunk was materialized (or was already mapped & RW).
+    pub fn ensure_materialized_range(&self, start: usize, len: u64) -> Result<bool> {
+        let end = (start as u64).saturating_add(len.max(1));
+        let mut at = start as u64;
+        let mut touched = false;
+        while at < end {
+            match self.lookup.get_or_gap(at) {
+                Ok(d) => {
+                    if d.memory == 0 {
+                        if self.ensure_materialized_at(at as usize)? {
+                            touched = true;
+                        }
+                    }
+                    at = d.start.saturating_add(d.len).max(at + 1);
+                }
+                Err(next) => {
+                    if next <= at {
+                        break;
+                    }
+                    at = next;
+                }
+            }
+        }
+        Ok(touched)
+    }
+
+    /// Materializes every lazy chunk in `ids` (for GPU-only or `host_range` pool views).
+    pub(crate) fn materialize_chunks(&self, ids: &[u32]) -> Result<()> {
+        for &id in ids {
+            self.materialize_chunk(id)?;
+        }
+        Ok(())
+    }
+
+    /// Commits a lazy chunk's Win32 `SEC_RESERVE` backing, imports it into Vulkan, updates all
+    /// `lookup` records and CPU views of that chunk, and queues its sparse binds.
+    #[cfg(windows)]
+    pub(crate) fn materialize_chunk(&self, chunk_id: u32) -> Result<bool> {
+        let _send = self.send_after();
+        let (kind, backing, size) = loop {
+            let mut st = self.lock_state();
+            let Some(c) = st.chunks.get(&chunk_id) else {
+                return Ok(false);
+            };
+            if c.memory != vk::DeviceMemory::null() {
+                return Ok(true);
+            }
+            if st.materializing.contains(&chunk_id) || st.busy_chunks.contains_key(&chunk_id) {
+                st = self.idle.wait(st).unwrap();
+                continue;
+            }
+            let info = (c.kind, c.backing, c.size);
+            st.materializing.insert(chunk_id);
+            *st.busy_chunks.entry(chunk_id).or_insert(0) += 1;
+            break info;
+        };
+
+        let finish_claim = |st: &mut State| {
+            st.materializing.remove(&chunk_id);
+            if let Some(n) = st.busy_chunks.get_mut(&chunk_id) {
+                *n -= 1;
+                if *n == 0 {
+                    st.busy_chunks.remove(&chunk_id);
+                }
+            }
+            self.idle.notify_all();
+        };
+
+        let imported = unsafe {
+            match backing.commit_host() {
+                Ok(()) => match self.import_host_backing(kind, backing) {
+                    Ok(raw) => Ok((raw, kind)),
+                    Err(Error::OutOfMemory(_)) if kind == Kind::Vram && self.has_kind(Kind::GttWriteCombined) => {
+                        self.import_host_backing(Kind::GttWriteCombined, backing)
+                            .map(|raw| (raw, Kind::GttWriteCombined))
+                    }
+                    Err(e) => Err(e),
+                },
+                Err(e) => Err(e),
+            }
+        };
+
+        let (raw, got_kind) = match imported {
+            Ok(v) => v,
+            Err(e) => {
+                let mut st = self.lock_state();
+                finish_claim(&mut st);
+                return Err(e);
+            }
+        };
+
+        let mut st = self.lock_state();
+        let old_kind = {
+            let c = st.chunks.get_mut(&chunk_id).expect("chunk held by busy_chunks");
+            let old = c.kind;
+            c.kind = got_kind;
+            c.memory = raw.memory;
+            c.buffer = raw.buffer;
+            c.device_address = raw.device_address;
+            old
+        };
+        if got_kind != old_kind {
+            st.by_kind[old_kind.index()].retain(|&x| x != chunk_id);
+            st.by_kind[got_kind.index()].push(chunk_id);
+            self.used[old_kind.index()].fetch_sub(size, Relaxed);
+            self.used[got_kind.index()].fetch_add(size, Relaxed);
+            st.stats.spills += 1;
+            for p in st.pools.values_mut() {
+                for slot in &mut p.backing {
+                    if let Some((cid, k)) = slot {
+                        if *cid == chunk_id {
+                            *k = got_kind;
+                        }
+                    }
+                }
+            }
+        }
+        self.held[got_kind.index()].fetch_add(size, Relaxed);
+
+        let mappings: Vec<(usize, u64, u64, bool, Vec<(u32, u64, u64)>)> = st
+            .maps
+            .iter()
+            .filter(|(_, m)| m.chunk == chunk_id)
+            .map(|(&ms, m)| (ms, m.len, m.chunk_off, m.cpu, m.recs.clone()))
+            .collect();
+
+        let mut view_err = Ok(());
+        for (ms, len, chunk_off, cpu, recs) in mappings {
+            if cpu {
+                if let Err(e) = unsafe { crate::os::commit_view(ms, len) } {
+                    view_err = Err(e);
+                }
+            }
+            if !st.in_host(ms, len) {
+                for (r, rs, _) in recs {
+                    let off = chunk_off + (rs - ms as u64);
+                    self.lookup.set_backing(r, raw.device_address + off, vk::Handle::as_raw(raw.memory));
+                }
+                if let Err(e) = self.queue_bind(&mut st, ms, len, raw.memory, chunk_off) {
+                    view_err = Err(e);
+                }
+            }
+        }
+        finish_claim(&mut st);
+        view_err.map(|()| true)
+    }
+
+    #[cfg(not(windows))]
+    pub(crate) fn materialize_chunk(&self, _chunk_id: u32) -> Result<bool> {
+        Ok(true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[cfg(windows)]
+    #[test]
+    fn windows_lazy_pool_exceeds_wddm_cap_and_materializes_on_first_touch() {
+        use crate::{Config, Kind, Memory, GIB, MIB};
+        use ash::vk;
+
+        let m = Memory::new(Config::default()).expect("umem::Memory::new");
+        // Reserve 10 GiB pool (exceeds 7.96 GiB WDDM shared GPU heap on 16 GB RAM!) in 4 MiB chunks.
+        let pool_bytes = 10 * GIB;
+        let view_bytes = 256 * MIB; // 64 chunks of 4 MiB
+        let pool = m.create_pool(Kind::GttCached, pool_bytes, 4 * MIB).expect("create_pool");
+        let base = crate::reserve(Some(0x10_0000_0000usize), view_bytes)
+            .or_else(|_| crate::reserve(None, view_bytes))
+            .expect("reserve placeholder");
+
+        // Map 256 MiB view: must allocate 0 bytes of Vulkan device memory!
+        m.pool_view(pool, 0, view_bytes, base).expect("lazy pool_view");
+        assert_eq!(m.budget(Kind::GttCached).held, 0, "lazy pool_view must not import Vulkan memory");
+
+        // read_backing on an untouched chunk must return zeros without materializing it.
+        let mut z = [0xAAu8; 64];
+        m.read_backing(base + (100 * MIB) as usize, &mut z).expect("read_backing untouched");
+        assert_eq!(z, [0u8; 64]);
+        assert_eq!(m.budget(Kind::GttCached).held, 0, "read_backing must not materialize untouched chunk");
+
+        // CPU first-touch write to chunk #10 (at +40 MiB): triggers VEH -> imports ONLY that 4 MiB chunk!
+        let p10 = (base + (40 * MIB) as usize) as *mut u32;
+        unsafe {
+            p10.write_volatile(0xCAFE_BABEu32);
+            assert_eq!(p10.read_volatile(), 0xCAFE_BABEu32);
+        }
+        assert_eq!(m.budget(Kind::GttCached).held, 4 * MIB, "exactly one 4 MiB chunk imported on CPU touch");
+
+        // Verify GPU sees the bytes written to chunk #10 through the sparse title window!
+        let loc = m.locate(p10 as usize).expect("locate materialized chunk #10");
+        let (wait_tl, wait_val) = m.bind_wait().unwrap_or((vk::Semaphore::null(), 0));
+        let dev = m.device();
+        unsafe {
+            let staging_buf = dev
+                .create_buffer(&vk::BufferCreateInfo::default().size(4096).usage(vk::BufferUsageFlags::TRANSFER_DST), None)
+                .unwrap();
+            let req = dev.get_buffer_memory_requirements(staging_buf);
+            let mp = m.instance().get_physical_device_memory_properties(m.physical_device());
+            let host_ty = (0..mp.memory_type_count)
+                .find(|&i| {
+                    req.memory_type_bits & (1 << i) != 0
+                        && mp.memory_types[i as usize]
+                            .property_flags
+                            .contains(vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT)
+                })
+                .unwrap();
+            let staging_mem = dev
+                .allocate_memory(&vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(host_ty), None)
+                .unwrap();
+            dev.bind_buffer_memory(staging_buf, staging_mem, 0).unwrap();
+
+            let cp = dev.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(m.queue_family()), None).unwrap();
+            let cb = dev.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(cp).level(vk::CommandBufferLevel::PRIMARY).command_buffer_count(1)).unwrap()[0];
+            dev.begin_command_buffer(cb, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)).unwrap();
+            dev.cmd_copy_buffer(cb, loc.buffer, staging_buf, &[vk::BufferCopy { src_offset: loc.offset, dst_offset: 0, size: 4 }]);
+            dev.end_command_buffer(cb).unwrap();
+
+            let q = dev.get_device_queue(m.queue_family(), 0);
+            let cbs = [cb];
+            let waits = [wait_tl];
+            let wvals = [wait_val];
+            let stages = [vk::PipelineStageFlags::ALL_COMMANDS];
+            let mut tsi = vk::TimelineSemaphoreSubmitInfo::default().wait_semaphore_values(&wvals);
+            let si = if wait_val > 0 {
+                vk::SubmitInfo::default().wait_semaphores(&waits).wait_dst_stage_mask(&stages).command_buffers(&cbs).push_next(&mut tsi)
+            } else {
+                vk::SubmitInfo::default().command_buffers(&cbs)
+            };
+            dev.queue_submit(q, &[si], vk::Fence::null()).unwrap();
+            dev.queue_wait_idle(q).unwrap();
+
+            let ptr = dev.map_memory(staging_mem, 0, 4, vk::MemoryMapFlags::empty()).unwrap() as *const u32;
+            assert_eq!(ptr.read_volatile(), 0xCAFE_BABEu32, "RTX 3070 read back lazily materialized chunk");
+            dev.unmap_memory(staging_mem);
+            dev.destroy_command_pool(cp, None);
+            dev.destroy_buffer(staging_buf, None);
+            dev.free_memory(staging_mem, None);
+        }
+
+        // GPU-first touch on chunk #50 (at +200 MiB) via locate(): imports chunk #50 and makes CPU view RW.
+        let p50 = (base + (200 * MIB) as usize) as *mut u32;
+        assert!(m.locate(p50 as usize).is_some());
+        assert_eq!(m.budget(Kind::GttCached).held, 8 * MIB, "GPU-first locate imported chunk #50");
+        unsafe {
+            p50.write_volatile(0x1234_5678u32);
+            assert_eq!(p50.read_volatile(), 0x1234_5678u32);
+        }
+
+        m.destroy_pool(pool).expect("destroy_pool");
+        assert_eq!(m.budget(Kind::GttCached).held, 0, "all lazy and materialized chunks freed");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_lazy_commit_imports_only_touched_chunks_and_coalesces_on_decommit() {
+        use crate::{Config, Kind, Memory, MIB};
+        use ash::vk;
+        use windows_sys::Win32::System::Memory::{MEM_RELEASE, VirtualFree};
+
+        let mut cfg = Config::default();
+        cfg.lazy_commit_chunk = Some(4 * MIB);
+        let m = Memory::new(cfg).expect("umem::Memory::new");
+
+        // Non-multiple of 4 MiB (19 MiB = 4x 4 MiB + 1x 3 MiB tail, like the title's 2,199 MiB heap).
+        let bytes = 19 * MIB;
+        let base = crate::reserve(Some(0x18_0000_0000usize), bytes)
+            .or_else(|_| crate::reserve(None, bytes))
+            .expect("reserve placeholder");
+
+        let blk = m.commit(Kind::Vram, base, bytes).expect("lazy commit");
+        assert_eq!(blk.extents.len(), 5, "4x 4 MiB + 1x 3 MiB tail");
+        assert_eq!(m.budget(Kind::Vram).held, 0, "lazy commit must not import Vulkan memory upfront");
+
+        // Untouched read_backing returns zeros without materializing.
+        let mut z = [0x55u8; 64];
+        m.read_backing(base + (17 * MIB) as usize, &mut z).expect("read_backing untouched tail");
+        assert_eq!(z, [0u8; 64]);
+        assert_eq!(m.budget(Kind::Vram).held, 0);
+
+        // CPU first-touch on chunk #2 (+8 MiB): VEH imports only that 4 MiB chunk.
+        let p2 = (base + (8 * MIB) as usize) as *mut u32;
+        unsafe {
+            p2.write_volatile(0xDEAD_BEEFu32);
+            assert_eq!(p2.read_volatile(), 0xDEAD_BEEFu32);
+        }
+        assert_eq!(m.budget(Kind::Vram).held, 4 * MIB);
+
+        // Verify GPU reads the lazily materialized chunk through the sparse window.
+        let loc = m.locate(p2 as usize).expect("locate chunk #2");
+        let (wait_tl, wait_val) = m.bind_wait().unwrap_or((vk::Semaphore::null(), 0));
+        let dev = m.device();
+        unsafe {
+            let staging_buf = dev
+                .create_buffer(&vk::BufferCreateInfo::default().size(4096).usage(vk::BufferUsageFlags::TRANSFER_DST), None)
+                .unwrap();
+            let req = dev.get_buffer_memory_requirements(staging_buf);
+            let mp = m.instance().get_physical_device_memory_properties(m.physical_device());
+            let host_ty = (0..mp.memory_type_count)
+                .find(|&i| {
+                    req.memory_type_bits & (1 << i) != 0
+                        && mp.memory_types[i as usize]
+                            .property_flags
+                            .contains(vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT)
+                })
+                .unwrap();
+            let staging_mem = dev
+                .allocate_memory(&vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(host_ty), None)
+                .unwrap();
+            dev.bind_buffer_memory(staging_buf, staging_mem, 0).unwrap();
+            let cp = dev.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(m.queue_family()), None).unwrap();
+            let cb = dev.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(cp).level(vk::CommandBufferLevel::PRIMARY).command_buffer_count(1)).unwrap()[0];
+            dev.begin_command_buffer(cb, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)).unwrap();
+            dev.cmd_copy_buffer(cb, loc.buffer, staging_buf, &[vk::BufferCopy { src_offset: loc.offset, dst_offset: 0, size: 4 }]);
+            dev.end_command_buffer(cb).unwrap();
+            let q = dev.get_device_queue(m.queue_family(), 0);
+            let cbs = [cb];
+            let waits = [wait_tl];
+            let wvals = [wait_val];
+            let stages = [vk::PipelineStageFlags::ALL_COMMANDS];
+            let mut tsi = vk::TimelineSemaphoreSubmitInfo::default().wait_semaphore_values(&wvals);
+            let si = if wait_val > 0 {
+                vk::SubmitInfo::default().wait_semaphores(&waits).wait_dst_stage_mask(&stages).command_buffers(&cbs).push_next(&mut tsi)
+            } else {
+                vk::SubmitInfo::default().command_buffers(&cbs)
+            };
+            dev.queue_submit(q, &[si], vk::Fence::null()).unwrap();
+            dev.queue_wait_idle(q).unwrap();
+            let ptr = dev.map_memory(staging_mem, 0, 4, vk::MemoryMapFlags::empty()).unwrap() as *const u32;
+            assert_eq!(ptr.read_volatile(), 0xDEAD_BEEFu32, "GPU read back lazy commit chunk #2");
+            dev.unmap_memory(staging_mem);
+            dev.destroy_command_pool(cp, None);
+            dev.destroy_buffer(staging_buf, None);
+            dev.free_memory(staging_mem, None);
+        }
+
+        // GPU-first touch on the 3 MiB tail chunk (+17 MiB): imports only that 3 MiB chunk.
+        let p_tail = (base + (17 * MIB) as usize) as *mut u32;
+        assert!(m.locate(p_tail as usize).is_some());
+        assert_eq!(m.budget(Kind::Vram).held, 7 * MIB);
+        unsafe {
+            p_tail.write_volatile(0xCAFE_1234u32);
+            assert_eq!(p_tail.read_volatile(), 0xCAFE_1234u32);
+        }
+
+        // Decommit frees all chunks and coalesces all 5 sub-placeholders so VirtualFree(MEM_RELEASE) succeeds.
+        m.decommit(&blk).expect("decommit lazy block");
+        assert_eq!(m.budget(Kind::Vram).held, 0);
+        assert_ne!(unsafe { VirtualFree(base as *mut std::ffi::c_void, 0, MEM_RELEASE) }, 0, "coalesced placeholder released cleanly");
+    }
+}

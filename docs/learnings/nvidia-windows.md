@@ -69,3 +69,49 @@ Measured with `vk-scopetest 18 8` (262,144 leaves, 8,192 workgroups of 32, 8 rou
 
 - NVIDIA Ampere's per-SM L1 cache behaves identically to AMD RDNA4's CU cache for cross-workgroup reductions/BVH climbs: CU-scoped loads return tens of thousands of stale lines even when stores are device-scoped.
 - Keeping `vkback/src/coherent.rs`'s SPIR-V `Volatile` patching active on NVIDIA is **mandatory** and eliminates 100% of stale loads across all rounds.
+
+### 8. WDDM 50% RAM Shared GPU cap & first-touch lazy `umem` (*Solid*)
+
+- Windows WDDM hard-caps Vulkan's Shared System GPU Memory (`memoryHeaps[1]`) at 50% of physical RAM (**7.96 GiB** on a 16 GB PC, OS budget ~7.32 GiB).
+- At boot, the title maps ~3.92 GiB of direct GPU heaps plus its entire **6,236 MB** `TileHeap` physical pool (`0xe20800000`) up front (`10.0+ GiB` total), causing eager `vkAllocateMemory(HOST_ALLOCATION_EXT)` to fail with `OutOfMemory(GttCached)` and abort at boot.
+- **Fix (`umem/src/lazy.rs`, `umem/src/os.rs`, `victory-hle/src/modules/umem.rs`):**
+  - Windows pool chunks use **4 MiB** `CreateFileMappingW(PAGE_READWRITE | SEC_RESERVE)` sections (0 bytes of RAM, pagefile commit, and WDDM GPU memory while untouched).
+  - First CPU access faults into `umem`'s Vectored Exception Handler (`lazy.rs`), committing the section, importing via `VK_EXT_external_memory_host`, updating lock-free `Lookup` records (`set_backing`), binding title views into the sparse window, and committing CPU views before resuming execution.
+  - First GPU access (`locate`/`locate_span`/`memory_of`/`backing_of`), GPU-only views (`pool_view_gpu_only`), DirectStorage `pool_window`, `safecopy` (`victory_gpu::set_lazy_fault`), and kernel `ReadFile` (`OP_ENSURE`) all materialize lazily touched chunks transparently.
+  - `residency.rs` scales GTT headroom to `max(budget/10, 512 MiB)` on `< 12 GiB` GTT heaps so VRAM textures are not falsely refused at boot.
+- **Verified live on RTX 3070 (16 GB RAM):** Title boots cleanly with 0 `umem`/pool errors, translates shaders, and presents 3840x2160 frames at **30.0 fps (33.3 ms median)** with `VRAM 1150/7250 MB` and `GTT 5758/7490 MB`.
+
+### 9. Windows 10 inbox `d3d12.dll` rejects SM 6.6 directly-indexed root-signature flags (*Solid*)
+
+- Windows 10 22H2 inbox `C:\Windows\System32\d3d12.dll` (`10.0.19041.3570`, pre-SM 6.6) rejects `D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED` (`0x400`) and `SAMPLER_HEAP_DIRECTLY_INDEXED` (`0x800`) in `D3D12SerializeVersionedRootSignature` with `0x80070057` (`E_INVALIDARG`: `"Unsupported bit-flag set (root signature flags c00)."`).
+- `victory-gpu` / `vkback` never hands the serialized blob to a host D3D12 device (`vkback` reads bindings from shader FSSM/DXIL metadata), so returning `E_INVALIDARG` from `D3D12SerializeVersionedRootSignature` leaves the title's effect root-signature slot null and crashes worker threads during `Game Init`.
+- **Fix (`crates/victory-gpu/src/root.rs`):** Try full non-console flags first (unchanged on Win11 22H2+ / Agility SDK / Wine); if the host `d3d12.dll` rejects flags above bit 9 (`0x3ff`), log once and retry masked to `INBOX_WIN10_FLAGS` (`0x3ff`). Any remaining failure is logged loudly with HRESULT, flags, and `ID3DBlob` text.
+
+### 10. NVIDIA lacks `VK_FORMAT_D16_UNORM_S8_UINT` (`nvoglv64.dll` divide-by-zero) (*Solid*)
+
+- Console DXGI formats `118..=120` (`D16_UNORM_S8_UINT` and its depth/stencil views) map to `VK_FORMAT_D16_UNORM_S8_UINT` on AMD RDNA, which supports it.
+- NVIDIA RTX 3070 reports `optimalTilingFeatures = 0` for `VK_FORMAT_D16_UNORM_S8_UINT` (offering `D16_UNORM`, `D24_UNORM_S8_UINT`, and `D32_SFLOAT_S8_UINT`). Passing `D16_UNORM_S8_UINT` to `vkCreateImage` triggers `STATUS_INTEGER_DIVIDE_BY_ZERO` (`0xc0000094`) inside `nvoglv64.dll`.
+- **Fix (`vkback/src/fmt.rs`, `vkback/src/dev.rs`, `vkback/src/imgmake.rs`):** `Dev::new` / `Dev::from_umem` probes `D16_UNORM_S8_UINT` for `DEPTH_STENCIL_ATTACHMENT`; when unsupported, `fmt::dxgi` maps DXGI `118` and depth-capable `119`/`120` to `VK_FORMAT_D32_SFLOAT_S8_UINT` (matching `D24_UNORM_S8_UINT` on RADV, supported by `twin.rs`, `copysub.rs`, `pipejob.rs`, and all Vulkan GPUs). `make_image` also refuses empty `optimal_tiling_features` before calling `vkCreateImage`.
+
+### 11. Separate storage vs uniform offset alignment on NVIDIA (`bufview.rs`) (*Solid*)
+
+- RTX 3070 reports `minStorageBufferOffsetAlignment = 16`, `minTexelBufferOffsetAlignment = 16`, and `minUniformBufferOffsetAlignment = 64` (vs `4` for all three on RADV).
+- Previously `VulkanBackend::view_align` used `max(storage, uniform) = 64` for every buffer view, forcing thousands of 16-byte-aligned SRVs and UAVs into `exact_buf` shadow copies and writeback dispatches.
+- **Fix (`vkback/src/bufview.rs`):** `view_align(cbv)` requires `minUniformBufferOffsetAlignment` only for CBVs (`cbv == true`) and `minStorageBufferOffsetAlignment` (16 B on NVIDIA) for SRV/UAV storage buffers.
+
+### 12. NVIDIA Wave32 shader correctness, native float lowering, and quality-of-life features (*Solid*)
+
+- **Wave32 shader fixes (`crates/victory-shader`):**
+  - `emit/water_tile_append.rs` (`VICTORY_WATER_APPEND=0` opt-out) and `emit/water_light_writers.rs` (`VICTORY_WATER_LIGHT_WRITERS=0` opt-out) rewrite console 64-lane water tile append/light-writer passes to safe 32-lane Vulkan subgroups when `host_max_wave() == 32`.
+  - Ten 64-thread `scene_kernel` water/volumetric/particle shader digests (`emit/mod.rs`) widen safely with group barriers on 32-lane hosts, and `emit_program`'s loop-retry guard respects `lower::host_max_wave()`.
+  - `resource.rs` tracks per-instruction lane guards (`guards[block][inst]`) and `restored_lanes` (`s_or_b64` / `s_or_b32` exec restores), fixing dead-lane descriptor join exclusions and `valu` restored-lane tracking.
+- **NVIDIA native float lowering (`VICTORY_HOST_FLOAT`, `crates/victory-shader`):**
+  - `set_vkback_host_for(max_wave, is_rdna)` automatically calls `set_host_nvidia(!is_rdna && max_wave == 32)`, enabling `MAX_MIN | LEGACY | MED3 | ZERO_SIGN` (never `FRACT`) via `host_float()` while preserving exact console zero sign (`rdna::ZERO_SIGN`) and hashing into `translation_fingerprint()` / `host_settings()`. Set `VICTORY_HOST_FLOAT=0` to disable for A/B comparison.
+- **Native 1440p / 1080p render mode (`apps/victory/src/native_1440p.rs`, `victory-gpu`):**
+  - `VICTORY_NATIVE_1440P=1` (and `VICTORY_RENDER_1080P=1`) patches the retail Series X image (checked by BLAKE3 hash before writing) for `2560x1440` SDR output, avoiding the 4K temporal pass and reducing VRAM pressure on 8 GB cards.
+  - `victory-gpu/src/draw.rs` + `list.rs` emit a temporary `3840x2160` viewport (keeping the `2560x1440` scissor via `vkback/src/viewport.rs`) for frontend screens that project against the legacy 4K canvas.
+- **Frame-rate unlock, audio DSP, Sony HID, display modes, and fault retry:**
+  - `VICTORY_FRAME_INTERVAL_MS=<ms>` (with `victory-loader/src/frame_rate.rs` + `victory-gpu/src/frame.rs`) unlocks the title's 30 fps cap and simulation min-step (`VICTORY_TITLE_FPS=off|<fps>` override, `VICTORY_TIMER_LOG=1` pacing log).
+  - `victory-hle/src/modules/dsp/convolve.rs` computes 2048-point partitioned FFT mono convolution on CPU (`VICTORY_DSP_CONVOLVE=0` opt-out, `VICTORY_DSP_GAIN` default `2.0`).
+  - `victory-hle/src/modules/gameinput/hid.rs` adds native DualShock 4 / DualSense / DualSense Edge USB & Bluetooth HID + rumble (`VICTORY_HID_PADS=0` opt-out).
+  - `lifecycle.rs` adds `SetThreadExecutionState` keep-awake (`VICTORY_KEEP_AWAKE=0` opt-out) and `VICTORY_DISPLAY=fullscreen|borderless`; `xuser.rs` adds `VICTORY_GAMERTAG`; `windows.rs` adds case-insensitive `file_in()`; `vklive.rs` logs `victory_gpu::frame_times` p50/p95/p99/max; `watch.rs` retries recently opened fault blocks once before calling `VirtualQuery` (`VICTORY_FAULT_ASK=1` opt-out).

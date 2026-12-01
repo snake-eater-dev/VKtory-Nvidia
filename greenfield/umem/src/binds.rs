@@ -551,8 +551,8 @@ impl Memory {
             if d.after > done || d.reader_after > read { return true; }
             unsafe {
                 // Free Vulkan memory BEFORE closing the OS backing (required by VK_EXT_external_memory_host).
-                self.device.destroy_buffer(d.buffer, None);
-                self.device.free_memory(d.memory, None);
+                if d.buffer != vk::Buffer::null() { self.device.destroy_buffer(d.buffer, None); }
+                if d.memory != vk::DeviceMemory::null() { self.device.free_memory(d.memory, None); }
                 d.backing.close();
             }
             bindlog::line(format_args!("chunk freed mem={:#x}", vk::Handle::as_raw(d.memory)));
@@ -566,8 +566,8 @@ impl Memory {
     /// Teardown: everything buried is freed (the device is idle).
     pub(crate) unsafe fn reap_all(&self, st: &mut State) {
         for d in st.graveyard.drain(..) {
-            self.device.destroy_buffer(d.buffer, None);
-            self.device.free_memory(d.memory, None);
+            if d.buffer != vk::Buffer::null() { self.device.destroy_buffer(d.buffer, None); }
+            if d.memory != vk::DeviceMemory::null() { self.device.free_memory(d.memory, None); }
             d.backing.close();
         }
     }

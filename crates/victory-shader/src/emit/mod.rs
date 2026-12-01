@@ -128,7 +128,7 @@ use crate::{ShaderError, io, ir, resource, structure};
 
 pub use bitcode::census;
 pub use sampler::StaticSampler;
-pub use lower::{host_settings, set_host_max_wave, set_host_rdna, set_vkback_host, set_vkback_host_for, VKBACK_RAW_VIEWS};
+pub use lower::{host_settings, set_host_max_wave, set_host_nvidia, set_host_rdna, set_vkback_host, set_vkback_host_for, VKBACK_RAW_VIEWS};
 pub use rect::rect_list_gs;
 pub use shader::{
     FLAT_PAST, FLAT_PAST_ENTRIES, FLAT_PAST_TABLE, FLAT_SLICE_BITS, FLAT_VIEW_BYTES, FLAT_VIEWS, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_STRIDES, SLOT_STRIDES_BYTES, SLOT_STRIDES_COUNT,
@@ -346,6 +346,27 @@ pub fn rdna_float() -> u32 {
     })
 }
 
+/// On an NVIDIA host ([`set_host_nvidia`]): which of [`rdna`]'s forms are written all the
+/// same, each kept only where it gives the console's result to the bit on the
+/// card; the legacy product then asks its factors whether one is 0 even where
+/// they are bounded ([`rdna::ZERO_SIGN`]), so its zeros are the hardware's.
+/// Never [`rdna::FRACT`] (hosts that give 1.0). `VICTORY_HOST_FLOAT`: a set of
+/// those bits; unset: [`HOST_FLOAT_DEFAULT`], `0` none (as before).
+///
+/// Part of the translation: the shader cache keys on it ([`host_settings`]).
+pub fn host_float() -> u32 {
+    static BITS: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *BITS.get_or_init(|| {
+        let value = std::env::var("VICTORY_HOST_FLOAT").ok();
+        parse_set(value.as_deref(), HOST_FLOAT_DEFAULT, HOST_FLOAT_ALL)
+    })
+}
+
+/// What [`host_float`] may hold.
+pub const HOST_FLOAT_ALL: u32 = rdna::MAX_MIN | rdna::LEGACY | rdna::MED3 | rdna::ZERO_SIGN;
+/// [`host_float`] when unset.
+pub const HOST_FLOAT_DEFAULT: u32 = HOST_FLOAT_ALL;
+
 /// The bits of [`rdna_float`].
 pub mod rdna {
     /// `v_max_f32` and the like: the host's FMax and FMin, without the code
@@ -361,6 +382,10 @@ pub mod rdna {
     /// `v_fract_f32`: the host's Frc as it is.
     pub const FRACT: u32 = 8;
     pub const ALL: u32 = 15;
+    /// With [`LEGACY`], +0 where a factor is 0 (as the hardware's zero), and
+    /// the product as it rounds elsewhere: no plain product of bounded
+    /// factors (only [`super::host_float`]).
+    pub const ZERO_SIGN: u32 = 16;
 }
 
 /// A switch's set of bits; `unset` when it is unset or unreadable. Pure, for
@@ -543,13 +568,16 @@ fn translate_any(container: &[u8]) -> Result<HostShader, ShaderError> {
     }
 }
 
+mod water_light_writers;
+mod water_tile_append;
+
 fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
     let c = Container::parse(container)?;
     let dxil = c
         .part(FourCC::DXIL)
         .or(c.part(FourCC::ACCC))
         .ok_or(ShaderError::Malformed("no DXIL part"))?;
-    let native = crate::native_programs(dxil.data)?
+    let mut native = crate::native_programs(dxil.data)?
         .into_iter()
         .find(|p| {
             matches!(
@@ -561,6 +589,18 @@ fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
             offset: 0,
             what: "a container without a vertex, pixel, compute or mesh program",
         })?;
+    // The water's tile lists and tiled light programs on wave32 hosts (NVIDIA).
+    if lower::host_max_wave() == 32 && c.digest == water_tile_append::CONTAINER_ID {
+        if water_tile_append::on() {
+            water_tile_append::rewrite(&mut native)?;
+        }
+        if water_tile_append::local_plain() {
+            water_tile_append::local_to_plain(&mut native)?;
+        }
+    }
+    if lower::host_max_wave() == 32 && water_light_writers::on() {
+        water_light_writers::rewrite(&c.digest, &mut native);
+    }
     let p = crate::spill::build(&native)?;
     // Structurisation first: tracing per-lane descriptors needs it (its
     // failure is reported after the earlier stages').
@@ -752,8 +792,28 @@ fn emit_forms(
         // waves: this form puts group barriers inside branches and loops, and runs 121-124
         // lost the card in a submission of two programs that had just moved to it
         // (`ptfx_CS_lightAtlas_Sprite` and `_Trail`). The 32-lane programs' form below, which
-        // has no barrier, stays on.
-        let wide_on = std::env::var_os("VICTORY_WAVE_WIDE").is_some_and(|v| v == "1") || WAVE_WIDE_HERE.get();
+        // has no barrier, stays on. Digest-scoped 64-thread water/volumetric/particle programs
+        // validated on RTX wave32 are widened by default unless `VICTORY_WAVE_WIDE=0`.
+        let wide_option = std::env::var_os("VICTORY_WAVE_WIDE");
+        let scene_kernel = matches!(native.io, crate::native::StageIo::Cs(cs) if cs.threads.iter().product::<u32>() == 64)
+            && matches!(
+                c.digest,
+                [0x58, 0x1d, 0xab, 0x2c, 0xd8, 0xbc, 0xf2, 0x2e, 0x5c, 0x96, 0x4b, 0x98, 0xe9, 0x03, 0x48, 0xd1]
+                    | [0x24, 0x31, 0xbb, 0xe7, 0xdc, 0x15, 0x4a, 0xd7, 0x59, 0xd2, 0x0b, 0xc9, 0x54, 0x82, 0x9c, 0x1c]
+                    // 5dc3b25986622949, 6f225b641c5b0708 (the water's tiled light).
+                    | [0x24, 0x12, 0x6c, 0x14, 0xdc, 0x76, 0x19, 0xb0, 0x82, 0xef, 0x57, 0x12, 0x96, 0x03, 0x88, 0x90]
+                    | [0x70, 0x99, 0xa5, 0x7f, 0xde, 0xd1, 0x42, 0x61, 0x3b, 0x44, 0xf4, 0x10, 0x46, 0x3d, 0x6b, 0xe6]
+                    // 926c46bab3b86bd6, a10179ab7eda0dc3 (underwater transmission volumetrics).
+                    | [0xf1, 0xf1, 0x61, 0xe4, 0x7e, 0xef, 0xa3, 0x64, 0x69, 0x18, 0x39, 0xfd, 0x72, 0x06, 0xcc, 0xf6]
+                    | [0x4f, 0xa5, 0x83, 0x20, 0xd7, 0x61, 0xbf, 0x55, 0x81, 0x20, 0xf9, 0x2c, 0x19, 0xd3, 0x84, 0xaa]
+                    // GPU particle emitters from models (ae0deeafe219c15c, 5e3dd99e0f067aee,
+                    // 57f1b81de55c2842, 407eca669212d400; groups of 64).
+                    | [0x27, 0x7f, 0x65, 0x9e, 0x06, 0xf0, 0x2b, 0xa2, 0x68, 0x5a, 0xff, 0x1d, 0x0d, 0xf0, 0x3f, 0x5e]
+                    | [0xb3, 0x0a, 0x8c, 0x4e, 0xe5, 0x8b, 0x40, 0x88, 0x85, 0x61, 0xd5, 0x2b, 0x15, 0xa8, 0x0a, 0xe2]
+                    | [0xe4, 0x91, 0x94, 0x2b, 0xdc, 0xb5, 0x01, 0x47, 0x3a, 0x9a, 0x4a, 0x00, 0xa0, 0xbd, 0x59, 0x33]
+                    | [0x37, 0x0e, 0x87, 0xce, 0x06, 0x2b, 0x9a, 0x4d, 0xed, 0x2a, 0xa7, 0x90, 0xf9, 0xea, 0x6b, 0xfd]
+            );
+        let wide_on = wide_option.as_ref().map_or(scene_kernel, |v| v == "1") || WAVE_WIDE_HERE.get();
         // exact first: each host wave on its own where that is exact (the idiom, every
         // form; no barriers), then the other exact forms; then approximate
         for exact in [true, false] {
@@ -985,7 +1045,10 @@ fn emit_program(
     });
     let why = std::env::var_os("VICTORY_WAVE_WHY").is_some();
     match again {
-        Ok((shader, Some(w))) if w <= *wave => {
+        // A host-loop retry that still needs wave64 on a wave32 host did not solve the lowering
+        // failure; preserve the original LDS/exchange block IDs so widen() can widen their
+        // enclosing guest branches (foxhound underwater-wave32).
+        Ok((shader, Some(w))) if w <= *wave && w <= lower::host_max_wave() => {
             if why {
                 eprintln!("WAVE-LOOPS {} loop branches taken by each host wave together", loops.len());
             }
@@ -1437,6 +1500,20 @@ mod tests {
         assert_eq!(base, set(false));
         assert_ne!(set(true), base, "early depth is not in the fingerprint");
         EARLY_DEPTH_FOR_TESTS.with(|c| c.set(None));
+    }
+
+    #[test]
+    fn host_float_bits_exclude_fract_and_move_fingerprint() {
+        assert_eq!(HOST_FLOAT_ALL & rdna::FRACT, 0);
+        assert_eq!(parse_set(None, HOST_FLOAT_DEFAULT, HOST_FLOAT_ALL), HOST_FLOAT_DEFAULT);
+        assert_eq!(parse_set(Some("0"), HOST_FLOAT_DEFAULT, HOST_FLOAT_ALL), 0);
+        assert_eq!(parse_set(Some("0xff"), HOST_FLOAT_DEFAULT, HOST_FLOAT_ALL), HOST_FLOAT_ALL);
+        lower::TEST_RDNA.set(Some(0));
+        let off = translation_fingerprint();
+        lower::TEST_RDNA.set(Some(HOST_FLOAT_DEFAULT));
+        let on = translation_fingerprint();
+        lower::TEST_RDNA.set(None);
+        assert_ne!(off, on, "host float bits are not in the fingerprint");
     }
 
     #[test]

@@ -26,13 +26,14 @@ impl VulkanBackend {
         // form read null with the slot).
         let at = base + off;
         let kind = if srv { 0 } else { 1 };
-        if typed && at % self.texel_align() != 0 && at % self.view_align() == 0 {
+        let align = self.view_align(false);
+        if typed && at % self.texel_align() != 0 && at % align == 0 {
             // A texel form off its alignment gets an exact copy, only where the view itself is
             // located: found now, not aside.
             if self.write_buffer(index, slot_addr, kind, at, len, entry, false, true, None, true) {
                 self.exact_texel(index, srv, format);
             }
-        } else if !self.write_buffer(index, slot_addr, kind, at, len, entry, false, true, typed.then_some((srv, format)), false) && typed && at % self.view_align() != 0 {
+        } else if !self.write_buffer(index, slot_addr, kind, at, len, entry, false, true, typed.then_some((srv, format)), false) && typed && at % align != 0 {
             self.exact_texel(index, srv, format);
         }
     }
@@ -116,7 +117,7 @@ impl VulkanBackend {
         // byte (a buffer descriptor's base is a byte address): it gets a copy of its bytes, copied
         // before every op that reads it, an unordered one written back where changed
         // (`exact_view`); over no title memory it is null.
-        if addr % self.view_align() != 0 {
+        if addr % self.view_align(cbv) != 0 {
             stride_now(self);
             self.write_null_slot(index);
             if u64::from(index) >= SLOT_STRIDES_COUNT {
@@ -142,10 +143,15 @@ impl VulkanBackend {
         made == descjob::Located::Yes
     }
 
-    /// Offset alignment of a storage or uniform buffer view (a CBV is both: binding 6 and its raw twin). RADV: 4.
-    pub(crate) fn view_align(&self) -> u64 {
+    /// Offset alignment of a storage or uniform buffer view (a CBV is both: binding 6 and its raw
+    /// twin; SRVs/UAVs only bind as storage buffers). RADV: 4 for both; NVIDIA: 16 storage, 64 UBO.
+    pub(crate) fn view_align(&self, cbv: bool) -> u64 {
         let l = &self.d.limits;
-        l.min_storage_buffer_offset_alignment.max(l.min_uniform_buffer_offset_alignment).max(4)
+        if cbv {
+            l.min_storage_buffer_offset_alignment.max(l.min_uniform_buffer_offset_alignment).max(4)
+        } else {
+            l.min_storage_buffer_offset_alignment.max(4)
+        }
     }
 
     /// Offset alignment of a texel buffer view.

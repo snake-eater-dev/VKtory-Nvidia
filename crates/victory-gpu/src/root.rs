@@ -26,6 +26,103 @@ const ROOT_SIGNATURE_IIDS: [Iid; 3] = [
 ];
 
 const CONSOLE_FLAGS: u32 = 0xff00_0000;
+/// Root signature flags supported by inbox Windows 10 `d3d12.dll` (10.0.19041, pre-SM 6.6).
+/// Flags above bit 9 (such as SM 6.6 `CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED` 0x400 and
+/// `SAMPLER_HEAP_DIRECTLY_INDEXED` 0x800) are rejected with `E_INVALIDARG` by older inbox
+/// `d3d12.dll`; we retry without them only when the host rejects the full flags.
+const INBOX_WIN10_FLAGS: u32 = 0x0000_03ff;
+
+/// Reads the UTF-8 message from a host `ID3DBlob` (`GetBufferPointer` at 0x18, `GetBufferSize` at 0x20).
+unsafe fn blob_text(blob: *mut c_void) -> Option<String> {
+    if blob.is_null() {
+        return None;
+    }
+    // SAFETY: `ID3DBlob` COM vtable layout: 0x18 (slot 3) GetBufferPointer, 0x20 (slot 4) GetBufferSize.
+    let vtable = unsafe { *(blob as *const *const *const ()) };
+    let ptr = unsafe {
+        let f: extern "system" fn(*mut c_void) -> *const u8 = std::mem::transmute(*vtable.add(3));
+        f(blob)
+    };
+    let len = unsafe {
+        let f: extern "system" fn(*mut c_void) -> usize = std::mem::transmute(*vtable.add(4));
+        f(blob)
+    };
+    if ptr.is_null() || len == 0 {
+        return None;
+    }
+    // SAFETY: valid slice of `len` bytes owned by `blob`.
+    let bytes = unsafe { std::slice::from_raw_parts(ptr, len) };
+    let text = String::from_utf8_lossy(bytes).trim_end_matches(['\0', '\r', '\n']).to_owned();
+    (!text.is_empty()).then_some(text)
+}
+
+/// Releases a host `ID3DBlob` (`IUnknown::Release` at vtable slot 2 / 0x10).
+unsafe fn release_blob(blob: *mut c_void) {
+    if blob.is_null() {
+        return;
+    }
+    // SAFETY: `IUnknown::Release` is vtable slot 2.
+    unsafe {
+        let vtable = *(blob as *const *const *const ());
+        let f: extern "system" fn(*mut c_void) -> u32 = std::mem::transmute(*vtable.add(2));
+        f(blob);
+    }
+}
+
+/// Calls a host root-signature serializer with `plain` flags first; if the host rejects SM 6.6+
+/// flags (Windows 10 inbox `d3d12.dll`), retries with only [`INBOX_WIN10_FLAGS`]. Logs failures
+/// loudly instead of letting them silently produce null shader entries.
+unsafe fn serialize_with_fallback(
+    plain_flags: u32,
+    error: *mut *mut c_void,
+    mut call: impl FnMut(u32, *mut *mut c_void) -> HRESULT,
+) -> HRESULT {
+    let mut err = std::ptr::null_mut();
+    let mut hr = call(plain_flags, &mut err);
+    if hr < 0 && plain_flags & !INBOX_WIN10_FLAGS != 0 {
+        let masked = plain_flags & INBOX_WIN10_FLAGS;
+        let first_msg = unsafe { blob_text(err) };
+        let mut retry_err = std::ptr::null_mut();
+        let retry_hr = call(masked, &mut retry_err);
+        if retry_hr >= 0 {
+            unsafe { release_blob(err) };
+            static LOGGED: std::sync::Once = std::sync::Once::new();
+            LOGGED.call_once(|| {
+                tracing::info!(
+                    dropped_flags = format_args!("{:#x}", plain_flags & !INBOX_WIN10_FLAGS),
+                    host_reason = first_msg.as_deref().unwrap_or(""),
+                    "root signature: host d3d12.dll rejected SM 6.6+ flags; serialized without them"
+                );
+            });
+            if !error.is_null() {
+                // SAFETY: caller's optional out pointer.
+                unsafe { *error = retry_err };
+            } else {
+                unsafe { release_blob(retry_err) };
+            }
+            return retry_hr;
+        }
+        unsafe { release_blob(err) };
+        err = retry_err;
+        hr = retry_hr;
+    }
+    if hr < 0 {
+        let msg = unsafe { blob_text(err) };
+        tracing::warn!(
+            hr = format_args!("{:#010x}", hr as u32),
+            flags = format_args!("{plain_flags:#x}"),
+            reason = msg.as_deref().unwrap_or(""),
+            "root signature serialization failed on host d3d12.dll"
+        );
+    }
+    if !error.is_null() {
+        // SAFETY: caller's optional out pointer.
+        unsafe { *error = err };
+    } else {
+        unsafe { release_blob(err) };
+    }
+    hr
+}
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -107,14 +204,14 @@ pub extern "system" fn serialize(
         tracing::warn!("no host d3d12.dll to serialize root signatures");
         return E_NOTIMPL;
     };
+    let plain = without_console_flags(desc);
     // SAFETY: the export has this signature; it takes what the title passed.
+    let f: Serialize = unsafe { std::mem::transmute(address) };
     unsafe {
-        std::mem::transmute::<usize, Serialize>(address)(
-            &without_console_flags(desc),
-            version,
-            blob,
-            error,
-        )
+        serialize_with_fallback(plain.flags, error, |flags, err| {
+            let attempt = Desc { flags, ..plain };
+            f(&attempt, version, blob, err)
+        })
     }
 }
 
@@ -133,12 +230,18 @@ pub extern "system" fn serialize_versioned(
         tracing::warn!("no host d3d12.dll to serialize root signatures");
         return E_NOTIMPL;
     };
-    let desc = VersionedDesc {
-        desc: without_console_flags(desc.desc),
-        ..desc
-    };
+    let plain = without_console_flags(desc.desc);
     // SAFETY: the export has this signature; it takes what the title passed.
-    unsafe { std::mem::transmute::<usize, SerializeVersioned>(address)(&desc, blob, error) }
+    let f: SerializeVersioned = unsafe { std::mem::transmute(address) };
+    unsafe {
+        serialize_with_fallback(plain.flags, error, |flags, err| {
+            let attempt = VersionedDesc {
+                desc: Desc { flags, ..plain },
+                ..desc
+            };
+            f(&attempt, blob, err)
+        })
+    }
 }
 
 type Deserialize =
@@ -580,6 +683,30 @@ mod tests {
             E_INVALIDARG
         );
         assert!(out.is_null());
+        slot::<extern "system" fn(This) -> u32>(blob, 0x10)(blob);
+    }
+
+    /// SM 6.6 directly-indexed heap flags (0x400 | 0x800) serialize cleanly even on Windows 10
+    /// inbox `d3d12.dll` (10.0.19041) that rejects flags above bit 9.
+    #[cfg(windows)]
+    #[test]
+    fn sm66_directly_indexed_flags_serialize_on_inbox_d3d12() {
+        let desc = VersionedDesc {
+            version: 2,
+            desc: Desc {
+                parameter_count: 0,
+                parameters: std::ptr::null(),
+                sampler_count: 0,
+                samplers: std::ptr::null(),
+                flags: 0x0000_0c01,
+            },
+        };
+        let (mut blob, mut error) = (std::ptr::null_mut(), std::ptr::null_mut());
+        assert_eq!(serialize_versioned(&desc, &mut blob, &mut error), S_OK);
+        assert!(!blob.is_null());
+        assert!(error.is_null());
+        let blob = blob.cast_const().cast::<Object>();
+        assert!(slot::<extern "system" fn(This) -> usize>(blob, 0x20)(blob) > 0);
         slot::<extern "system" fn(This) -> u32>(blob, 0x10)(blob);
     }
 }

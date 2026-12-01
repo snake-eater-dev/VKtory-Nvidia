@@ -114,12 +114,108 @@ pub(crate) struct State {
     /// depends on (a barrier, a copy, a pipeline sync: [`State::changed`]); the dedupe in
     /// [`State::reads`] leaves out a table only when it was read at the same epoch.
     epoch: u64,
+    /// Bound viewports and depth-stencil target handle (for the 1440p legacy
+    /// frontend projection override).
+    #[cfg(windows)]
+    viewports: Vec<windows::Win32::Graphics::Direct3D12::D3D12_VIEWPORT>,
+    #[cfg(windows)]
+    depth: u64,
 }
 
 impl State {
     pub(crate) fn reset(&mut self, pipeline: This) {
         *self = State::default();
         self.pipeline = pipeline as usize;
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn set_viewports(
+        &mut self,
+        viewports: &[windows::Win32::Graphics::Direct3D12::D3D12_VIEWPORT],
+    ) {
+        self.viewports.clear();
+        self.viewports.extend_from_slice(viewports);
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn set_depth(&mut self, depth: u64) {
+        self.depth = depth;
+    }
+
+    /// With a 1440p output (`VICTORY_NATIVE_1440P=1`, set by the runner when
+    /// it patches the image for it): the frontend's last triangle is drawn
+    /// in output pixels, but some screens project it against the legacy
+    /// 3840x2160 canvas; for that draw the viewport is the canvas, so that
+    /// the projection lands on the 2560x1440 target. The scissor and target
+    /// stay 1440p. Returns `(expanded_4k, original_1440p)` so the caller can
+    /// emit the expanded viewport before the draw and restore the original after.
+    #[cfg(windows)]
+    pub(crate) fn native_frontend_viewport(
+        &self,
+    ) -> Option<(
+        windows::Win32::Graphics::Direct3D12::D3D12_VIEWPORT,
+        windows::Win32::Graphics::Direct3D12::D3D12_VIEWPORT,
+    )> {
+        use windows::Win32::Graphics::Direct3D12::D3D12_VIEWPORT;
+        static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if !*ENABLED.get_or_init(|| std::env::var("VICTORY_NATIVE_1440P").as_deref() == Ok("1"))
+            || self.depth != 0
+        {
+            return None;
+        }
+        let [viewport] = self.viewports.as_slice() else {
+            return None;
+        };
+        if (viewport.TopLeftX, viewport.TopLeftY, viewport.Width, viewport.Height)
+            != (0.0, 0.0, 2560.0, 1440.0)
+        {
+            return None;
+        }
+        if !crate::pipeline::has_shader_hashes(
+            self.pipeline as This,
+            "0602c2384acbb3b2",
+            "a78d088fa55aa495",
+        ) {
+            return None;
+        }
+        let Root::Table(table) = self.roots_ref(false).first()? else {
+            return None;
+        };
+        let crate::descriptor::View::Constant(address, 480) =
+            crate::descriptor::view(table.checked_add(64)?)?
+        else {
+            return None;
+        };
+        let mut matrix = [0u8; 64];
+        if !crate::safecopy::read_into(address.checked_add(64)? as *const u8, &mut matrix) {
+            return None;
+        }
+        #[rustfmt::skip]
+        let legacy_projection: [f32; 16] = [
+            2.0 / 3840.0, 0.0, 0.0, 0.0,
+            0.0, -2.0 / 2160.0, 0.0, 0.0,
+            0.0, 0.0, -1.0, 0.0,
+            -1.0, 1.0, 0.0, 1.0,
+        ];
+        let matches = matrix
+            .chunks_exact(4)
+            .zip(legacy_projection)
+            .all(|(word, expected)| {
+                f32::from_le_bytes([word[0], word[1], word[2], word[3]]) == expected
+            });
+        if !matches {
+            return None;
+        }
+        static FIRST: std::sync::Once = std::sync::Once::new();
+        FIRST.call_once(|| {
+            tracing::info!("the frontend's legacy 4K projection drawn on the 1440p target");
+        });
+        let expanded = D3D12_VIEWPORT {
+            Width: 3840.0,
+            Height: 2160.0,
+            ..*viewport
+        };
+        Some((expanded, *viewport))
     }
 
     /// The title's topology (rectangles decide which draws read their slots).

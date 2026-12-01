@@ -4,6 +4,9 @@ use anyhow::{Context, Result};
 
 use crate::{Console, Unimplemented};
 
+#[path = "native_1440p.rs"]
+mod native_1440p;
+
 #[cfg(any(windows, test))]
 const SKIP_CPU_CHECK_ENV: &str = "VICTORY_SKIP_CPU_CHECK";
 
@@ -35,6 +38,89 @@ fn check_cpu_features() -> Result<()> {
     check_cpu_features_with(has_avx2, skip.as_deref())
 }
 
+/// What to tell when the executable is not the retail build that the 1440p
+/// patch knows: often it is that build, changed in place by another tool
+/// (an FPS unlock changed 6 bytes and kept the stock file as `.exe.bak`).
+/// A file beside it whose name begins as the executable's, of the same size,
+/// that hashes to the retail build is named.
+#[cfg(windows)]
+fn changed_copy(exe: &Path) -> String {
+    let len = std::fs::metadata(exe).map_or(0, |m| m.len());
+    let stem = exe
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let stock = exe
+        .parent()
+        .and_then(|dir| std::fs::read_dir(dir).ok())
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|p| {
+            p.as_path() != exe
+                && p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.to_ascii_lowercase().starts_with(&stem))
+                && std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.len() == len)
+        })
+        .find(|p| {
+            std::fs::read(p)
+                .is_ok_and(|bytes| blake3::hash(&bytes).to_hex().as_str() == native_1440p::RETAIL_BUILD)
+        });
+    match stock {
+        Some(stock) => format!(
+            "{} is not the unchanged retail executable: it was changed in place (for example by an FPS patch). The unchanged one is {}: copy it back over the changed one, or leave VICTORY_NATIVE_1440P unset. (For more than 30 fps use VICTORY_FRAME_INTERVAL_MS.)",
+            exe.display(),
+            stock.display()
+        ),
+        None => format!(
+            "{} is not the unchanged retail executable of the supported version (another build, or changed in place, for example by an FPS patch). 1440p output needs the unchanged file: restore it, or leave VICTORY_NATIVE_1440P unset.",
+            exe.display()
+        ),
+    }
+}
+
+/// The executable a run was pointed at: the file itself, or, given a folder,
+/// the one executable in it (of several, the one whose name begins with `game`).
+#[cfg(any(windows, test))]
+fn title_executable(given: &Path) -> Result<std::path::PathBuf> {
+    if !given.is_dir() {
+        anyhow::ensure!(
+            given.exists(),
+            "{} does not exist: give the title's executable, or the folder it is in",
+            given.display()
+        );
+        return Ok(given.to_path_buf());
+    }
+    let mut exes: Vec<std::path::PathBuf> = std::fs::read_dir(given)
+        .with_context(|| format!("listing {}", given.display()))?
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.is_file() && p.extension().is_some_and(|x| x.eq_ignore_ascii_case("exe")))
+        .collect();
+    exes.sort();
+    let game = |p: &std::path::PathBuf| {
+        p.file_name()
+            .is_some_and(|n| n.to_string_lossy().to_ascii_lowercase().starts_with("game"))
+    };
+    if exes.len() > 1 && exes.iter().filter(|p| game(p)).count() == 1 {
+        exes.retain(game);
+    }
+    match exes.as_slice() {
+        [one] => Ok(one.clone()),
+        [] => anyhow::bail!(
+            "{} is a folder with no executable in it: give the title's executable, or the folder it is in",
+            given.display()
+        ),
+        _ => anyhow::bail!(
+            "{} is a folder with {} executables in it: give the title's own",
+            given.display(),
+            exes.len()
+        ),
+    }
+}
+
 #[cfg(windows)]
 pub fn run(
     exe: &Path,
@@ -57,15 +143,56 @@ pub fn run(
     #[cfg(windows)]
     victory_loader::before_threads_end(victory_gpu::unixgate::close);
     let cfg = victory_core::Config::load()?;
+    // A folder in place of the executable: the title's executable in it (reading a folder
+    // as a file fails with "Access is denied", which says nothing of the mistake).
+    let found = title_executable(exe)?;
+    let exe = found.as_path();
     let original = std::fs::read(exe).with_context(|| format!("reading {}", exe.display()))?;
-    let prepared = victory_loader::prepare(&original)?;
+    let mut prepared = victory_loader::prepare(&original)?;
     let hash = prepared.original_hash.to_hex();
     match victory_game::identify(&hash) {
         Some(build) => println!("build          {} ({hash})", build.label),
         None => println!("build          unknown ({hash})"),
     }
 
-    let images = cfg.cache_subdir("images")?;
+    // A 1440p output instead of the Series X's 4K one (`native_1440p`): the
+    // patched image goes to a folder of its own, beside the stock one.
+    let render_1080p = std::env::var("VICTORY_RENDER_1080P").as_deref() == Ok("1");
+    let native_1440p = render_1080p || std::env::var("VICTORY_NATIVE_1440P").as_deref() == Ok("1");
+    let images = if native_1440p {
+        anyhow::ensure!(
+            matches!(console, Console::SeriesX),
+            "1440p output needs the Series X profile"
+        );
+        let (w, h) = native_1440p::prepare(&mut prepared, render_1080p).map_err(|e| {
+            if victory_game::identify(&hash).is_some() {
+                e
+            } else {
+                e.context(changed_copy(exe))
+            }
+        })?;
+        // SAFETY: nothing else runs yet; the title and the display mode list
+        // read these later.
+        unsafe {
+            std::env::set_var(
+                "VICTORY_DISPLAY_MODE",
+                format!("{}x{}", native_1440p::WIDTH, native_1440p::HEIGHT),
+            );
+            std::env::set_var("VICTORY_NATIVE_1440P", "1");
+        }
+        println!(
+            "display        {}x{} SDR, scene {w}x{h}",
+            native_1440p::WIDTH,
+            native_1440p::HEIGHT
+        );
+        cfg.cache_subdir(if render_1080p {
+            "images/1080p-to-1440p-sdr"
+        } else {
+            "images/native-1440p-sdr"
+        })?
+    } else {
+        cfg.cache_subdir("images")?
+    };
     victory_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?);
     let image = victory_loader::load(&prepared, &images)?;
     // The program is mapped from the copy `load` wrote: the file's bytes
@@ -89,9 +216,12 @@ pub fn run(
     });
     let wanted = |dll: &str| title_dll(&resolver.host, dll);
     let title_dir = exe.parent().unwrap_or(Path::new("."));
-    // A missing manifest leaves id 0 and no storage quota.
-    let manifest =
-        std::fs::read_to_string(title_dir.join("MicrosoftGame.config")).unwrap_or_default();
+    // A missing manifest leaves id 0 and no storage quota. By the folder's own spelling of its
+    // name (`MicrosoftGame.Config` in a package): a share that opens by exact name refused this
+    // one, and the start went on as title 0 with no quota (`victory_loader::file_in`).
+    let manifest = victory_loader::file_in(title_dir, "MicrosoftGame.config")
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .unwrap_or_default();
     let title = victory_hle::runtime::Title::from_manifest(&manifest);
     let storage = cfg.data_subdir(&format!("{:08X}/storage", title.id))?;
     println!(
@@ -113,7 +243,8 @@ pub fn run(
     let dlls = victory_loader::load_title_dlls(image.info(), title_dir, &images, &wanted)?;
     for (name, dll) in &dlls {
         println!("title dll      {name} at {:#x}", dll.base());
-        victory_hle::runtime::set_image_path(dll.base(), &title_dir.join(name));
+        let path = victory_loader::file_in(title_dir, name).unwrap_or_else(|| title_dir.join(name));
+        victory_hle::runtime::set_image_path(dll.base(), &path);
     }
     let imported: Vec<&str> = image
         .info()
@@ -185,6 +316,29 @@ pub fn run(
         println!("renderer port 2: {patched} of {} descriptor record stores of the title patched", SITES.len());
         victory_hle::port_descriptors::hooked(image.base(), size, patched);
     }
+    // The frame rate (VICTORY_FRAME_INTERVAL_MS, off without it): our frame
+    // clock ticks at that interval (victory-gpu), and the title is given
+    // the matching rate in place of its setting's 30 (VICTORY_TITLE_FPS
+    // overrides it; `off` leaves the title alone).
+    #[cfg(windows)]
+    if execute && let Some(ms) = victory_loader::frame_rate::asked_interval_ms() {
+        use victory_loader::frame_rate::{Patched, SITES, apply, title_interval_us, title_rate};
+        let asked = std::env::var("VICTORY_TITLE_FPS").ok();
+        match title_rate(ms, asked.as_deref()) {
+            Some(rate) => {
+                let size = image.info().size_of_image as usize;
+                // SAFETY: the image stays mapped and nothing of it has run yet.
+                let done = unsafe { apply(image.base(), size, rate, &SITES) };
+                let patched = done.iter().filter(|d| **d == Patched::Done).count();
+                println!(
+                    "frame rate: our clock {ms} ms; the title's rate {rate} ({patched} of {} reads of its setting patched; it asks for {} us at 60 Hz)",
+                    SITES.len(),
+                    title_interval_us(rate, false)
+                );
+            }
+            None => println!("frame rate: our clock {ms} ms; the title's own rate (30) left as it is"),
+        }
+    }
     if !execute {
         println!("not executing (pass --execute to start the title)");
         return Ok(());
@@ -192,6 +346,8 @@ pub fn run(
     victory_loader::report_crashes();
     victory_loader::log_crashes_to(temp.with_file_name("crashes.log"));
     victory_hle::runtime::use_console_timers();
+    #[cfg(windows)]
+    settings_dump(image.base(), image.info().size_of_image as usize);
     #[cfg(feature = "diagnostics")]
     diagnostics(&image, &cfg);
     let late = LateDlls {
@@ -223,6 +379,7 @@ fn diagnostics(image: &victory_loader::LoadedImage, cfg: &victory_core::Config) 
     victory_loader::profile_on_schedule(|| 0);
     victory_hle::modules::audio::capture::start();
     watch(image.base(), image.info().size_of_image as usize);
+    timers(image.base(), image.info().size_of_image as usize);
     poke(image.base(), image.info().size_of_image as usize);
     // Debugging aid: `VICTORY_CRASH_SAVE=<rva>:<len>,...` (hex) writes those
     // title ranges to `crash-<rva>.bin` in the cache dir on a crash.
@@ -267,6 +424,111 @@ fn watch(base: usize, size: usize) {
                 }
             }
             std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    });
+}
+
+/// Debugging aid: `VICTORY_TIMER_LOG=1` logs the title's timers once a
+/// second (`victory_loader::frame_rate`): its frame time and limiter flag,
+/// and each timer's two times, step in seconds and in milliseconds. Whether
+/// game time keeps to the wall clock at any frame rate is read from these.
+#[cfg(all(windows, feature = "diagnostics"))]
+fn timers(base: usize, size: usize) {
+    use victory_loader::frame_rate::{FRAME_US, LIMITER_ON, TIMERS};
+    if std::env::var("VICTORY_TIMER_LOG").ok().as_deref() != Some("1") {
+        return;
+    }
+    if TIMERS.iter().chain([&FRAME_US, &LIMITER_ON]).any(|&rva| rva + 0x14 > size) {
+        return;
+    }
+    std::thread::spawn(move || {
+        let start = std::time::Instant::now();
+        let u32_at = |rva: usize| {
+            // SAFETY: inside the mapped image (checked above), title data.
+            unsafe { ((base + rva) as *const u32).read_volatile() }
+        };
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(1));
+            let timers: Vec<String> = TIMERS
+                .iter()
+                .map(|&t| {
+                    let step = f32::from_bits(u32_at(t + 0xc));
+                    format!("{} {} {step:.4} {}", u32_at(t), u32_at(t + 4), u32_at(t + 0x10))
+                })
+                .collect();
+            eprintln!(
+                "VIctory: the title's timers at {} ms: frame_us {} limiter {} frames {}; timers (time ms, frames, step s, step ms): {}",
+                start.elapsed().as_millis(),
+                u32_at(FRAME_US),
+                u32_at(LIMITER_ON) & 0xff,
+                victory_gpu::frames_begun(),
+                timers.join(" | ")
+            );
+        }
+    });
+}
+
+/// Debugging aid (every build): `VICTORY_SETTINGS_DUMP=<file>` appends the title's
+/// graphics settings object (`victory_loader::frame_rate::settings_snapshot`)
+/// to the file each time it changes, checked every 2 s, with the console
+/// profile in the header.
+///
+/// `VICTORY_SETTINGS_SET=<offset>:<value>[,<offset>:<value>..]` (hex; a
+/// 32-bit value at that offset of the object, below 0x400) writes those
+/// fields whenever they hold something else (checked every 2 ms in the first
+/// minute, then every 2 s).
+#[cfg(windows)]
+fn settings_dump(base: usize, size: usize) {
+    use victory_loader::frame_rate::{SETTINGS_BYTES, settings_snapshot, settings_text};
+    let file = std::env::var("VICTORY_SETTINGS_DUMP").ok();
+    let hex = |s: &str| u64::from_str_radix(s.trim().trim_start_matches("0x"), 16).ok();
+    let sets: Vec<(usize, u32)> = std::env::var("VICTORY_SETTINGS_SET")
+        .unwrap_or_default()
+        .split(',')
+        .filter_map(|p| p.split_once(':'))
+        .filter_map(|(at, value)| Some((hex(at)? as usize, u32::try_from(hex(value)?).ok()?)))
+        .filter(|&(at, _)| at + 4 <= SETTINGS_BYTES)
+        .collect();
+    if file.is_none() && sets.is_empty() {
+        return;
+    }
+    let console = victory_hle::console::current().name();
+    std::thread::spawn(move || {
+        let start = std::time::Instant::now();
+        let mut last: Option<Vec<u8>> = None;
+        loop {
+            let soon = !sets.is_empty() && start.elapsed().as_secs() < 60;
+            std::thread::sleep(std::time::Duration::from_millis(if soon { 2 } else { 2000 }));
+            // SAFETY: the title's image, mapped for the life of the process.
+            let Some((at, mut bytes)) = (unsafe { settings_snapshot(base, size) }) else {
+                continue;
+            };
+            for &(field, value) in &sets {
+                let now = u32::from_le_bytes([bytes[field], bytes[field + 1], bytes[field + 2], bytes[field + 3]]);
+                if now != value {
+                    // SAFETY: inside the settings object just read (title
+                    // data, writable: the title stores its settings there).
+                    unsafe { ((at + field) as *mut u32).write_unaligned(value) };
+                    bytes[field..field + 4].copy_from_slice(&value.to_le_bytes());
+                    eprintln!("VIctory: VICTORY_SETTINGS_SET: +{field:#x} was {now:#x}, now {value:#x}");
+                }
+            }
+            let Some(file) = &file else {
+                continue;
+            };
+            if last.as_ref() == Some(&bytes) {
+                continue;
+            }
+            let label = format!("{console} settings, {} s in, frame {}", start.elapsed().as_secs(), victory_gpu::frames_begun());
+            let text = settings_text(&label, at, &bytes);
+            use std::io::Write;
+            match std::fs::OpenOptions::new().create(true).append(true).open(file) {
+                Ok(mut f) => {
+                    let _ = f.write_all(text.as_bytes());
+                }
+                Err(e) => eprintln!("VIctory: VICTORY_SETTINGS_DUMP={file}: {e}"),
+            }
+            last = Some(bytes);
         }
     });
 }
@@ -379,7 +641,9 @@ impl LateDlls {
                         dll.base()
                     );
                     show(name, dll.bind_imports(&resolver, self.policy)?);
-                    set_image_path(dll.base(), &self.title_dir.join(name));
+                    let path = victory_loader::file_in(&self.title_dir, name)
+                        .unwrap_or_else(|| self.title_dir.join(name));
+                    set_image_path(dll.base(), &path);
                 }
                 // Visible before their `DllMain`s run, which may load more.
                 mapped.extend(new.iter().cloned());

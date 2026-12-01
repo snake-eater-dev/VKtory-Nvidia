@@ -331,6 +331,16 @@ pub(crate) fn host_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
     make::ready(&pipeline(this).host)
 }
 
+/// Whether the title pipeline `this` has stages with both content hashes `a` and `b`.
+#[cfg(windows)]
+pub(crate) fn has_shader_hashes(this: This, a: &str, b: &str) -> bool {
+    if this.is_null() {
+        return false;
+    }
+    let stages = &pipeline(this).shaders;
+    stages.iter().any(|s| s.hash == a) && stages.iter().any(|s| s.hash == b)
+}
+
 
 
 

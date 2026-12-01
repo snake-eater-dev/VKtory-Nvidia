@@ -150,6 +150,16 @@ fn with_state(this: This, f: impl FnOnce(&mut crate::draw::State)) {
     f(&mut state.lock().unwrap_or_else(|e| e.into_inner()));
 }
 
+#[cfg(all(windows, feature = "diagnostics"))]
+fn with_state_ret<R>(this: This, f: impl FnOnce(&mut crate::draw::State) -> R) -> Option<R> {
+    if this.is_null() {
+        return None;
+    }
+    // SAFETY: the title passes one of our lists.
+    let state = unsafe { &(*this.cast::<List>()).state };
+    Some(f(&mut state.lock().unwrap_or_else(|e| e.into_inner())))
+}
+
 pub(crate) extern "system" fn create_allocator(
     _this: This,
     kind: u32,
@@ -588,9 +598,9 @@ pub(crate) mod state {
         count: u32,
         viewports: *const D3D12_VIEWPORT,
     ) {
-    #[cfg(all(windows, feature = "diagnostics"))]
-    crate::record::call!(crate::record::Entry::Viewports, this, count, crate::record::Bytes::of(viewports, count as usize));
-
+        #[cfg(all(windows, feature = "diagnostics"))]
+        crate::record::call!(crate::record::Entry::Viewports, this, count, crate::record::Bytes::of(viewports, count as usize));
+        with_state(this, |s| s.set_viewports(items(viewports, count)));
     }
     pub(crate) extern "system" fn scissors(this: This, count: u32, rects: *const RECT) {
     #[cfg(all(windows, feature = "diagnostics"))]
@@ -711,6 +721,7 @@ pub(crate) mod state {
         };
         // SAFETY: the title passes a handle or null.
         let depth = unsafe { depth.as_ref() }.copied().unwrap_or(0);
+        with_state(this, |s| s.set_depth(depth));
         #[cfg(all(windows, feature = "diagnostics"))]
         for &h in handles.iter().chain([depth].iter()) {
             crate::record::target(h);
@@ -723,8 +734,32 @@ pub(crate) mod state {
         first: u32,
         first_instance: u32,
     ) {
-    #[cfg(all(windows, feature = "diagnostics"))]
-    crate::record::call!(crate::record::Entry::Draw, this, vertices, instances, first, first_instance);
+        #[cfg(all(windows, feature = "diagnostics"))]
+        let frontend = if vertices == 3 && instances == 1 {
+            super::with_state_ret(this, |s| s.native_frontend_viewport()).flatten()
+        } else {
+            None
+        };
+        #[cfg(all(windows, feature = "diagnostics"))]
+        if let Some((expanded, _)) = frontend {
+            crate::record::call!(
+                crate::record::Entry::Viewports,
+                this,
+                1u32,
+                crate::record::Bytes::of(&expanded, 1)
+            );
+        }
+        #[cfg(all(windows, feature = "diagnostics"))]
+        crate::record::call!(crate::record::Entry::Draw, this, vertices, instances, first, first_instance);
+        #[cfg(all(windows, feature = "diagnostics"))]
+        if let Some((_, original)) = frontend {
+            crate::record::call!(
+                crate::record::Entry::Viewports,
+                this,
+                1u32,
+                crate::record::Bytes::of(&original, 1)
+            );
+        }
         super::count_draw();
         let _ = (vertices, instances, first, first_instance);
         with_state(this, |s| s.draw());

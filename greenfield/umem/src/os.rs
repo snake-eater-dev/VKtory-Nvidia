@@ -157,7 +157,8 @@ mod imp {
         CreateFileMappingW, MEM_COMMIT, MEM_PRESERVE_PLACEHOLDER, MEM_PRIVATE,
         MEM_RELEASE, MEM_REPLACE_PLACEHOLDER, MEM_RESERVE, MEM_RESERVE_PLACEHOLDER, MEMORY_BASIC_INFORMATION,
         MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile3, PAGE_NOACCESS, PAGE_READONLY, PAGE_READWRITE,
-        UnmapViewOfFile, UnmapViewOfFile2, VirtualAlloc2, VirtualFree, VirtualProtect, VirtualQuery,
+        SEC_RESERVE, UnmapViewOfFile, UnmapViewOfFile2, VirtualAlloc, VirtualAlloc2, VirtualFree,
+        VirtualProtect, VirtualQuery,
     };
     const MEM_COALESCE_PLACEHOLDERS: u32 = 0x0000_0001;
     use windows_sys::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
@@ -174,6 +175,7 @@ mod imp {
         pub section: usize,
         pub host_ptr: usize,
         pub size: u64,
+        pub reserved: bool,
     }
 
     #[derive(Clone, Copy)]
@@ -182,6 +184,7 @@ mod imp {
         section: usize,
         off: u64,
         prot: Prot,
+        reserved: bool,
     }
 
     fn views() -> std::sync::MutexGuard<'static, BTreeMap<usize, ViewEntry>> {
@@ -206,7 +209,15 @@ mod imp {
     }
 
     /// Maps `[off, off + len)` of Win32 `section` into a placeholder at `[at, at + len)`.
-    unsafe fn map_section_into_placeholder(section: usize, off: u64, len: usize, at: usize, prot: Prot) -> Result<()> {
+    /// When `commit_reserved` is true (a `SEC_RESERVE` section already materialized), commits the view's pages.
+    unsafe fn map_section_into_placeholder(
+        section: usize,
+        off: u64,
+        len: usize,
+        at: usize,
+        prot: Prot,
+        commit_reserved: bool,
+    ) -> Result<()> {
         let proc = unsafe { GetCurrentProcess() };
         // First coalesce adjacent placeholders inside [at, at + len), then split any surrounding
         // larger placeholder around [at, at + len); each fails harmlessly if not needed.
@@ -229,6 +240,13 @@ mod imp {
         };
         if view.Value as usize != at {
             return Err(os_err());
+        }
+        if commit_reserved {
+            if unsafe { VirtualAlloc(at as *const c_void, len, MEM_COMMIT, map_prot(prot)) }.is_null() {
+                let e = os_err();
+                unsafe { UnmapViewOfFile2(proc, view, MEM_PRESERVE_PLACEHOLDER) };
+                return Err(e);
+            }
         }
         if prot == Prot::None {
             let mut old = 0u32;
@@ -258,6 +276,12 @@ mod imp {
         }
         let mut unmapped_count = 0usize;
         for (vs, ve) in hits {
+            let was_committed = if ve.reserved {
+                let mut mbi = MEMORY_BASIC_INFORMATION::default();
+                unsafe { VirtualQuery(vs as *const c_void, &mut mbi, std::mem::size_of::<MEMORY_BASIC_INFORMATION>()) != 0 && mbi.State == MEM_COMMIT }
+            } else {
+                false
+            };
             v.remove(&vs);
             let vend = vs + ve.len;
             let addr = MEMORY_MAPPED_VIEW_ADDRESS { Value: vs as *mut c_void };
@@ -267,14 +291,14 @@ mod imp {
             }
             if vs < at {
                 let left_len = at - vs;
-                unsafe { map_section_into_placeholder(ve.section, ve.off, left_len, vs, ve.prot) }?;
-                v.insert(vs, ViewEntry { len: left_len, section: ve.section, off: ve.off, prot: ve.prot });
+                unsafe { map_section_into_placeholder(ve.section, ve.off, left_len, vs, ve.prot, was_committed) }?;
+                v.insert(vs, ViewEntry { len: left_len, section: ve.section, off: ve.off, prot: ve.prot, reserved: ve.reserved });
             }
             if vend > end {
                 let right_len = vend - end;
                 let right_off = ve.off + (end - vs) as u64;
-                unsafe { map_section_into_placeholder(ve.section, right_off, right_len, end, ve.prot) }?;
-                v.insert(end, ViewEntry { len: right_len, section: ve.section, off: right_off, prot: ve.prot });
+                unsafe { map_section_into_placeholder(ve.section, right_off, right_len, end, ve.prot, was_committed) }?;
+                v.insert(end, ViewEntry { len: right_len, section: ve.section, off: right_off, prot: ve.prot, reserved: ve.reserved });
             }
         }
         if coalesce && unmapped_count > 0 {
@@ -289,9 +313,19 @@ mod imp {
     impl Backing {
         /// Creates a pagefile-backed Win32 section of `size` bytes and maps its canonical host pointer.
         pub(crate) fn create_section(size: u64) -> Result<Self> {
+            Self::create_section_flags(size, PAGE_READWRITE, false)
+        }
+
+        /// Creates a `SEC_RESERVE` pagefile-backed Win32 section of `size` bytes (0 RAM, 0 pagefile
+        /// commit charge, 0 WDDM GPU memory until [`Self::commit_host`] and Vulkan import run).
+        pub(crate) fn create_section_reserved(size: u64) -> Result<Self> {
+            Self::create_section_flags(size, PAGE_READWRITE | SEC_RESERVE, true)
+        }
+
+        fn create_section_flags(size: u64, fl_protect: u32, reserved: bool) -> Result<Self> {
             let hi = (size >> 32) as u32;
             let lo = size as u32;
-            let sec = unsafe { CreateFileMappingW(INVALID_HANDLE_VALUE, std::ptr::null(), PAGE_READWRITE, hi, lo, std::ptr::null()) };
+            let sec = unsafe { CreateFileMappingW(INVALID_HANDLE_VALUE, std::ptr::null(), fl_protect, hi, lo, std::ptr::null()) };
             if sec.is_null() {
                 return Err(os_err());
             }
@@ -313,12 +347,23 @@ mod imp {
                 unsafe { CloseHandle(sec) };
                 return Err(e);
             }
-            Ok(Backing { section: sec as usize, host_ptr: view.Value as usize, size })
+            Ok(Backing { section: sec as usize, host_ptr: view.Value as usize, size, reserved })
+        }
+
+        /// Commits the canonical `host_ptr` view of a `SEC_RESERVE` section before importing into Vulkan.
+        pub(crate) unsafe fn commit_host(self) -> Result<()> {
+            if !self.reserved {
+                return Ok(());
+            }
+            if unsafe { VirtualAlloc(self.host_ptr as *const c_void, self.size as usize, MEM_COMMIT, PAGE_READWRITE) }.is_null() {
+                return Err(os_err());
+            }
+            Ok(())
         }
 
         /// Wraps an already-committed `VirtualAlloc` range at `host_ptr` (owned by the caller).
         pub(crate) fn existing(host_ptr: usize, size: u64) -> Self {
-            Backing { section: 0, host_ptr, size }
+            Backing { section: 0, host_ptr, size, reserved: false }
         }
 
         pub(crate) unsafe fn close(self) {
@@ -345,8 +390,22 @@ mod imp {
             }
             let mut v = views();
             unsafe { clear_views_locked(&mut v, at, len as usize, true) }?;
-            unsafe { map_section_into_placeholder(self.section, off, len as usize, at, prot) }?;
-            v.insert(at, ViewEntry { len: len as usize, section: self.section, off, prot });
+            unsafe { map_section_into_placeholder(self.section, off, len as usize, at, prot, self.reserved) }?;
+            v.insert(at, ViewEntry { len: len as usize, section: self.section, off, prot, reserved: self.reserved });
+            Ok(())
+        }
+
+        /// Maps an unmaterialized `SEC_RESERVE` section into `[at, at + len)` WITHOUT committing its
+        /// pages: first CPU access raises `EXCEPTION_ACCESS_VIOLATION` so `umem`'s VEH imports it on demand.
+        pub(crate) unsafe fn map_at_lazy(self, off: u64, len: u64, at: usize) -> Result<()> {
+            let _t = crate::span!("sys MapViewOfFile3 lazy");
+            if at % 65536 != 0 || off % 65536 != 0 {
+                return Err(Error::Invalid("Windows MapViewOfFile3 requires 64 KiB aligned address and offset"));
+            }
+            let mut v = views();
+            unsafe { clear_views_locked(&mut v, at, len as usize, true) }?;
+            unsafe { map_section_into_placeholder(self.section, off, len as usize, at, Prot::ReadWrite, false) }?;
+            v.insert(at, ViewEntry { len: len as usize, section: self.section, off, prot: Prot::ReadWrite, reserved: true });
             Ok(())
         }
 
@@ -359,6 +418,21 @@ mod imp {
             }
             Ok(())
         }
+    }
+
+    /// Commits a mapped `SEC_RESERVE` section view at `[at, at + len)` read-write so CPU accesses succeed.
+    pub(crate) unsafe fn commit_view(at: usize, len: u64) -> Result<()> {
+        if unsafe { VirtualAlloc(at as *const c_void, len as usize, MEM_COMMIT, PAGE_READWRITE) }.is_null() {
+            return Err(os_err());
+        }
+        Ok(())
+    }
+
+    /// Whether `at` is currently committed and CPU-accessible (`PAGE_READWRITE`).
+    pub(crate) fn is_committed_rw(at: usize) -> bool {
+        let mut mbi = MEMORY_BASIC_INFORMATION::default();
+        let got = unsafe { VirtualQuery(at as *const c_void, &mut mbi, std::mem::size_of::<MEMORY_BASIC_INFORMATION>()) };
+        got != 0 && mbi.State == MEM_COMMIT && (mbi.Protect & 0xff) == PAGE_READWRITE
     }
 
     /// Whether `[at, at + len)` is already committed private Win32 memory (`VirtualAlloc` commit, not a placeholder).
@@ -447,4 +521,4 @@ mod imp {
 pub use imp::reserve;
 pub(crate) use imp::{Backing, hard_exit, map_none, now_ns, protect};
 #[cfg(windows)]
-pub(crate) use imp::is_committed_private;
+pub(crate) use imp::{commit_view, is_committed_private, is_committed_rw};

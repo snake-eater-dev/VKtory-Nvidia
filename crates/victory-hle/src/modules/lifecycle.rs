@@ -187,12 +187,23 @@ fn fit(parent: HWND, x: i32, y: i32, width: i32, height: i32) -> (i32, i32, i32,
     (left, top, w, h, true)
 }
 
+fn custom_display_mode() -> bool {
+    matches!(
+        std::env::var("VICTORY_DISPLAY").ok().as_deref(),
+        Some("fullscreen" | "borderless")
+    )
+}
+
 /// Maximises a title window that was larger than the screen: the window
 /// manager then sizes it, frame included, to the screen, and the swap chain
 /// scales the title's image to it. `VICTORY_NO_MAXIMIZE=1` keeps the
-/// fitted size instead.
+/// fitted size instead. Skipped when `VICTORY_DISPLAY` requests `fullscreen`
+/// or `borderless`, which styles and sizes the window itself.
 fn maximize(hwnd: HWND) {
-    if hwnd.is_null() || std::env::var_os("VICTORY_NO_MAXIMIZE").is_some_and(|v| v == "1") {
+    if hwnd.is_null()
+        || custom_display_mode()
+        || std::env::var_os("VICTORY_NO_MAXIMIZE").is_some_and(|v| v == "1")
+    {
         return;
     }
     // SAFETY: a window this thread just created. The property counts the
@@ -273,6 +284,7 @@ fn hook(hwnd: HWND) {
     if hwnd.is_null() {
         return;
     }
+    keep_awake();
     // SAFETY: a window this thread just created. The title's procedure is
     // stored before ours can run.
     unsafe {
@@ -282,12 +294,108 @@ fn hook(hwnd: HWND) {
     }
 }
 
+/// The console does not sleep while a title runs; Windows does, and a
+/// gamepad alone does not reset its idle timer (the keyboard and mouse do),
+/// so a pad-only session slept mid-game. Keep the system and the display
+/// awake on the title's own thread, which lives as long as the title does;
+/// the process's end clears it (`VICTORY_KEEP_AWAKE=0`: as before).
+fn keep_awake() {
+    use windows_sys::Win32::System::Power::{
+        ES_CONTINUOUS, ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED, SetThreadExecutionState,
+    };
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("VICTORY_KEEP_AWAKE").is_none_or(|v| v != "0")) {
+        return;
+    }
+    // SAFETY: a plain power request on the calling thread.
+    unsafe { SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED) };
+}
+
+/// `VICTORY_DISPLAY`: `fullscreen`, a window without a frame that fills its
+/// monitor; `borderless`, without a frame at the picture's size (smaller where
+/// the monitor is), centred; anything else, the window as the title made it.
+/// Applied to the title's first top-level window it brings to the front, 3 s
+/// after that and again at 10 s: the title gives it its size in its first
+/// seconds.
+fn display_later(hwnd: HWND) {
+    static FIRST: AtomicBool = AtomicBool::new(true);
+    let Ok(mode) = std::env::var("VICTORY_DISPLAY") else {
+        return;
+    };
+    if !matches!(mode.as_str(), "fullscreen" | "borderless")
+        || !FIRST.swap(false, Ordering::Relaxed)
+    {
+        return;
+    }
+    let at = hwnd as usize;
+    let _ = std::thread::Builder::new()
+        .name("victory-display".into())
+        .spawn(move || {
+            for (wait, front) in [(3, true), (7, false)] {
+                std::thread::sleep(Duration::from_secs(wait));
+                // SAFETY: plain calls on the title's window; one that is gone
+                // is left alone.
+                unsafe { apply_display(at as HWND, mode == "fullscreen", front) };
+            }
+        });
+}
+
+unsafe fn apply_display(hwnd: HWND, fill: bool, front: bool) {
+    use windows_sys::Win32::Graphics::Gdi::{
+        GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
+    };
+    // SAFETY: (the caller's) a window handle, checked first; out
+    // structures of the sizes the calls take.
+    unsafe {
+        if wm::IsWindow(hwnd) == 0 {
+            return;
+        }
+        let mut info: MONITORINFO = std::mem::zeroed();
+        info.cbSize = size_of::<MONITORINFO>() as u32;
+        if GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut info) == 0 {
+            return;
+        }
+        let m = info.rcMonitor;
+        let (aw, ah) = (m.right - m.left, m.bottom - m.top);
+        let (w, h) = if fill {
+            (aw, ah)
+        } else {
+            let mut c: RECT = std::mem::zeroed();
+            wm::GetClientRect(hwnd, &mut c);
+            let (cw, ch) = (f64::from(c.right.max(320)), f64::from(c.bottom.max(180)));
+            let fit = (f64::from(aw) / cw).min(f64::from(ah) / ch).min(1.0);
+            ((cw * fit) as i32, (ch * fit) as i32)
+        };
+        wm::SetWindowLongPtrW(
+            hwnd,
+            wm::GWL_STYLE,
+            (wm::WS_POPUP | wm::WS_VISIBLE | wm::WS_CLIPSIBLINGS) as isize,
+        );
+        wm::SetWindowPos(
+            hwnd,
+            std::ptr::null_mut(),
+            m.left + (aw - w) / 2,
+            m.top + (ah - h) / 2,
+            w,
+            h,
+            wm::SWP_FRAMECHANGED | wm::SWP_SHOWWINDOW,
+        );
+        if front {
+            wm::SetForegroundWindow(hwnd);
+        }
+    }
+}
+
 extern "system" fn window_proc(
     hwnd: HWND,
     message: u32,
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    // (The low word: WA_INACTIVE is 0.)
+    if message == wm::WM_ACTIVATE && wparam & 0xFFFF != 0 {
+        display_later(hwnd);
+    }
     // A user close (close button, Alt+F4, window or taskbar menu); a
     // console title never sees one, nor a WM_CLOSE from it.
     if message == wm::WM_SYSCOMMAND && wparam & 0xFFF0 == wm::SC_CLOSE as usize {

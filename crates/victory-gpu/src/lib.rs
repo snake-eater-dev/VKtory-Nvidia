@@ -89,6 +89,11 @@ mod watch;
 #[cfg(windows)]
 pub use upload::gpu_memory_by as upload_gpu_memory_by;
 
+/// Frames begun by the title so far (`frame::current`).
+pub fn frames_begun() -> u64 {
+    frame::current()
+}
+
 /// What a caught panic carried, as text (for the log of a helper thread
 /// that catches one).
 pub(crate) fn panic_text(panic: &(dyn std::any::Any + Send)) -> String {
@@ -122,8 +127,8 @@ pub fn count_page_ops(which: usize, n: u64) {
 pub use sections::{title_memory_section, title_memory_section_gone, title_memory_view};
 #[cfg(windows)]
 pub use watch::{
-    kernel_writing, lock_waits, title_memory_allocated, title_memory_freed, title_memory_reading, title_memory_remapped,
-    title_memory_remapping, title_memory_splitting, title_memory_unmapping, title_memory_written,
-    title_gpu_only_mapped, title_placeholder_reserved, title_umem_mapped,
+    kernel_writing, lock_waits, set_lazy_fault, title_memory_allocated, title_memory_freed, title_memory_reading,
+    title_memory_remapped, title_memory_remapping, title_memory_splitting, title_memory_unmapping,
+    title_memory_written, title_gpu_only_mapped, title_placeholder_reserved, title_umem_mapped,
     writing as kernel_will_write,
 };

@@ -20,5 +20,13 @@ $env:VKTORY_TITLE_EXE  = "Title.exe"
 # Host GPU shader profile: "nvidia" (default on Windows: wave32, non-RDNA) or "amd" (wave64, RDNA).
 $env:VICTORY_HOST_GPU  = "nvidia"
 
+# Console model reported to the title: "series-x" (default, 13.5 GB / 4K) or "series-s" (8 GB / lower res).
+# $env:VKTORY_CONSOLE = "series-s"
+
+# Optional render-resolution / frame-pacing overrides for 8 GB VRAM cards (Series X mode):
+# $env:VICTORY_NATIVE_1440P = "1"
+# $env:VICTORY_RENDER_1080P = "1"
+# $env:VICTORY_FRAME_INTERVAL_MS = "16.667"
+
 # Parallel build jobs (default: 6).
 $env:VKTORY_JOBS       = "6"
