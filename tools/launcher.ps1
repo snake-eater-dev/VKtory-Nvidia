@@ -1,0 +1,1661 @@
+﻿#Requires -Version 5.1
+<#
+.SYNOPSIS
+    Graphical launcher for VKtory (native Windows / NVIDIA Vulkan) exposing all predetermined launch settings.
+#>
+param(
+    [switch]$SelfTest
+)
+
+$ErrorActionPreference = "Stop"
+
+if (-not $SelfTest -and [System.Threading.Thread]::CurrentThread.ApartmentState -ne [System.Threading.ApartmentState]::STA) {
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = "powershell.exe"
+    $psi.Arguments = "-NoProfile -ExecutionPolicy Bypass -STA -File `"$PSCommandPath`""
+    $psi.UseShellExecute = $false
+    [System.Diagnostics.Process]::Start($psi) | Out-Null
+    exit 0
+}
+
+Add-Type -AssemblyName PresentationFramework
+Add-Type -AssemblyName PresentationCore
+Add-Type -AssemblyName WindowsBase
+Add-Type -AssemblyName System.Windows.Forms
+
+if (-not ("VktoryLauncher.ProcRunner" -as [type])) {
+    Add-Type -Language CSharp -TypeDefinition @"
+using System;
+using System.Collections;
+using System.Collections.Concurrent;
+using System.Collections.Generic;
+using System.Diagnostics;
+
+namespace VktoryLauncher {
+    public sealed class ProcRunner {
+        private Process _proc;
+        private readonly ConcurrentQueue<string> _lines = new ConcurrentQueue<string>();
+        private readonly object _sync = new object();
+
+        public bool IsRunning {
+            get {
+                lock (_sync) {
+                    if (_proc == null) return false;
+                    try { return !_proc.HasExited; } catch { return false; }
+                }
+            }
+        }
+
+        public bool HasExited {
+            get {
+                lock (_sync) {
+                    if (_proc == null) return false;
+                    try { return _proc.HasExited; } catch { return true; }
+                }
+            }
+        }
+
+        public int ExitCode {
+            get {
+                lock (_sync) {
+                    if (_proc == null) return -1;
+                    try {
+                        if (!_proc.HasExited) return -1;
+                        try { _proc.WaitForExit(); } catch { }
+                        return _proc.ExitCode;
+                    } catch {
+                        return -1;
+                    }
+                }
+            }
+        }
+
+        public int Pid {
+            get {
+                lock (_sync) {
+                    if (_proc == null) return 0;
+                    try { return _proc.Id; } catch { return 0; }
+                }
+            }
+        }
+
+        public void Start(string fileName, string arguments, string workingDir, IDictionary envSet, IEnumerable envRemove) {
+            lock (_sync) {
+                if (_proc != null) {
+                    try {
+                        if (!_proc.HasExited) throw new InvalidOperationException("A process is already running.");
+                    } catch (InvalidOperationException) {
+                        throw;
+                    } catch { }
+                    _proc.Dispose();
+                    _proc = null;
+                }
+                string dummy;
+                while (_lines.TryDequeue(out dummy)) { }
+
+                var psi = new ProcessStartInfo();
+                psi.FileName = fileName;
+                psi.Arguments = arguments ?? "";
+                if (!string.IsNullOrEmpty(workingDir)) psi.WorkingDirectory = workingDir;
+                psi.UseShellExecute = false;
+                psi.CreateNoWindow = true;
+                psi.RedirectStandardOutput = true;
+                psi.RedirectStandardError = true;
+
+                if (envRemove != null) {
+                    foreach (object k in envRemove) {
+                        if (k == null) continue;
+                        string key = k.ToString();
+                        if (psi.EnvironmentVariables.ContainsKey(key)) psi.EnvironmentVariables.Remove(key);
+                    }
+                }
+                if (envSet != null) {
+                    foreach (DictionaryEntry de in envSet) {
+                        if (de.Key == null) continue;
+                        string key = de.Key.ToString();
+                        string val = de.Value == null ? "" : de.Value.ToString();
+                        psi.EnvironmentVariables[key] = val;
+                    }
+                }
+
+                var p = new Process();
+                p.StartInfo = psi;
+                p.EnableRaisingEvents = true;
+                p.OutputDataReceived += delegate(object sender, DataReceivedEventArgs e) {
+                    if (e.Data != null) _lines.Enqueue(e.Data);
+                };
+                p.ErrorDataReceived += delegate(object sender, DataReceivedEventArgs e) {
+                    if (e.Data != null) _lines.Enqueue(e.Data);
+                };
+                if (!p.Start()) throw new InvalidOperationException("Failed to start process.");
+                p.BeginOutputReadLine();
+                p.BeginErrorReadLine();
+                _proc = p;
+            }
+        }
+
+        public string[] DrainLines() {
+            var list = new List<string>();
+            string line;
+            while (_lines.TryDequeue(out line)) {
+                list.Add(line);
+            }
+            return list.ToArray();
+        }
+
+        public void KillTree() {
+            int pid = 0;
+            Process p = null;
+            lock (_sync) {
+                p = _proc;
+                if (p != null) {
+                    try { pid = p.Id; } catch { pid = 0; }
+                }
+            }
+            if (pid > 0) {
+                try {
+                    var tk = new ProcessStartInfo("taskkill.exe", "/T /F /PID " + pid);
+                    tk.UseShellExecute = false;
+                    tk.CreateNoWindow = true;
+                    using (var kp = Process.Start(tk)) {
+                        if (kp != null) kp.WaitForExit(5000);
+                    }
+                } catch { }
+            }
+            if (p != null) {
+                try {
+                    if (!p.HasExited) p.Kill();
+                } catch { }
+            }
+        }
+    }
+}
+"@
+}
+
+$ToolsDir       = $PSScriptRoot
+$RootDir        = (Resolve-Path (Join-Path $ToolsDir "..")).Path
+$LocalConfRoot  = Join-Path $RootDir "vktory.local.ps1"
+$LocalConfTools = Join-Path $ToolsDir "vktory.local.ps1"
+$DefaultDataDir = Join-Path $env:LOCALAPPDATA "victory"
+$ConfigPath     = Join-Path $DefaultDataDir "launcher.json"
+
+function Get-DefaultSettings {
+    return [ordered]@{
+        GameDir            = ""
+        TitleExe           = ""
+        BcpackTables       = ""
+        BinDir             = ""
+        DataDir            = ""
+        RunsDir            = ""
+        DxilProbe          = ""
+        ShaderStore        = ""
+        Console            = "series-x"
+        RenderPatch        = "render-1080p"
+        DisplayMode        = ""
+        FrameIntervalMs    = ""
+        ShaderOverlay      = $true
+        Gamertag           = ""
+        DspGain            = ""
+        HostGpu            = "nvidia"
+        LazyCommitMb       = "4"
+        GttBudgetGb        = ""
+        LazyUnbind         = $false
+        LazyUnbindMs       = "1000"
+        PipeThreads        = ""
+        RecThreads         = ""
+        ShaderLoopLimit    = "4096"
+        BuildJobs          = "6"
+        WarmStore          = $true
+        AutoPress          = $false
+        RunSecs            = "0"
+        Unimplemented      = "trap"
+        StrictHle          = $false
+        TitleArgs          = ""
+        VkbStats           = $true
+        VkbStrict          = $false
+        UmemStrict         = $false
+        VkbSyncOps         = $false
+        VkbSync            = $false
+        VkbNoPipelineCache = $false
+        VkbLat             = $false
+        UmemMemreport      = $false
+        RustLog            = ""
+        ExtraEnv           = ""
+    }
+}
+
+function Parse-EnvAssignmentValue([string]$raw) {
+    $v = $raw.Trim()
+    # Strip trailing inline comment outside quotes when formatted cleanly.
+    if ($v -match '^Join-Path\s+\$env:LOCALAPPDATA\s+"([^"]*)"') {
+        return (Join-Path $env:LOCALAPPDATA $Matches[1])
+    }
+    if ($v -match '^"([^"]*)"(\s*#.*)?$') {
+        return $Matches[1]
+    }
+    if ($v -match "^'([^']*)'(\s*#.*)?$") {
+        return $Matches[1]
+    }
+    return $null
+}
+
+function Read-LocalConfEnv([string]$path) {
+    $envMap = @{}
+    if (-not $path -or -not (Test-Path $path)) { return $envMap }
+    foreach ($line in (Get-Content -Path $path -Encoding UTF8)) {
+        if ($line -match '^\s*#') { continue }
+        if ($line -match '^\s*\$env:([A-Za-z0-9_]+)\s*=\s*(.+)$') {
+            $name = $Matches[1]
+            $parsed = Parse-EnvAssignmentValue $Matches[2]
+            if ($null -ne $parsed) {
+                $envMap[$name] = $parsed
+            }
+        }
+    }
+    return $envMap
+}
+
+function Apply-LocalConfToSettings([System.Collections.IDictionary]$s, [string]$path) {
+    $envMap = Read-LocalConfEnv $path
+    if ($envMap.Count -eq 0) { return $s }
+    $known = @{}
+    if ($envMap.ContainsKey("VKTORY_GAME_DIR"))        { $s.GameDir = $envMap["VKTORY_GAME_DIR"]; $known["VKTORY_GAME_DIR"] = $true }
+    if ($envMap.ContainsKey("VKTORY_TITLE_EXE"))       { $s.TitleExe = $envMap["VKTORY_TITLE_EXE"]; $known["VKTORY_TITLE_EXE"] = $true }
+    if ($envMap.ContainsKey("VICTORY_BCPACK_TABLES"))  { $s.BcpackTables = $envMap["VICTORY_BCPACK_TABLES"]; $known["VICTORY_BCPACK_TABLES"] = $true }
+    if ($envMap.ContainsKey("VKTORY_BIN"))             { $s.BinDir = $envMap["VKTORY_BIN"]; $known["VKTORY_BIN"] = $true }
+    if ($envMap.ContainsKey("VKTORY_DATA"))            { $s.DataDir = $envMap["VKTORY_DATA"]; $known["VKTORY_DATA"] = $true }
+    if ($envMap.ContainsKey("VKTORY_RUNS"))            { $s.RunsDir = $envMap["VKTORY_RUNS"]; $known["VKTORY_RUNS"] = $true }
+    if ($envMap.ContainsKey("VKB_DXIL_PROBE"))         { $s.DxilProbe = $envMap["VKB_DXIL_PROBE"]; $known["VKB_DXIL_PROBE"] = $true }
+    if ($envMap.ContainsKey("VKB_SHADER_STORE"))       { $s.ShaderStore = $envMap["VKB_SHADER_STORE"]; $known["VKB_SHADER_STORE"] = $true }
+    if ($envMap.ContainsKey("VKTORY_CONSOLE") -and $envMap["VKTORY_CONSOLE"] -in @("series-x", "series-s")) {
+        $s.Console = $envMap["VKTORY_CONSOLE"]; $known["VKTORY_CONSOLE"] = $true
+    }
+    if ($envMap.ContainsKey("VICTORY_RENDER_1080P") -and $envMap["VICTORY_RENDER_1080P"] -eq "1") {
+        $s.RenderPatch = "render-1080p"; $known["VICTORY_RENDER_1080P"] = $true
+    } elseif ($envMap.ContainsKey("VICTORY_NATIVE_1440P") -and $envMap["VICTORY_NATIVE_1440P"] -eq "1") {
+        $s.RenderPatch = "native-1440p"; $known["VICTORY_NATIVE_1440P"] = $true
+    } elseif ($envMap.ContainsKey("VICTORY_RENDER_1080P") -or $envMap.ContainsKey("VICTORY_NATIVE_1440P")) {
+        $s.RenderPatch = "default"
+        $known["VICTORY_RENDER_1080P"] = $true; $known["VICTORY_NATIVE_1440P"] = $true
+    }
+    if ($envMap.ContainsKey("VICTORY_DISPLAY_MODE"))      { $s.DisplayMode = $envMap["VICTORY_DISPLAY_MODE"]; $known["VICTORY_DISPLAY_MODE"] = $true }
+    if ($envMap.ContainsKey("VICTORY_FRAME_INTERVAL_MS")) { $s.FrameIntervalMs = $envMap["VICTORY_FRAME_INTERVAL_MS"]; $known["VICTORY_FRAME_INTERVAL_MS"] = $true }
+    if ($envMap.ContainsKey("VKB_SHADER_OVERLAY"))        { $s.ShaderOverlay = ($envMap["VKB_SHADER_OVERLAY"] -ne "0"); $known["VKB_SHADER_OVERLAY"] = $true }
+    if ($envMap.ContainsKey("VICTORY_GAMERTAG"))          { $s.Gamertag = $envMap["VICTORY_GAMERTAG"]; $known["VICTORY_GAMERTAG"] = $true }
+    if ($envMap.ContainsKey("VICTORY_DSP_GAIN"))          { $s.DspGain = $envMap["VICTORY_DSP_GAIN"]; $known["VICTORY_DSP_GAIN"] = $true }
+    if ($envMap.ContainsKey("VICTORY_HOST_GPU") -and $envMap["VICTORY_HOST_GPU"] -in @("nvidia", "amd")) {
+        $s.HostGpu = $envMap["VICTORY_HOST_GPU"]; $known["VICTORY_HOST_GPU"] = $true
+    }
+    if ($envMap.ContainsKey("UMEM_LAZY_COMMIT_MB"))       { $s.LazyCommitMb = $envMap["UMEM_LAZY_COMMIT_MB"]; $known["UMEM_LAZY_COMMIT_MB"] = $true }
+    if ($envMap.ContainsKey("VKB_GTT_BUDGET_GB"))         { $s.GttBudgetGb = $envMap["VKB_GTT_BUDGET_GB"]; $known["VKB_GTT_BUDGET_GB"] = $true }
+    if ($envMap.ContainsKey("UMEM_LAZY_UNBIND"))          { $s.LazyUnbind = ($envMap["UMEM_LAZY_UNBIND"] -eq "1"); $known["UMEM_LAZY_UNBIND"] = $true }
+    if ($envMap.ContainsKey("UMEM_LAZY_UNBIND_MS"))       { $s.LazyUnbindMs = $envMap["UMEM_LAZY_UNBIND_MS"]; $known["UMEM_LAZY_UNBIND_MS"] = $true }
+    if ($envMap.ContainsKey("VKB_PIPE_THREADS"))          { $s.PipeThreads = $envMap["VKB_PIPE_THREADS"]; $known["VKB_PIPE_THREADS"] = $true }
+    if ($envMap.ContainsKey("VKB_REC_THREADS"))           { $s.RecThreads = $envMap["VKB_REC_THREADS"]; $known["VKB_REC_THREADS"] = $true }
+    if ($envMap.ContainsKey("VICTORY_SHADER_LOOP_LIMIT")) { $s.ShaderLoopLimit = $envMap["VICTORY_SHADER_LOOP_LIMIT"]; $known["VICTORY_SHADER_LOOP_LIMIT"] = $true }
+    if ($envMap.ContainsKey("VKTORY_JOBS"))               { $s.BuildJobs = $envMap["VKTORY_JOBS"]; $known["VKTORY_JOBS"] = $true }
+    if ($envMap.ContainsKey("STORE_WARM"))                { $s.WarmStore = ($envMap["STORE_WARM"] -ne "0"); $known["STORE_WARM"] = $true }
+    if ($envMap.ContainsKey("AUTOPRESS"))                 { $s.AutoPress = ($envMap["AUTOPRESS"] -ne "0"); $known["AUTOPRESS"] = $true }
+    if ($envMap.ContainsKey("VKB_STATS"))                 { $s.VkbStats = ($envMap["VKB_STATS"] -ne "0"); $known["VKB_STATS"] = $true }
+    if ($envMap.ContainsKey("VKB_STRICT"))                { $s.VkbStrict = ($envMap["VKB_STRICT"] -eq "1"); $known["VKB_STRICT"] = $true }
+    if ($envMap.ContainsKey("UMEM_STRICT"))               { $s.UmemStrict = ($envMap["UMEM_STRICT"] -eq "1"); $known["UMEM_STRICT"] = $true }
+    if ($envMap.ContainsKey("VKB_SYNC_OPS"))              { $s.VkbSyncOps = ($envMap["VKB_SYNC_OPS"] -eq "1"); $known["VKB_SYNC_OPS"] = $true }
+    if ($envMap.ContainsKey("VKB_SYNC"))                  { $s.VkbSync = ($envMap["VKB_SYNC"] -eq "1"); $known["VKB_SYNC"] = $true }
+    if ($envMap.ContainsKey("VKB_NO_PIPELINE_CACHE"))     { $s.VkbNoPipelineCache = ($envMap["VKB_NO_PIPELINE_CACHE"] -eq "1"); $known["VKB_NO_PIPELINE_CACHE"] = $true }
+    if ($envMap.ContainsKey("VKB_LAT"))                   { $s.VkbLat = ($envMap["VKB_LAT"] -eq "1"); $known["VKB_LAT"] = $true }
+    if ($envMap.ContainsKey("UMEM_MEMREPORT"))            { $s.UmemMemreport = ($envMap["UMEM_MEMREPORT"] -eq "1"); $known["UMEM_MEMREPORT"] = $true }
+    if ($envMap.ContainsKey("RUST_LOG"))                  { $s.RustLog = $envMap["RUST_LOG"]; $known["RUST_LOG"] = $true }
+
+    $extras = New-Object System.Collections.Generic.List[string]
+    foreach ($k in ($envMap.Keys | Sort-Object)) {
+        if (-not $known.ContainsKey($k)) {
+            $extras.Add("$k=$($envMap[$k])")
+        }
+    }
+    if ($extras.Count -gt 0) {
+        $s.ExtraEnv = ($extras -join [Environment]::NewLine)
+    }
+    return $s
+}
+
+function Find-LocalConfPath {
+    if (Test-Path $LocalConfRoot) { return $LocalConfRoot }
+    if (Test-Path $LocalConfTools) { return $LocalConfTools }
+    return ""
+}
+
+function Save-SettingsJson([System.Collections.IDictionary]$s, [string]$path) {
+    $dir = Split-Path $path -Parent
+    if ($dir -and -not (Test-Path $dir)) {
+        New-Item -ItemType Directory -Force -Path $dir | Out-Null
+    }
+    $json = ([pscustomobject]$s) | ConvertTo-Json -Depth 4
+    Set-Content -Path $path -Value $json -Encoding UTF8
+}
+
+function Load-SettingsJson([string]$path, [System.Collections.IDictionary]$baseSettings) {
+    if (-not (Test-Path $path)) { return $baseSettings }
+    $raw = Get-Content -Path $path -Raw -Encoding UTF8
+    if (-not $raw -or -not $raw.Trim()) { return $baseSettings }
+    $obj = $raw | ConvertFrom-Json
+    foreach ($prop in $obj.PSObject.Properties) {
+        if ($baseSettings.Contains($prop.Name)) {
+            $baseSettings[$prop.Name] = $prop.Value
+        }
+    }
+    return $baseSettings
+}
+
+function Load-InitialSettings {
+    $s = Get-DefaultSettings
+    $local = Find-LocalConfPath
+    if ($local) { $s = Apply-LocalConfToSettings $s $local }
+    if (Test-Path $ConfigPath) { $s = Load-SettingsJson $ConfigPath $s }
+    return $s
+}
+
+function Resolve-EffectivePaths([System.Collections.IDictionary]$s) {
+    $dataDir = if ($s.DataDir -and $s.DataDir.Trim()) { $s.DataDir.Trim() } else { $DefaultDataDir }
+    $binDir  = if ($s.BinDir  -and $s.BinDir.Trim())  { $s.BinDir.Trim()  } else { Join-Path $dataDir "bin" }
+    $runsDir = if ($s.RunsDir -and $s.RunsDir.Trim()) { $s.RunsDir.Trim() } else { Join-Path $dataDir "runs" }
+    $probe = if ($s.DxilProbe -and $s.DxilProbe.Trim()) {
+        $s.DxilProbe.Trim()
+    } elseif (Test-Path (Join-Path $binDir "dxil-probe.exe")) {
+        Join-Path $binDir "dxil-probe.exe"
+    } else {
+        Join-Path $dataDir "vkback\dxil-probe.exe"
+    }
+    $titleExeInput = if ($s.TitleExe) { $s.TitleExe.Trim() } else { "" }
+    $gameDirInput  = if ($s.GameDir)  { $s.GameDir.Trim()  } else { "" }
+    $titlePath = ""
+    if ($titleExeInput) {
+        if ([System.IO.Path]::IsPathRooted($titleExeInput)) {
+            $titlePath = $titleExeInput
+        } elseif ($gameDirInput) {
+            $titlePath = Join-Path $gameDirInput $titleExeInput
+        } else {
+            $titlePath = $titleExeInput
+        }
+    }
+    return [ordered]@{
+        DataDir   = $dataDir
+        BinDir    = $binDir
+        RunsDir   = $runsDir
+        Probe     = $probe
+        TitlePath = $titlePath
+        Victory   = Join-Path $binDir "victory.exe"
+        Backend   = Join-Path $binDir "vkback_unix.dll"
+        Translate = Join-Path $binDir "translate-dir.exe"
+        RectGs    = Join-Path $binDir "rect-gs.exe"
+        VkStore   = Join-Path $binDir "vk-store.exe"
+        Bcpack    = if ($s.BcpackTables) { $s.BcpackTables.Trim() } else { "" }
+    }
+}
+
+function Get-PrereqStatus([System.Collections.IDictionary]$s) {
+    $p = Resolve-EffectivePaths $s
+    $items = @(
+        [ordered]@{ Name = "victory.exe";       Path = $p.Victory;   Ok = (Test-Path $p.Victory);   Required = $true }
+        [ordered]@{ Name = "vkback_unix.dll";   Path = $p.Backend;   Ok = (Test-Path $p.Backend);   Required = $true }
+        [ordered]@{ Name = "translate-dir.exe"; Path = $p.Translate; Ok = (Test-Path $p.Translate); Required = $true }
+        [ordered]@{ Name = "rect-gs.exe";       Path = $p.RectGs;    Ok = (Test-Path $p.RectGs);    Required = $true }
+        [ordered]@{ Name = "dxil-probe.exe";    Path = $p.Probe;     Ok = (Test-Path $p.Probe);     Required = $true }
+        [ordered]@{ Name = "Title executable";  Path = $p.TitlePath; Ok = ($p.TitlePath -and (Test-Path $p.TitlePath)); Required = $true }
+        [ordered]@{ Name = "BCPack tables";     Path = $p.Bcpack;    Ok = ($p.Bcpack -and (Test-Path $p.Bcpack)); Required = $false }
+    )
+    return $items
+}
+
+function Split-TitleArgs([string]$text) {
+    $res = New-Object System.Collections.Generic.List[string]
+    if (-not $text -or -not $text.Trim()) { return @() }
+    $sb = New-Object System.Text.StringBuilder
+    $inQuotes = $false
+    $hasToken = $false
+    for ($i = 0; $i -lt $text.Length; $i++) {
+        $ch = $text[$i]
+        if ($ch -eq '"') {
+            $inQuotes = -not $inQuotes
+            $hasToken = $true
+        } elseif ([char]::IsWhiteSpace($ch) -and -not $inQuotes) {
+            if ($hasToken -or $sb.Length -gt 0) {
+                $res.Add($sb.ToString())
+                $sb.Length = 0
+                $hasToken = $false
+            }
+        } else {
+            [void]$sb.Append($ch)
+            $hasToken = $true
+        }
+    }
+    if ($hasToken -or $sb.Length -gt 0) {
+        $res.Add($sb.ToString())
+    }
+    return $res.ToArray()
+}
+
+function Quote-PsSingle([string]$val) {
+    if ($null -eq $val) { return "''" }
+    return "'" + ($val -replace "'", "''") + "'"
+}
+
+function Build-PowerShellEncodedArgs([string]$scriptBlock) {
+    $bytes = [System.Text.Encoding]::Unicode.GetBytes($scriptBlock)
+    $b64 = [Convert]::ToBase64String($bytes)
+    return "-NoProfile -ExecutionPolicy Bypass -EncodedCommand $b64"
+}
+
+function Build-LaunchSpec([System.Collections.IDictionary]$s) {
+    $errors = New-Object System.Collections.Generic.List[string]
+    $eff = Resolve-EffectivePaths $s
+
+    if ($s.Console -eq "series-s" -and $s.RenderPatch -in @("render-1080p", "native-1440p")) {
+        $errors.Add("1440p output patches require the Series X profile (victory.exe rejects Series S + 1440p).")
+    }
+
+    $runSecsInt = 0
+    $runSecsText = if ($s.RunSecs) { $s.RunSecs.Trim() } else { "0" }
+    if ($runSecsText -and -not [int]::TryParse($runSecsText, [ref]$runSecsInt)) {
+        $errors.Add("Auto-Stop Seconds must be an integer (0 = unlimited).")
+    } elseif ($runSecsInt -lt 0) {
+        $errors.Add("Auto-Stop Seconds must be >= 0.")
+    }
+
+    $envSet = @{}
+    $managedClear = @(
+        "VKTORY_GAME_DIR", "VKTORY_TITLE_EXE", "VICTORY_BCPACK_TABLES",
+        "VKTORY_BIN", "VKTORY_DATA", "VKTORY_RUNS", "VKB_DXIL_PROBE", "VKB_SHADER_STORE",
+        "VKTORY_CONSOLE", "VICTORY_RENDER_1080P", "VICTORY_NATIVE_1440P",
+        "VICTORY_DISPLAY_MODE", "VICTORY_FRAME_INTERVAL_MS", "VKB_SHADER_OVERLAY",
+        "VICTORY_GAMERTAG", "VICTORY_DSP_GAIN", "VICTORY_HOST_GPU",
+        "UMEM_LAZY_COMMIT_MB", "VKB_GTT_BUDGET_GB", "UMEM_LAZY_UNBIND", "UMEM_LAZY_UNBIND_MS",
+        "VKB_PIPE_THREADS", "VKB_REC_THREADS", "VICTORY_SHADER_LOOP_LIMIT", "VKTORY_JOBS",
+        "STORE_WARM", "AUTOPRESS", "VKB_STATS", "VKB_STRICT", "UMEM_STRICT",
+        "VKB_SYNC_OPS", "VKB_SYNC", "VKB_NO_PIPELINE_CACHE", "VKB_LAT", "UMEM_MEMREPORT",
+        "RUST_LOG"
+    )
+    $envRemove = New-Object System.Collections.Generic.List[string]
+    foreach ($k in $managedClear) { $envRemove.Add($k) }
+
+    $setIfNonEmpty = {
+        param([string]$k, [string]$v)
+        if ($null -ne $v -and $v.Trim() -ne "") {
+            $envSet[$k] = $v.Trim()
+        }
+    }
+
+    & $setIfNonEmpty "VKTORY_GAME_DIR"       $s.GameDir
+    & $setIfNonEmpty "VKTORY_TITLE_EXE"      $s.TitleExe
+    & $setIfNonEmpty "VICTORY_BCPACK_TABLES" $s.BcpackTables
+    & $setIfNonEmpty "VKTORY_BIN"            $s.BinDir
+    & $setIfNonEmpty "VKTORY_DATA"           $s.DataDir
+    & $setIfNonEmpty "VKTORY_RUNS"           $s.RunsDir
+    & $setIfNonEmpty "VKB_DXIL_PROBE"        $s.DxilProbe
+    & $setIfNonEmpty "VKB_SHADER_STORE"      $s.ShaderStore
+
+    & $setIfNonEmpty "VKTORY_CONSOLE"        $s.Console
+    if ($s.RenderPatch -eq "render-1080p") {
+        $envSet["VICTORY_RENDER_1080P"] = "1"
+    } elseif ($s.RenderPatch -eq "native-1440p") {
+        $envSet["VICTORY_NATIVE_1440P"] = "1"
+    }
+    & $setIfNonEmpty "VICTORY_DISPLAY_MODE"      $s.DisplayMode
+    & $setIfNonEmpty "VICTORY_FRAME_INTERVAL_MS" $s.FrameIntervalMs
+    if (-not [bool]$s.ShaderOverlay) {
+        $envSet["VKB_SHADER_OVERLAY"] = "0"
+    }
+    & $setIfNonEmpty "VICTORY_GAMERTAG"          $s.Gamertag
+    & $setIfNonEmpty "VICTORY_DSP_GAIN"          $s.DspGain
+
+    & $setIfNonEmpty "VICTORY_HOST_GPU"          $s.HostGpu
+    & $setIfNonEmpty "UMEM_LAZY_COMMIT_MB"       $s.LazyCommitMb
+    & $setIfNonEmpty "VKB_GTT_BUDGET_GB"         $s.GttBudgetGb
+    if ([bool]$s.LazyUnbind) {
+        $envSet["UMEM_LAZY_UNBIND"] = "1"
+        & $setIfNonEmpty "UMEM_LAZY_UNBIND_MS" $s.LazyUnbindMs
+    }
+    & $setIfNonEmpty "VKB_PIPE_THREADS"          $s.PipeThreads
+    & $setIfNonEmpty "VKB_REC_THREADS"           $s.RecThreads
+    & $setIfNonEmpty "VICTORY_SHADER_LOOP_LIMIT" $s.ShaderLoopLimit
+    & $setIfNonEmpty "VKTORY_JOBS"               $s.BuildJobs
+
+    $envSet["STORE_WARM"] = if ([bool]$s.WarmStore) { "1" } else { "0" }
+    $envSet["AUTOPRESS"]  = if ([bool]$s.AutoPress) { "1" } else { "0" }
+    $envSet["VKB_STATS"]  = if ([bool]$s.VkbStats)  { "1" } else { "0" }
+
+    if ([bool]$s.VkbStrict)          { $envSet["VKB_STRICT"] = "1" }
+    if ([bool]$s.UmemStrict)         { $envSet["UMEM_STRICT"] = "1" }
+    if ([bool]$s.VkbSyncOps)         { $envSet["VKB_SYNC_OPS"] = "1" }
+    if ([bool]$s.VkbSync)            { $envSet["VKB_SYNC"] = "1" }
+    if ([bool]$s.VkbNoPipelineCache) { $envSet["VKB_NO_PIPELINE_CACHE"] = "1" }
+    if ([bool]$s.VkbLat)             { $envSet["VKB_LAT"] = "1" }
+    if ([bool]$s.UmemMemreport)      { $envSet["UMEM_MEMREPORT"] = "1" }
+    & $setIfNonEmpty "RUST_LOG" $s.RustLog
+
+    if ($s.ExtraEnv) {
+        foreach ($rawLine in ($s.ExtraEnv -split "`r?`n")) {
+            $t = $rawLine.Trim()
+            if (-not $t -or $t.StartsWith("#")) { continue }
+            $eq = $t.IndexOf("=")
+            if ($eq -le 0) {
+                $errors.Add("Invalid Extra Env line (expected KEY=VALUE): '$t'")
+                continue
+            }
+            $ek = $t.Substring(0, $eq).Trim()
+            $ev = $t.Substring($eq + 1)
+            $envSet[$ek] = $ev
+        }
+    }
+
+    $playPath = Join-Path $ToolsDir "play.ps1"
+    $parts = New-Object System.Collections.Generic.List[string]
+    $parts.Add("& $(Quote-PsSingle $playPath)")
+    $parts.Add("-NoLocalConfig")
+    $parts.Add("-BinDir $(Quote-PsSingle $eff.BinDir)")
+    if ($eff.TitlePath) {
+        $parts.Add("-TitleExe $(Quote-PsSingle $eff.TitlePath)")
+    }
+    if ($runSecsInt -gt 0) {
+        $parts.Add("-RunSecs $runSecsInt")
+    }
+    if ($s.Console) {
+        $parts.Add("-Console $(Quote-PsSingle $s.Console)")
+    }
+    if ($s.Unimplemented) {
+        $parts.Add("-Unimplemented $(Quote-PsSingle $s.Unimplemented)")
+    }
+    if ([bool]$s.StrictHle) {
+        $parts.Add("-Strict")
+    }
+    if (-not [bool]$s.WarmStore) {
+        $parts.Add("-NoStoreWarm")
+    }
+    if (-not [bool]$s.AutoPress) {
+        $parts.Add("-NoAutoPress")
+    }
+    $titleArgs = Split-TitleArgs $s.TitleArgs
+    if ($titleArgs.Count -gt 0) {
+        $quotedArgs = ($titleArgs | ForEach-Object { Quote-PsSingle $_ }) -join ", "
+        $parts.Add("-TitleArgs @($quotedArgs)")
+    }
+
+    $scriptCmd = ($parts -join " ") + "; exit `$LASTEXITCODE"
+    return [ordered]@{
+        Errors         = $errors.ToArray()
+        EnvSet         = $envSet
+        EnvRemove      = $envRemove.ToArray()
+        CommandPreview = $scriptCmd
+        EncodedArgs    = (Build-PowerShellEncodedArgs $scriptCmd)
+        EffectivePaths = $eff
+    }
+}
+
+function Format-LocalConfScript([System.Collections.IDictionary]$s) {
+    $lines = New-Object System.Collections.Generic.List[string]
+    $lines.Add("# Generated by VKtory Launcher (tools/launcher.ps1)")
+    $lines.Add("# Used by tools/build.ps1, tools/play.ps1, tools/store-warm.ps1, and tools/build-dxil-probe.ps1.")
+    $lines.Add("")
+    $addVar = {
+        param([string]$k, [string]$v)
+        if ($null -ne $v -and $v.Trim() -ne "") {
+            $esc = $v.Trim() -replace '"', '`"'
+            $lines.Add("`$env:$k = `"$esc`"")
+        }
+    }
+    & $addVar "VKTORY_GAME_DIR"        $s.GameDir
+    & $addVar "VKTORY_TITLE_EXE"       $s.TitleExe
+    & $addVar "VICTORY_BCPACK_TABLES"  $s.BcpackTables
+    & $addVar "VKTORY_BIN"             $s.BinDir
+    & $addVar "VKTORY_DATA"            $s.DataDir
+    & $addVar "VKTORY_RUNS"            $s.RunsDir
+    & $addVar "VKB_DXIL_PROBE"         $s.DxilProbe
+    & $addVar "VKB_SHADER_STORE"       $s.ShaderStore
+    & $addVar "VKTORY_CONSOLE"         $s.Console
+    if ($s.RenderPatch -eq "render-1080p") {
+        & $addVar "VICTORY_RENDER_1080P" "1"
+    } elseif ($s.RenderPatch -eq "native-1440p") {
+        & $addVar "VICTORY_NATIVE_1440P" "1"
+    }
+    & $addVar "VICTORY_DISPLAY_MODE"      $s.DisplayMode
+    & $addVar "VICTORY_FRAME_INTERVAL_MS" $s.FrameIntervalMs
+    if (-not [bool]$s.ShaderOverlay) { & $addVar "VKB_SHADER_OVERLAY" "0" }
+    & $addVar "VICTORY_GAMERTAG"          $s.Gamertag
+    & $addVar "VICTORY_DSP_GAIN"          $s.DspGain
+    & $addVar "VICTORY_HOST_GPU"          $s.HostGpu
+    & $addVar "UMEM_LAZY_COMMIT_MB"       $s.LazyCommitMb
+    & $addVar "VKB_GTT_BUDGET_GB"         $s.GttBudgetGb
+    if ([bool]$s.LazyUnbind) {
+        & $addVar "UMEM_LAZY_UNBIND" "1"
+        & $addVar "UMEM_LAZY_UNBIND_MS" $s.LazyUnbindMs
+    }
+    & $addVar "VKB_PIPE_THREADS"          $s.PipeThreads
+    & $addVar "VKB_REC_THREADS"           $s.RecThreads
+    & $addVar "VICTORY_SHADER_LOOP_LIMIT" $s.ShaderLoopLimit
+    & $addVar "VKTORY_JOBS"               $s.BuildJobs
+    if (-not [bool]$s.WarmStore)          { & $addVar "STORE_WARM" "0" }
+    if (-not [bool]$s.AutoPress)          { & $addVar "AUTOPRESS"  "0" }
+    if (-not [bool]$s.VkbStats)           { & $addVar "VKB_STATS"  "0" }
+    if ([bool]$s.VkbStrict)               { & $addVar "VKB_STRICT" "1" }
+    if ([bool]$s.UmemStrict)              { & $addVar "UMEM_STRICT" "1" }
+    if ([bool]$s.VkbSyncOps)              { & $addVar "VKB_SYNC_OPS" "1" }
+    if ([bool]$s.VkbSync)                 { & $addVar "VKB_SYNC" "1" }
+    if ([bool]$s.VkbNoPipelineCache)      { & $addVar "VKB_NO_PIPELINE_CACHE" "1" }
+    if ([bool]$s.VkbLat)                  { & $addVar "VKB_LAT" "1" }
+    if ([bool]$s.UmemMemreport)           { & $addVar "UMEM_MEMREPORT" "1" }
+    & $addVar "RUST_LOG"                  $s.RustLog
+    if ($s.ExtraEnv) {
+        foreach ($rawLine in ($s.ExtraEnv -split "`r?`n")) {
+            $t = $rawLine.Trim()
+            if (-not $t -or $t.StartsWith("#")) { continue }
+            $eq = $t.IndexOf("=")
+            if ($eq -gt 0) {
+                & $addVar $t.Substring(0, $eq).Trim() $t.Substring($eq + 1)
+            }
+        }
+    }
+    return ($lines -join [Environment]::NewLine)
+}
+
+$WindowXaml = @"
+<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="VKtory Launcher — NVIDIA / Vulkan"
+        Width="900" Height="740" MinWidth="820" MinHeight="660"
+        WindowStartupLocation="CenterScreen"
+        Background="#0F172A" Foreground="#E2E8F0" FontFamily="Segoe UI" FontSize="13">
+    <Window.Resources>
+        <Style TargetType="TextBlock">
+            <Setter Property="Foreground" Value="#E2E8F0"/>
+            <Setter Property="VerticalAlignment" Value="Center"/>
+        </Style>
+        <Style TargetType="Label">
+            <Setter Property="Foreground" Value="#CBD5E1"/>
+            <Setter Property="Padding" Value="0,2"/>
+            <Setter Property="VerticalAlignment" Value="Center"/>
+        </Style>
+        <Style TargetType="TextBox">
+            <Setter Property="Background" Value="#0B1220"/>
+            <Setter Property="Foreground" Value="#F8FAFC"/>
+            <Setter Property="CaretBrush" Value="#F8FAFC"/>
+            <Setter Property="BorderBrush" Value="#334155"/>
+            <Setter Property="BorderThickness" Value="1"/>
+            <Setter Property="Padding" Value="6,4"/>
+            <Setter Property="VerticalContentAlignment" Value="Center"/>
+        </Style>
+        <Style TargetType="ComboBox">
+            <Setter Property="Background" Value="#F1F5F9"/>
+            <Setter Property="Foreground" Value="#0F172A"/>
+            <Setter Property="BorderBrush" Value="#475569"/>
+            <Setter Property="BorderThickness" Value="1"/>
+            <Setter Property="Padding" Value="6,4"/>
+            <Setter Property="VerticalContentAlignment" Value="Center"/>
+            <Setter Property="ItemContainerStyle">
+                <Setter.Value>
+                    <Style TargetType="ComboBoxItem">
+                        <Setter Property="Background" Value="#F8FAFC"/>
+                        <Setter Property="Foreground" Value="#0F172A"/>
+                        <Setter Property="Padding" Value="8,4"/>
+                        <Style.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter Property="Background" Value="#DBEAFE"/>
+                            </Trigger>
+                            <Trigger Property="IsSelected" Value="True">
+                                <Setter Property="Background" Value="#BFDBFE"/>
+                                <Setter Property="FontWeight" Value="SemiBold"/>
+                            </Trigger>
+                            <Trigger Property="IsEnabled" Value="False">
+                                <Setter Property="Foreground" Value="#94A3B8"/>
+                            </Trigger>
+                        </Style.Triggers>
+                    </Style>
+                </Setter.Value>
+            </Setter>
+        </Style>
+        <Style TargetType="CheckBox">
+            <Setter Property="Foreground" Value="#E2E8F0"/>
+            <Setter Property="VerticalAlignment" Value="Center"/>
+            <Setter Property="Margin" Value="0,4"/>
+        </Style>
+        <Style TargetType="Button">
+            <Setter Property="Background" Value="#1E293B"/>
+            <Setter Property="Foreground" Value="#F1F5F9"/>
+            <Setter Property="BorderBrush" Value="#475569"/>
+            <Setter Property="BorderThickness" Value="1"/>
+            <Setter Property="Padding" Value="12,5"/>
+            <Setter Property="Cursor" Value="Hand"/>
+            <Style.Triggers>
+                <Trigger Property="IsMouseOver" Value="True">
+                    <Setter Property="Background" Value="#334155"/>
+                </Trigger>
+                <Trigger Property="IsEnabled" Value="False">
+                    <Setter Property="Opacity" Value="0.45"/>
+                </Trigger>
+            </Style.Triggers>
+        </Style>
+        <Style TargetType="TabControl">
+            <Setter Property="Background" Value="#162032"/>
+            <Setter Property="BorderBrush" Value="#334155"/>
+            <Setter Property="BorderThickness" Value="1"/>
+        </Style>
+        <Style TargetType="TabItem">
+            <Setter Property="Foreground" Value="#CBD5E1"/>
+            <Setter Property="Background" Value="#1E293B"/>
+            <Setter Property="Padding" Value="14,7"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="TabItem">
+                        <Border Name="TabBd" Background="#1E293B" BorderBrush="#334155" BorderThickness="1,1,1,0" CornerRadius="4,4,0,0" Margin="0,0,4,0" Padding="{TemplateBinding Padding}">
+                            <ContentPresenter ContentSource="Header" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsSelected" Value="True">
+                                <Setter TargetName="TabBd" Property="Background" Value="#2563EB"/>
+                                <Setter Property="Foreground" Value="#FFFFFF"/>
+                                <Setter Property="FontWeight" Value="SemiBold"/>
+                            </Trigger>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="TabBd" Property="Background" Value="#334155"/>
+                            </Trigger>
+                            <MultiTrigger>
+                                <MultiTrigger.Conditions>
+                                    <Condition Property="IsSelected" Value="True"/>
+                                    <Condition Property="IsMouseOver" Value="True"/>
+                                </MultiTrigger.Conditions>
+                                <Setter TargetName="TabBd" Property="Background" Value="#1D4ED8"/>
+                            </MultiTrigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+        <Style TargetType="GroupBox">
+            <Setter Property="BorderBrush" Value="#334155"/>
+            <Setter Property="Foreground" Value="#93C5FD"/>
+            <Setter Property="Margin" Value="0,6"/>
+            <Setter Property="Padding" Value="10"/>
+        </Style>
+    </Window.Resources>
+
+    <Grid Margin="14">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="*"/>
+            <RowDefinition Height="185"/>
+            <RowDefinition Height="Auto"/>
+        </Grid.RowDefinitions>
+
+        <!-- Header -->
+        <Border Grid.Row="0" Background="#162032" BorderBrush="#334155" BorderThickness="1" CornerRadius="6" Padding="12,10" Margin="0,0,0,10">
+            <DockPanel LastChildFill="True">
+                <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center">
+                    <TextBlock x:Name="TxtPrereqSummary" Text="Checking binaries..." Foreground="#94A3B8" Margin="0,0,12,0" FontSize="12"/>
+                    <Border x:Name="StatusPill" Background="#1E293B" BorderBrush="#475569" BorderThickness="1" CornerRadius="12" Padding="10,4">
+                        <TextBlock x:Name="TxtStatus" Text="Idle" FontWeight="SemiBold" Foreground="#E2E8F0" FontSize="12"/>
+                    </Border>
+                </StackPanel>
+                <StackPanel>
+                    <TextBlock Text="VKtory Launcher — Native Windows / NVIDIA Vulkan" FontSize="17" FontWeight="Bold" Foreground="#F8FAFC"/>
+                    <TextBlock x:Name="TxtConfigSource" Text="Settings: default" FontSize="11.5" Foreground="#94A3B8" Margin="0,2,0,0"/>
+                </StackPanel>
+            </DockPanel>
+        </Border>
+
+        <!-- Tabs -->
+        <TabControl x:Name="MainTabs" Grid.Row="1">
+            <!-- Tab 1: Paths & Setup -->
+            <TabItem Header="Paths &amp; Setup">
+                <ScrollViewer VerticalScrollBarVisibility="Auto" Padding="12">
+                    <StackPanel>
+                        <Grid>
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="210"/>
+                                <ColumnDefinition Width="*"/>
+                                <ColumnDefinition Width="Auto"/>
+                            </Grid.ColumnDefinitions>
+                            <Grid.RowDefinitions>
+                                <RowDefinition Height="Auto"/>
+                                <RowDefinition Height="Auto"/>
+                                <RowDefinition Height="Auto"/>
+                                <RowDefinition Height="Auto"/>
+                                <RowDefinition Height="Auto"/>
+                                <RowDefinition Height="Auto"/>
+                                <RowDefinition Height="Auto"/>
+                                <RowDefinition Height="Auto"/>
+                            </Grid.RowDefinitions>
+
+                            <Label Grid.Row="0" Grid.Column="0" Content="Game Folder (VKTORY_GAME_DIR)"/>
+                            <TextBox x:Name="TxtGameDir" Grid.Row="0" Grid.Column="1" Margin="4"/>
+                            <Button x:Name="BtnBrowseGameDir" Grid.Row="0" Grid.Column="2" Content="Browse..." Margin="4"/>
+
+                            <Label Grid.Row="1" Grid.Column="0" Content="Title Executable (VKTORY_TITLE_EXE)"/>
+                            <TextBox x:Name="TxtTitleExe" Grid.Row="1" Grid.Column="1" Margin="4"/>
+                            <Button x:Name="BtnBrowseTitleExe" Grid.Row="1" Grid.Column="2" Content="Browse..." Margin="4"/>
+
+                            <Label Grid.Row="2" Grid.Column="0" Content="BCPack Tables (VICTORY_BCPACK_TABLES)"/>
+                            <TextBox x:Name="TxtBcpackTables" Grid.Row="2" Grid.Column="1" Margin="4"/>
+                            <Button x:Name="BtnBrowseBcpack" Grid.Row="2" Grid.Column="2" Content="Browse..." Margin="4"/>
+
+                            <Label Grid.Row="3" Grid.Column="0" Content="Binaries Dir (VKTORY_BIN)"/>
+                            <TextBox x:Name="TxtBinDir" Grid.Row="3" Grid.Column="1" Margin="4" ToolTip="Blank = %LOCALAPPDATA%\victory\bin"/>
+                            <Button x:Name="BtnBrowseBinDir" Grid.Row="3" Grid.Column="2" Content="Browse..." Margin="4"/>
+
+                            <Label Grid.Row="4" Grid.Column="0" Content="Data Dir (VKTORY_DATA)"/>
+                            <TextBox x:Name="TxtDataDir" Grid.Row="4" Grid.Column="1" Margin="4" ToolTip="Blank = %LOCALAPPDATA%\victory"/>
+                            <Button x:Name="BtnBrowseDataDir" Grid.Row="4" Grid.Column="2" Content="Browse..." Margin="4"/>
+
+                            <Label Grid.Row="5" Grid.Column="0" Content="Runs Dir (VKTORY_RUNS)"/>
+                            <TextBox x:Name="TxtRunsDir" Grid.Row="5" Grid.Column="1" Margin="4" ToolTip="Blank = %LOCALAPPDATA%\victory\runs"/>
+                            <Button x:Name="BtnBrowseRunsDir" Grid.Row="5" Grid.Column="2" Content="Browse..." Margin="4"/>
+
+                            <Label Grid.Row="6" Grid.Column="0" Content="DXIL Probe (VKB_DXIL_PROBE)"/>
+                            <TextBox x:Name="TxtDxilProbe" Grid.Row="6" Grid.Column="1" Margin="4" ToolTip="Blank = auto-detect in BinDir or DataDir\vkback"/>
+                            <Button x:Name="BtnBrowseDxilProbe" Grid.Row="6" Grid.Column="2" Content="Browse..." Margin="4"/>
+
+                            <Label Grid.Row="7" Grid.Column="0" Content="Shader Store (VKB_SHADER_STORE)"/>
+                            <TextBox x:Name="TxtShaderStore" Grid.Row="7" Grid.Column="1" Margin="4" ToolTip="Blank = default; 0 = disable shader store recording/warm-up"/>
+                            <Button x:Name="BtnBrowseShaderStore" Grid.Row="7" Grid.Column="2" Content="Browse..." Margin="4"/>
+                        </Grid>
+
+                        <GroupBox Header="Prerequisites Check">
+                            <DockPanel LastChildFill="True">
+                                <Button x:Name="BtnRefreshPrereqs" DockPanel.Dock="Right" Content="Refresh" VerticalAlignment="Top" Margin="8,0,0,0"/>
+                                <TextBox x:Name="TxtPrereqs" IsReadOnly="True" AcceptsReturn="True" TextWrapping="NoWrap"
+                                         FontFamily="Consolas" FontSize="12" Background="#090F1A" BorderThickness="0" Padding="4" Height="132"/>
+                            </DockPanel>
+                        </GroupBox>
+                    </StackPanel>
+                </ScrollViewer>
+            </TabItem>
+
+            <!-- Tab 2: Display & Console -->
+            <TabItem Header="Display &amp; Console">
+                <ScrollViewer VerticalScrollBarVisibility="Auto" Padding="12">
+                    <StackPanel>
+                        <Grid>
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="250"/>
+                                <ColumnDefinition Width="*"/>
+                            </Grid.ColumnDefinitions>
+                            <Grid.RowDefinitions>
+                                <RowDefinition Height="Auto"/>
+                                <RowDefinition Height="Auto"/>
+                                <RowDefinition Height="Auto"/>
+                                <RowDefinition Height="Auto"/>
+                                <RowDefinition Height="Auto"/>
+                                <RowDefinition Height="Auto"/>
+                                <RowDefinition Height="Auto"/>
+                            </Grid.RowDefinitions>
+
+                            <Label Grid.Row="0" Grid.Column="0" Content="Console Profile (VKTORY_CONSOLE)"/>
+                            <ComboBox x:Name="CmbConsole" Grid.Row="0" Grid.Column="1" Margin="4">
+                                <ComboBoxItem Content="Series X — 13.5 GB / 4K (default)" Tag="series-x"/>
+                                <ComboBoxItem Content="Series S — 8 GB / lower res" Tag="series-s"/>
+                            </ComboBox>
+
+                            <Label Grid.Row="1" Grid.Column="0" Content="Resolution / Render Patch"/>
+                            <ComboBox x:Name="CmbRenderPatch" Grid.Row="1" Grid.Column="1" Margin="4">
+                                <ComboBoxItem Content="Console Native (no patch)" Tag="default"/>
+                                <ComboBoxItem Content="1440p Output, 1080p Scene — recommended for 8 GB VRAM (VICTORY_RENDER_1080P=1)" Tag="render-1080p"/>
+                                <ComboBoxItem Content="Native 1440p Output (VICTORY_NATIVE_1440P=1)" Tag="native-1440p"/>
+                            </ComboBox>
+
+                            <Border x:Name="BorderSeriesSWarning" Grid.Row="2" Grid.Column="1" Background="#451A03" BorderBrush="#D97706" BorderThickness="1" CornerRadius="4" Padding="8,5" Margin="4" Visibility="Collapsed">
+                                <TextBlock x:Name="TxtSeriesSWarning" TextWrapping="Wrap" Foreground="#FDE68A" FontSize="12"
+                                           Text="1440p output patches require the Series X profile (victory.exe rejects Series S + 1440p). Switch Console to Series X or Resolution to Console Native."/>
+                            </Border>
+
+                            <Label Grid.Row="3" Grid.Column="0" Content="Display Mode (VICTORY_DISPLAY_MODE)"/>
+                            <ComboBox x:Name="CmbDisplayMode" Grid.Row="3" Grid.Column="1" Margin="4" IsEditable="True" ToolTip="Leave blank for 3840x2160 (or 2560x1440 under 1440p patch)">
+                                <ComboBoxItem Content="(Default — 3840x2160)" Tag=""/>
+                                <ComboBoxItem Content="2560x1440" Tag="2560x1440"/>
+                                <ComboBoxItem Content="1920x1080" Tag="1920x1080"/>
+                                <ComboBoxItem Content="1280x720" Tag="1280x720"/>
+                            </ComboBox>
+
+                            <Label Grid.Row="4" Grid.Column="0" Content="Frame Pacing (VICTORY_FRAME_INTERVAL_MS)"/>
+                            <ComboBox x:Name="CmbFrameInterval" Grid.Row="4" Grid.Column="1" Margin="4" IsEditable="True" ToolTip="Milliseconds per frame (or empty for title default)">
+                                <ComboBoxItem Content="(Title Default)" Tag=""/>
+                                <ComboBoxItem Content="33.333 (30 FPS)" Tag="33.333"/>
+                                <ComboBoxItem Content="25 (40 FPS)" Tag="25"/>
+                                <ComboBoxItem Content="16.667 (60 FPS)" Tag="16.667"/>
+                                <ComboBoxItem Content="8.333 (120 FPS)" Tag="8.333"/>
+                                <ComboBoxItem Content="0 (Uncapped)" Tag="0"/>
+                            </ComboBox>
+
+                            <Label Grid.Row="5" Grid.Column="0" Content="Gamertag (VICTORY_GAMERTAG)"/>
+                            <TextBox x:Name="TxtGamertag" Grid.Row="5" Grid.Column="1" Margin="4" ToolTip="Blank = Player"/>
+
+                            <Label Grid.Row="6" Grid.Column="0" Content="Audio DSP Gain (VICTORY_DSP_GAIN)"/>
+                            <TextBox x:Name="TxtDspGain" Grid.Row="6" Grid.Column="1" Margin="4" ToolTip="Blank = 2"/>
+                        </Grid>
+
+                        <CheckBox x:Name="ChkShaderOverlay" Content="Show 'Compiling shaders' overlay line (VKB_SHADER_OVERLAY; uncheck sets 0)" Margin="4,10,4,4"/>
+                    </StackPanel>
+                </ScrollViewer>
+            </TabItem>
+
+            <!-- Tab 3: GPU, Memory & Performance -->
+            <TabItem Header="GPU, Memory &amp; Performance">
+                <ScrollViewer VerticalScrollBarVisibility="Auto" Padding="12">
+                    <StackPanel>
+                        <Grid>
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="260"/>
+                                <ColumnDefinition Width="*"/>
+                            </Grid.ColumnDefinitions>
+                            <Grid.RowDefinitions>
+                                <RowDefinition Height="Auto"/>
+                                <RowDefinition Height="Auto"/>
+                                <RowDefinition Height="Auto"/>
+                                <RowDefinition Height="Auto"/>
+                                <RowDefinition Height="Auto"/>
+                                <RowDefinition Height="Auto"/>
+                                <RowDefinition Height="Auto"/>
+                                <RowDefinition Height="Auto"/>
+                            </Grid.RowDefinitions>
+
+                            <Label Grid.Row="0" Grid.Column="0" Content="Host GPU Profile (VICTORY_HOST_GPU)"/>
+                            <ComboBox x:Name="CmbHostGpu" Grid.Row="0" Grid.Column="1" Margin="4">
+                                <ComboBoxItem Content="NVIDIA (Wave32, default)" Tag="nvidia"/>
+                                <ComboBoxItem Content="AMD (Wave64 / RDNA)" Tag="amd"/>
+                            </ComboBox>
+
+                            <Label Grid.Row="1" Grid.Column="0" Content="Lazy Commit Chunk MB (UMEM_LAZY_COMMIT_MB)"/>
+                            <ComboBox x:Name="CmbLazyCommitMb" Grid.Row="1" Grid.Column="1" Margin="4" IsEditable="True" ToolTip="4 MiB default keeps multi-GB boot heaps from blowing 8 GB WDDM GTT; 0 disables">
+                                <ComboBoxItem Content="4 (Default)" Tag="4"/>
+                                <ComboBoxItem Content="0 (Disabled)" Tag="0"/>
+                                <ComboBoxItem Content="2" Tag="2"/>
+                                <ComboBoxItem Content="8" Tag="8"/>
+                                <ComboBoxItem Content="16" Tag="16"/>
+                            </ComboBox>
+
+                            <Label Grid.Row="2" Grid.Column="0" Content="GTT Budget Cap GB (VKB_GTT_BUDGET_GB)"/>
+                            <TextBox x:Name="TxtGttBudgetGb" Grid.Row="2" Grid.Column="1" Margin="4" ToolTip="Optional cap in GB for GTT texture budget"/>
+
+                            <Label Grid.Row="3" Grid.Column="0" Content="Lazy GPU Unbind Delay ms (UMEM_LAZY_UNBIND_MS)"/>
+                            <TextBox x:Name="TxtLazyUnbindMs" Grid.Row="3" Grid.Column="1" Margin="4" ToolTip="Used when UMEM_LAZY_UNBIND is enabled (default 1000)"/>
+
+                            <Label Grid.Row="4" Grid.Column="0" Content="Pipeline Worker Threads (VKB_PIPE_THREADS)"/>
+                            <TextBox x:Name="TxtPipeThreads" Grid.Row="4" Grid.Column="1" Margin="4" ToolTip="Blank = default (3 during play)"/>
+
+                            <Label Grid.Row="5" Grid.Column="0" Content="Command Recording Threads (VKB_REC_THREADS)"/>
+                            <TextBox x:Name="TxtRecThreads" Grid.Row="5" Grid.Column="1" Margin="4" ToolTip="Blank = default; 1 = single-threaded on renderer"/>
+
+                            <Label Grid.Row="6" Grid.Column="0" Content="Shader Loop Limit (VICTORY_SHADER_LOOP_LIMIT)"/>
+                            <TextBox x:Name="TxtShaderLoopLimit" Grid.Row="6" Grid.Column="1" Margin="4" ToolTip="Default 4096"/>
+
+                            <Label Grid.Row="7" Grid.Column="0" Content="Parallel Build Jobs (VKTORY_JOBS)"/>
+                            <TextBox x:Name="TxtBuildJobs" Grid.Row="7" Grid.Column="1" Margin="4" ToolTip="Default 6 (used by Rebuild)"/>
+                        </Grid>
+
+                        <CheckBox x:Name="ChkLazyUnbind" Content="Enable lazy GPU unbinds (UMEM_LAZY_UNBIND=1; performance option, off by default)" Margin="4,10,4,4"/>
+                    </StackPanel>
+                </ScrollViewer>
+            </TabItem>
+
+            <!-- Tab 4: Run Behavior & Diagnostics -->
+            <TabItem Header="Run Behavior &amp; Diagnostics">
+                <ScrollViewer VerticalScrollBarVisibility="Auto" Padding="12">
+                    <StackPanel>
+                        <GroupBox Header="Run Behavior">
+                            <StackPanel>
+                                <CheckBox x:Name="ChkWarmStore" Content="Warm shader store before launch (uncheck = -NoStoreWarm / STORE_WARM=0)"/>
+                                <CheckBox x:Name="ChkAutoPress" Content="Auto-press Enter on startup menus (uncheck = -NoAutoPress / AUTOPRESS=0)"/>
+                                <CheckBox x:Name="ChkStrictHle" Content="Strict HLE mode (-Strict: disable host DLL pass-through)"/>
+                                <Grid Margin="0,6,0,0">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="220"/>
+                                        <ColumnDefinition Width="*"/>
+                                    </Grid.ColumnDefinitions>
+                                    <Grid.RowDefinitions>
+                                        <RowDefinition Height="Auto"/>
+                                        <RowDefinition Height="Auto"/>
+                                        <RowDefinition Height="Auto"/>
+                                    </Grid.RowDefinitions>
+
+                                    <Label Grid.Row="0" Grid.Column="0" Content="Auto-Stop After Seconds (-RunSecs)"/>
+                                    <TextBox x:Name="TxtRunSecs" Grid.Row="0" Grid.Column="1" Margin="4" ToolTip="0 = run until closed"/>
+
+                                    <Label Grid.Row="1" Grid.Column="0" Content="Unimplemented Imports (-Unimplemented)"/>
+                                    <ComboBox x:Name="CmbUnimplemented" Grid.Row="1" Grid.Column="1" Margin="4">
+                                        <ComboBoxItem Content="trap (default)" Tag="trap"/>
+                                        <ComboBoxItem Content="zero" Tag="zero"/>
+                                    </ComboBox>
+
+                                    <Label Grid.Row="2" Grid.Column="0" Content="Extra Title Arguments (-TitleArgs)"/>
+                                    <TextBox x:Name="TxtTitleArgs" Grid.Row="2" Grid.Column="1" Margin="4" ToolTip="Space-separated arguments passed after '--' (quote args containing spaces)"/>
+                                </Grid>
+                            </StackPanel>
+                        </GroupBox>
+
+                        <GroupBox Header="Diagnostics &amp; Debug Toggles">
+                            <StackPanel>
+                                <UniformGrid Columns="2">
+                                    <CheckBox x:Name="ChkVkbStats" Content="Collect stats (VKB_STATS; default on)"/>
+                                    <CheckBox x:Name="ChkVkbStrict" Content="Abort on rule-32 errors (VKB_STRICT=1)"/>
+                                    <CheckBox x:Name="ChkUmemStrict" Content="Strict sparse unbinds (UMEM_STRICT=1)"/>
+                                    <CheckBox x:Name="ChkVkbSyncOps" Content="Submit and wait per GPU op (VKB_SYNC_OPS=1)"/>
+                                    <CheckBox x:Name="ChkVkbSync" Content="Global barrier mode (VKB_SYNC=1)"/>
+                                    <CheckBox x:Name="ChkVkbNoPipeCache" Content="Disable Vulkan pipeline cache (VKB_NO_PIPELINE_CACHE=1)"/>
+                                    <CheckBox x:Name="ChkVkbLat" Content="Latency trace (VKB_LAT=1)"/>
+                                    <CheckBox x:Name="ChkUmemMemreport" Content="Memory report by owner (UMEM_MEMREPORT=1)"/>
+                                </UniformGrid>
+                                <Grid Margin="0,6,0,0">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="220"/>
+                                        <ColumnDefinition Width="*"/>
+                                    </Grid.ColumnDefinitions>
+                                    <Label Grid.Row="0" Grid.Column="0" Content="Rust Log Filter (RUST_LOG)"/>
+                                    <ComboBox x:Name="CmbRustLog" Grid.Row="0" Grid.Column="1" Margin="4" IsEditable="True">
+                                        <ComboBoxItem Content="(Default — info)" Tag=""/>
+                                        <ComboBoxItem Content="info" Tag="info"/>
+                                        <ComboBoxItem Content="debug" Tag="debug"/>
+                                        <ComboBoxItem Content="warn" Tag="warn"/>
+                                        <ComboBoxItem Content="error" Tag="error"/>
+                                    </ComboBox>
+                                </Grid>
+                            </StackPanel>
+                        </GroupBox>
+
+                        <GroupBox Header="Extra Environment Variables (KEY=VALUE per line, # comments ignored)">
+                            <TextBox x:Name="TxtExtraEnv" AcceptsReturn="True" TextWrapping="NoWrap" FontFamily="Consolas"
+                                     Height="74" VerticalContentAlignment="Top" VerticalScrollBarVisibility="Auto"/>
+                        </GroupBox>
+                    </StackPanel>
+                </ScrollViewer>
+            </TabItem>
+        </TabControl>
+
+        <!-- Output Log -->
+        <GroupBox Grid.Row="2" Header="Live Output" Margin="0,8,0,8" Padding="6">
+            <DockPanel>
+                <Button x:Name="BtnClearLog" DockPanel.Dock="Right" Content="Clear Log" VerticalAlignment="Top" Margin="6,0,0,0"/>
+                <TextBox x:Name="TxtOutput" IsReadOnly="True" AcceptsReturn="True" TextWrapping="NoWrap"
+                         VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Auto"
+                         FontFamily="Consolas" FontSize="12" Background="#070C16" BorderThickness="0" VerticalContentAlignment="Top"/>
+            </DockPanel>
+        </GroupBox>
+
+        <!-- Action Bar -->
+        <DockPanel Grid.Row="3" LastChildFill="False">
+            <StackPanel DockPanel.Dock="Left" Orientation="Horizontal">
+                <Button x:Name="BtnLaunch" Content="Launch Game" Background="#16A34A" BorderBrush="#22C55E" FontWeight="Bold" Margin="0,0,6,0"/>
+                <Button x:Name="BtnStop" Content="Stop" Background="#991B1B" BorderBrush="#DC2626" IsEnabled="False" Margin="0,0,6,0"/>
+                <Button x:Name="BtnWarm" Content="Warm Shaders" Margin="0,0,6,0"/>
+                <Button x:Name="BtnBuild" Content="Rebuild" Margin="0,0,6,0"/>
+                <Button x:Name="BtnOpenRun" Content="Open Latest Run" Margin="0,0,6,0"/>
+            </StackPanel>
+            <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
+                <Button x:Name="BtnSave" Content="Save Settings" Margin="0,0,6,0"/>
+                <Button x:Name="BtnLoadLocal" Content="Load vktory.local.ps1" Margin="0,0,6,0"/>
+                <Button x:Name="BtnExportLocal" Content="Export vktory.local.ps1" Margin="0,0,6,0"/>
+                <Button x:Name="BtnReset" Content="Reset"/>
+            </StackPanel>
+        </DockPanel>
+    </Grid>
+</Window>
+"@
+
+function New-LauncherUi {
+    $reader = [System.Xml.XmlReader]::Create((New-Object System.IO.StringReader $WindowXaml))
+    $win = [System.Windows.Markup.XamlReader]::Load($reader)
+    $names = @(
+        "TxtPrereqSummary", "StatusPill", "TxtStatus", "TxtConfigSource", "MainTabs",
+        "TxtGameDir", "BtnBrowseGameDir", "TxtTitleExe", "BtnBrowseTitleExe",
+        "TxtBcpackTables", "BtnBrowseBcpack", "TxtBinDir", "BtnBrowseBinDir",
+        "TxtDataDir", "BtnBrowseDataDir", "TxtRunsDir", "BtnBrowseRunsDir",
+        "TxtDxilProbe", "BtnBrowseDxilProbe", "TxtShaderStore", "BtnBrowseShaderStore",
+        "BtnRefreshPrereqs", "TxtPrereqs",
+        "CmbConsole", "CmbRenderPatch", "BorderSeriesSWarning", "TxtSeriesSWarning",
+        "CmbDisplayMode", "CmbFrameInterval", "TxtGamertag", "TxtDspGain", "ChkShaderOverlay",
+        "CmbHostGpu", "CmbLazyCommitMb", "TxtGttBudgetGb", "TxtLazyUnbindMs",
+        "TxtPipeThreads", "TxtRecThreads", "TxtShaderLoopLimit", "TxtBuildJobs", "ChkLazyUnbind",
+        "ChkWarmStore", "ChkAutoPress", "ChkStrictHle", "TxtRunSecs", "CmbUnimplemented", "TxtTitleArgs",
+        "ChkVkbStats", "ChkVkbStrict", "ChkUmemStrict", "ChkVkbSyncOps", "ChkVkbSync",
+        "ChkVkbNoPipeCache", "ChkVkbLat", "ChkUmemMemreport", "CmbRustLog", "TxtExtraEnv",
+        "BtnClearLog", "TxtOutput",
+        "BtnLaunch", "BtnStop", "BtnWarm", "BtnBuild", "BtnOpenRun",
+        "BtnSave", "BtnLoadLocal", "BtnExportLocal", "BtnReset"
+    )
+    $ctrl = @{}
+    foreach ($n in $names) {
+        $el = $win.FindName($n)
+        if ($null -eq $el) { throw "Missing XAML control '$n'" }
+        $ctrl[$n] = $el
+    }
+    return [ordered]@{ Window = $win; Controls = $ctrl }
+}
+
+function Set-ComboValue($combo, [string]$val) {
+    $v = if ($null -eq $val) { "" } else { $val }
+    foreach ($item in $combo.Items) {
+        if ($item -is [System.Windows.Controls.ComboBoxItem] -and [string]$item.Tag -eq $v) {
+            $combo.SelectedItem = $item
+            return
+        }
+    }
+    if ($combo.IsEditable) {
+        $combo.SelectedItem = $null
+        $combo.Text = $v
+    } elseif ($combo.Items.Count -gt 0) {
+        $combo.SelectedIndex = 0
+    }
+}
+
+function Get-ComboValue($combo) {
+    if (-not $combo.IsEditable) {
+        $sel = $combo.SelectedItem
+        if ($sel -is [System.Windows.Controls.ComboBoxItem]) {
+            return [string]$sel.Tag
+        }
+        return ""
+    }
+    $txt = if ($null -eq $combo.Text) { "" } else { $combo.Text.Trim() }
+    $sel = $combo.SelectedItem
+    if ($sel -is [System.Windows.Controls.ComboBoxItem] -and $txt -eq ([string]$sel.Content).Trim()) {
+        return [string]$sel.Tag
+    }
+    return $txt
+}
+
+function Set-UiFromSettings($ctrl, [System.Collections.IDictionary]$s) {
+    $ctrl.TxtGameDir.Text          = [string]$s.GameDir
+    $ctrl.TxtTitleExe.Text         = [string]$s.TitleExe
+    $ctrl.TxtBcpackTables.Text     = [string]$s.BcpackTables
+    $ctrl.TxtBinDir.Text           = [string]$s.BinDir
+    $ctrl.TxtDataDir.Text          = [string]$s.DataDir
+    $ctrl.TxtRunsDir.Text          = [string]$s.RunsDir
+    $ctrl.TxtDxilProbe.Text        = [string]$s.DxilProbe
+    $ctrl.TxtShaderStore.Text      = [string]$s.ShaderStore
+
+    Set-ComboValue $ctrl.CmbConsole $s.Console
+    Set-ComboValue $ctrl.CmbRenderPatch $s.RenderPatch
+    Set-ComboValue $ctrl.CmbDisplayMode $s.DisplayMode
+    Set-ComboValue $ctrl.CmbFrameInterval $s.FrameIntervalMs
+    $ctrl.ChkShaderOverlay.IsChecked = [bool]$s.ShaderOverlay
+    $ctrl.TxtGamertag.Text         = [string]$s.Gamertag
+    $ctrl.TxtDspGain.Text          = [string]$s.DspGain
+
+    Set-ComboValue $ctrl.CmbHostGpu $s.HostGpu
+    Set-ComboValue $ctrl.CmbLazyCommitMb $s.LazyCommitMb
+    $ctrl.TxtGttBudgetGb.Text      = [string]$s.GttBudgetGb
+    $ctrl.ChkLazyUnbind.IsChecked  = [bool]$s.LazyUnbind
+    $ctrl.TxtLazyUnbindMs.Text     = [string]$s.LazyUnbindMs
+    $ctrl.TxtPipeThreads.Text      = [string]$s.PipeThreads
+    $ctrl.TxtRecThreads.Text       = [string]$s.RecThreads
+    $ctrl.TxtShaderLoopLimit.Text  = [string]$s.ShaderLoopLimit
+    $ctrl.TxtBuildJobs.Text        = [string]$s.BuildJobs
+
+    $ctrl.ChkWarmStore.IsChecked         = [bool]$s.WarmStore
+    $ctrl.ChkAutoPress.IsChecked         = [bool]$s.AutoPress
+    $ctrl.ChkStrictHle.IsChecked         = [bool]$s.StrictHle
+    $ctrl.TxtRunSecs.Text                = [string]$s.RunSecs
+    Set-ComboValue $ctrl.CmbUnimplemented $s.Unimplemented
+    $ctrl.TxtTitleArgs.Text              = [string]$s.TitleArgs
+    $ctrl.ChkVkbStats.IsChecked          = [bool]$s.VkbStats
+    $ctrl.ChkVkbStrict.IsChecked         = [bool]$s.VkbStrict
+    $ctrl.ChkUmemStrict.IsChecked        = [bool]$s.UmemStrict
+    $ctrl.ChkVkbSyncOps.IsChecked        = [bool]$s.VkbSyncOps
+    $ctrl.ChkVkbSync.IsChecked           = [bool]$s.VkbSync
+    $ctrl.ChkVkbNoPipeCache.IsChecked    = [bool]$s.VkbNoPipelineCache
+    $ctrl.ChkVkbLat.IsChecked            = [bool]$s.VkbLat
+    $ctrl.ChkUmemMemreport.IsChecked     = [bool]$s.UmemMemreport
+    Set-ComboValue $ctrl.CmbRustLog $s.RustLog
+    $ctrl.TxtExtraEnv.Text               = [string]$s.ExtraEnv
+}
+
+function Get-SettingsFromUi($ctrl) {
+    return [ordered]@{
+        GameDir            = $ctrl.TxtGameDir.Text.Trim()
+        TitleExe           = $ctrl.TxtTitleExe.Text.Trim()
+        BcpackTables       = $ctrl.TxtBcpackTables.Text.Trim()
+        BinDir             = $ctrl.TxtBinDir.Text.Trim()
+        DataDir            = $ctrl.TxtDataDir.Text.Trim()
+        RunsDir            = $ctrl.TxtRunsDir.Text.Trim()
+        DxilProbe          = $ctrl.TxtDxilProbe.Text.Trim()
+        ShaderStore        = $ctrl.TxtShaderStore.Text.Trim()
+        Console            = (Get-ComboValue $ctrl.CmbConsole)
+        RenderPatch        = (Get-ComboValue $ctrl.CmbRenderPatch)
+        DisplayMode        = (Get-ComboValue $ctrl.CmbDisplayMode)
+        FrameIntervalMs    = (Get-ComboValue $ctrl.CmbFrameInterval)
+        ShaderOverlay      = [bool]$ctrl.ChkShaderOverlay.IsChecked
+        Gamertag           = $ctrl.TxtGamertag.Text.Trim()
+        DspGain            = $ctrl.TxtDspGain.Text.Trim()
+        HostGpu            = (Get-ComboValue $ctrl.CmbHostGpu)
+        LazyCommitMb       = (Get-ComboValue $ctrl.CmbLazyCommitMb)
+        GttBudgetGb        = $ctrl.TxtGttBudgetGb.Text.Trim()
+        LazyUnbind         = [bool]$ctrl.ChkLazyUnbind.IsChecked
+        LazyUnbindMs       = $ctrl.TxtLazyUnbindMs.Text.Trim()
+        PipeThreads        = $ctrl.TxtPipeThreads.Text.Trim()
+        RecThreads         = $ctrl.TxtRecThreads.Text.Trim()
+        ShaderLoopLimit    = $ctrl.TxtShaderLoopLimit.Text.Trim()
+        BuildJobs          = $ctrl.TxtBuildJobs.Text.Trim()
+        WarmStore          = [bool]$ctrl.ChkWarmStore.IsChecked
+        AutoPress          = [bool]$ctrl.ChkAutoPress.IsChecked
+        RunSecs            = $ctrl.TxtRunSecs.Text.Trim()
+        Unimplemented      = (Get-ComboValue $ctrl.CmbUnimplemented)
+        StrictHle          = [bool]$ctrl.ChkStrictHle.IsChecked
+        TitleArgs          = $ctrl.TxtTitleArgs.Text.Trim()
+        VkbStats           = [bool]$ctrl.ChkVkbStats.IsChecked
+        VkbStrict          = [bool]$ctrl.ChkVkbStrict.IsChecked
+        UmemStrict         = [bool]$ctrl.ChkUmemStrict.IsChecked
+        VkbSyncOps         = [bool]$ctrl.ChkVkbSyncOps.IsChecked
+        VkbSync            = [bool]$ctrl.ChkVkbSync.IsChecked
+        VkbNoPipelineCache = [bool]$ctrl.ChkVkbNoPipeCache.IsChecked
+        VkbLat             = [bool]$ctrl.ChkVkbLat.IsChecked
+        UmemMemreport      = [bool]$ctrl.ChkUmemMemreport.IsChecked
+        RustLog            = (Get-ComboValue $ctrl.CmbRustLog)
+        ExtraEnv           = $ctrl.TxtExtraEnv.Text
+    }
+}
+
+function Invoke-SelfTest {
+    $ui = New-LauncherUi
+    $ctrl = $ui.Controls
+
+    $local = Find-LocalConfPath
+    $init = Load-InitialSettings
+    Set-UiFromSettings $ctrl $init
+    $roundUi = Get-SettingsFromUi $ctrl
+    if ($roundUi.Console -notin @("series-x", "series-s")) { throw "Invalid initial Console value" }
+
+    # Prereq check executes cleanly without error.
+    $prereqs = Get-PrereqStatus $roundUi
+    if ($prereqs.Count -ne 7) { throw "Expected 7 prerequisite entries" }
+
+    # Case 1: Series X + render-1080p + 60 FPS + overlay off + no auto-press
+    $s1 = Get-DefaultSettings
+    $s1.GameDir         = "K:\Games\THEGAME\Game"
+    $s1.TitleExe        = "game_scarlett_master.exe"
+    $s1.Console         = "series-x"
+    $s1.RenderPatch     = "render-1080p"
+    $s1.FrameIntervalMs = "16.667"
+    $s1.ShaderOverlay   = $false
+    $s1.AutoPress       = $false
+    $spec1 = Build-LaunchSpec $s1
+    if ($spec1.Errors.Count -ne 0) { throw "Case 1 unexpected errors: $($spec1.Errors -join '; ')" }
+    if ($spec1.EnvSet["VICTORY_RENDER_1080P"] -ne "1") { throw "Case 1 missing VICTORY_RENDER_1080P=1" }
+    if ($spec1.EnvSet["VICTORY_FRAME_INTERVAL_MS"] -ne "16.667") { throw "Case 1 missing frame interval" }
+    if ($spec1.EnvSet["VKB_SHADER_OVERLAY"] -ne "0") { throw "Case 1 missing VKB_SHADER_OVERLAY=0" }
+    if ($spec1.EnvSet["AUTOPRESS"] -ne "0") { throw "Case 1 missing AUTOPRESS=0" }
+    if ($spec1.CommandPreview -notmatch '-NoLocalConfig' -or $spec1.CommandPreview -notmatch '-NoAutoPress') {
+        throw "Case 1 command preview missing expected flags: $($spec1.CommandPreview)"
+    }
+
+    # Case 2: Series S + default + UMEM_LAZY_UNBIND=1 + custom env var (and verify Series S + 1440p rejection)
+    $s2 = Get-DefaultSettings
+    $s2.GameDir     = "K:\Games\THEGAME\Game"
+    $s2.TitleExe    = "game_scarlett_master.exe"
+    $s2.Console     = "series-s"
+    $s2.RenderPatch = "default"
+    $s2.LazyUnbind  = $true
+    $s2.ExtraEnv    = "# comment`nVICTORY_TEST_CUSTOM=hello=world"
+    $s2.TitleArgs   = "--flag `"with space`""
+    $spec2 = Build-LaunchSpec $s2
+    if ($spec2.Errors.Count -ne 0) { throw "Case 2 unexpected errors: $($spec2.Errors -join '; ')" }
+    if ($spec2.EnvSet["VKTORY_CONSOLE"] -ne "series-s") { throw "Case 2 missing series-s" }
+    if ($spec2.EnvSet["UMEM_LAZY_UNBIND"] -ne "1") { throw "Case 2 missing UMEM_LAZY_UNBIND=1" }
+    if ($spec2.EnvSet["VICTORY_TEST_CUSTOM"] -ne "hello=world") { throw "Case 2 missing custom env var" }
+    if ($spec2.EnvSet.ContainsKey("VICTORY_RENDER_1080P") -or $spec2.EnvSet.ContainsKey("VICTORY_NATIVE_1440P")) {
+        throw "Case 2 should not set 1440p vars"
+    }
+    if ($spec2.CommandPreview -notmatch "-TitleArgs @\('--flag', 'with space'\)") {
+        throw "Case 2 TitleArgs mismatch: $($spec2.CommandPreview)"
+    }
+
+    $sBad = Get-DefaultSettings
+    $sBad.Console = "series-s"
+    $sBad.RenderPatch = "render-1080p"
+    $specBad = Build-LaunchSpec $sBad
+    if ($specBad.Errors.Count -eq 0) { throw "Expected Series S + 1440p validation error" }
+
+    # JSON save/load round-trip in temp file
+    $tmpJson = Join-Path ([System.IO.Path]::GetTempPath()) ("vktory-launcher-test-" + [Guid]::NewGuid().ToString("N") + ".json")
+    try {
+        Save-SettingsJson $s2 $tmpJson
+        $loaded = Load-SettingsJson $tmpJson (Get-DefaultSettings)
+        if ($loaded.Console -ne "series-s" -or -not [bool]$loaded.LazyUnbind -or $loaded.ExtraEnv -ne $s2.ExtraEnv) {
+            throw "JSON round-trip mismatch"
+        }
+    } finally {
+        if (Test-Path $tmpJson) { Remove-Item -Force $tmpJson }
+    }
+
+    # Verify ProcRunner runs a real child process and captures stdout
+    $runner = New-Object VktoryLauncher.ProcRunner
+    $runner.Start("cmd.exe", "/c echo ok", $RootDir, @{ "VKTORY_SELFTEST_VAR" = "1" }, @())
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    while ($runner.IsRunning -and $sw.ElapsedMilliseconds -lt 5000) {
+        Start-Sleep -Milliseconds 20
+    }
+    if ($runner.ExitCode -ne 0) { throw "ProcRunner cmd exit code was $($runner.ExitCode)" }
+    $lines = $runner.DrainLines()
+    if (($lines -join "`n").Trim() -ne "ok") { throw "ProcRunner output mismatch: $($lines -join '|')" }
+
+    Write-Host "SELF-TEST PASS (localConf=$(if ($local) { $local } else { 'none' }))"
+}
+
+if ($SelfTest) {
+    Invoke-SelfTest
+    exit 0
+}
+
+$ui = New-LauncherUi
+$win = $ui.Window
+$ctrl = $ui.Controls
+$runner = New-Object VktoryLauncher.ProcRunner
+$script:ActiveMode = "Idle"
+
+$appendLog = {
+    param([string]$text)
+    if ($null -eq $text) { return }
+    $ctrl.TxtOutput.AppendText($text + [Environment]::NewLine)
+    $ctrl.TxtOutput.ScrollToEnd()
+}
+
+$setStatus = {
+    param([string]$state, [string]$bg, [string]$border, [string]$fg)
+    $ctrl.TxtStatus.Text = $state
+    $ctrl.StatusPill.Background = $bg
+    $ctrl.StatusPill.BorderBrush = $border
+    $ctrl.TxtStatus.Foreground = $fg
+}
+
+$syncControlsState = {
+    $busy = $runner.IsRunning
+    $ctrl.BtnLaunch.IsEnabled = (-not $busy)
+    $ctrl.BtnWarm.IsEnabled   = (-not $busy)
+    $ctrl.BtnBuild.IsEnabled  = (-not $busy)
+    $ctrl.BtnStop.IsEnabled   = $busy
+    if (-not $busy) {
+        & $setStatus "Idle" "#1E293B" "#475569" "#E2E8F0"
+    }
+}
+
+$updatePrereqs = {
+    $s = Get-SettingsFromUi $ctrl
+    $items = Get-PrereqStatus $s
+    $lines = New-Object System.Collections.Generic.List[string]
+    $reqTotal = 0
+    $reqOk = 0
+    foreach ($it in $items) {
+        $tag = if ($it.Ok) { "[OK]     " } elseif ($it.Required) { "[MISSING]" } else { "[WARN]   " }
+        $pathDisp = if ($it.Path) { $it.Path } else { "(not set)" }
+        $lines.Add("$tag $($it.Name.PadRight(18)) $pathDisp")
+        if ($it.Required) {
+            $reqTotal++
+            if ($it.Ok) { $reqOk++ }
+        }
+    }
+    $ctrl.TxtPrereqs.Text = ($lines -join [Environment]::NewLine)
+    $ctrl.TxtPrereqSummary.Text = "Prerequisites: $reqOk / $reqTotal ready"
+    $ctrl.TxtPrereqSummary.Foreground = if ($reqOk -eq $reqTotal) { "#4ADE80" } else { "#FBBF24" }
+}
+
+$updateConsolePatchRule = {
+    $consoleVal = Get-ComboValue $ctrl.CmbConsole
+    $patchVal = Get-ComboValue $ctrl.CmbRenderPatch
+    $isSeriesS = ($consoleVal -eq "series-s")
+    foreach ($item in $ctrl.CmbRenderPatch.Items) {
+        if ($item -is [System.Windows.Controls.ComboBoxItem] -and [string]$item.Tag -in @("render-1080p", "native-1440p")) {
+            $item.IsEnabled = (-not $isSeriesS)
+        }
+    }
+    $invalid = ($isSeriesS -and $patchVal -in @("render-1080p", "native-1440p"))
+    $ctrl.BorderSeriesSWarning.Visibility = if ($invalid) { [System.Windows.Visibility]::Visible } else { [System.Windows.Visibility]::Collapsed }
+}
+
+$updateLazyUnbindUi = {
+    $ctrl.TxtLazyUnbindMs.IsEnabled = [bool]$ctrl.ChkLazyUnbind.IsChecked
+}
+
+$updateConfigLabel = {
+    $src = if (Test-Path $ConfigPath) {
+        $ConfigPath
+    } elseif ((Find-LocalConfPath)) {
+        Find-LocalConfPath
+    } else {
+        "defaults (unsaved)"
+    }
+    $ctrl.TxtConfigSource.Text = "Active config: $src"
+}
+
+$initial = Load-InitialSettings
+Set-UiFromSettings $ctrl $initial
+& $updatePrereqs
+& $updateConsolePatchRule
+& $updateLazyUnbindUi
+& $updateConfigLabel
+
+# Browse helpers
+$pickFolder = {
+    param([System.Windows.Controls.TextBox]$target, [string]$desc)
+    $dlg = New-Object System.Windows.Forms.FolderBrowserDialog
+    $dlg.Description = $desc
+    if ($target.Text -and (Test-Path $target.Text)) { $dlg.SelectedPath = $target.Text }
+    if ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
+        $target.Text = $dlg.SelectedPath
+        & $updatePrereqs
+    }
+}
+
+$pickFile = {
+    param([System.Windows.Controls.TextBox]$target, [string]$filter, [string]$title)
+    $dlg = New-Object System.Windows.Forms.OpenFileDialog
+    $dlg.Filter = $filter
+    $dlg.Title = $title
+    if ($target.Text -and (Test-Path $target.Text)) {
+        $dlg.InitialDirectory = Split-Path $target.Text -Parent
+    }
+    if ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
+        $target.Text = $dlg.FileName
+        & $updatePrereqs
+    }
+}
+
+$ctrl.BtnBrowseGameDir.Add_Click({ & $pickFolder $ctrl.TxtGameDir "Select Game Folder (VKTORY_GAME_DIR)" })
+$ctrl.BtnBrowseTitleExe.Add_Click({
+    $dlg = New-Object System.Windows.Forms.OpenFileDialog
+    $dlg.Filter = "Executables (*.exe)|*.exe|All files (*.*)|*.*"
+    $dlg.Title = "Select Title Executable"
+    if ($ctrl.TxtGameDir.Text -and (Test-Path $ctrl.TxtGameDir.Text)) {
+        $dlg.InitialDirectory = $ctrl.TxtGameDir.Text
+    }
+    if ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
+        $ctrl.TxtGameDir.Text = Split-Path $dlg.FileName -Parent
+        $ctrl.TxtTitleExe.Text = Split-Path $dlg.FileName -Leaf
+        & $updatePrereqs
+    }
+})
+$ctrl.BtnBrowseBcpack.Add_Click({ & $pickFile $ctrl.TxtBcpackTables "BCPack tables (*.bin)|*.bin|All files (*.*)|*.*" "Select BCPack Constant Tables" })
+$ctrl.BtnBrowseBinDir.Add_Click({ & $pickFolder $ctrl.TxtBinDir "Select Binaries Folder (VKTORY_BIN)" })
+$ctrl.BtnBrowseDataDir.Add_Click({ & $pickFolder $ctrl.TxtDataDir "Select Data Folder (VKTORY_DATA)" })
+$ctrl.BtnBrowseRunsDir.Add_Click({ & $pickFolder $ctrl.TxtRunsDir "Select Runs Folder (VKTORY_RUNS)" })
+$ctrl.BtnBrowseDxilProbe.Add_Click({ & $pickFile $ctrl.TxtDxilProbe "DXIL Probe (dxil-probe.exe)|dxil-probe.exe|Executables (*.exe)|*.exe" "Select dxil-probe.exe" })
+$ctrl.BtnBrowseShaderStore.Add_Click({ & $pickFolder $ctrl.TxtShaderStore "Select Shader Store Folder (VKB_SHADER_STORE)" })
+
+foreach ($tb in @($ctrl.TxtGameDir, $ctrl.TxtTitleExe, $ctrl.TxtBcpackTables, $ctrl.TxtBinDir, $ctrl.TxtDataDir, $ctrl.TxtRunsDir, $ctrl.TxtDxilProbe)) {
+    $tb.Add_LostFocus({ & $updatePrereqs })
+}
+$ctrl.BtnRefreshPrereqs.Add_Click({ & $updatePrereqs })
+$ctrl.CmbConsole.Add_SelectionChanged({ & $updateConsolePatchRule })
+$ctrl.CmbRenderPatch.Add_SelectionChanged({ & $updateConsolePatchRule })
+$ctrl.ChkLazyUnbind.Add_Checked({ & $updateLazyUnbindUi })
+$ctrl.ChkLazyUnbind.Add_Unchecked({ & $updateLazyUnbindUi })
+$ctrl.BtnClearLog.Add_Click({ $ctrl.TxtOutput.Clear() })
+
+$startTask = {
+    param([string]$modeName, [string]$bg, [string]$border, [string]$fg, [string]$fileName, [string]$arguments, [hashtable]$envSet, [string[]]$envRemove)
+    try {
+        $script:ActiveMode = $modeName
+        $runner.Start($fileName, $arguments, $RootDir, $envSet, $envRemove)
+        $ctrl.BtnLaunch.IsEnabled = $false
+        $ctrl.BtnWarm.IsEnabled   = $false
+        $ctrl.BtnBuild.IsEnabled  = $false
+        $ctrl.BtnStop.IsEnabled   = $true
+        & $setStatus "$modeName (PID $($runner.Pid))" $bg $border $fg
+    } catch {
+        [System.Windows.MessageBox]::Show($_.Exception.Message, "VKtory Launcher", "OK", "Error") | Out-Null
+        & $syncControlsState
+    }
+}
+
+$ctrl.BtnSave.Add_Click({
+    $s = Get-SettingsFromUi $ctrl
+    Save-SettingsJson $s $ConfigPath
+    & $updateConfigLabel
+    & $appendLog "Saved settings to $ConfigPath"
+})
+
+$ctrl.BtnLoadLocal.Add_Click({
+    $local = Find-LocalConfPath
+    if (-not $local) {
+        [System.Windows.MessageBox]::Show("No vktory.local.ps1 found at $LocalConfRoot or $LocalConfTools.", "VKtory Launcher", "OK", "Information") | Out-Null
+        return
+    }
+    $s = Apply-LocalConfToSettings (Get-DefaultSettings) $local
+    Set-UiFromSettings $ctrl $s
+    & $updatePrereqs
+    & $updateConsolePatchRule
+    & $updateLazyUnbindUi
+    & $appendLog "Loaded settings from $local"
+})
+
+$ctrl.BtnExportLocal.Add_Click({
+    $ans = [System.Windows.MessageBox]::Show(
+        "Overwrite $LocalConfRoot with the current launcher settings?",
+        "VKtory Launcher — Confirm Export",
+        "YesNo",
+        "Question"
+    )
+    if ($ans -ne [System.Windows.MessageBoxResult]::Yes) { return }
+    $s = Get-SettingsFromUi $ctrl
+    $content = Format-LocalConfScript $s
+    Set-Content -Path $LocalConfRoot -Value $content -Encoding UTF8
+    & $appendLog "Exported settings to $LocalConfRoot"
+})
+
+$ctrl.BtnReset.Add_Click({
+    $cur = Get-SettingsFromUi $ctrl
+    $def = Get-DefaultSettings
+    $def.GameDir      = $cur.GameDir
+    $def.TitleExe     = $cur.TitleExe
+    $def.BcpackTables = $cur.BcpackTables
+    Set-UiFromSettings $ctrl $def
+    & $updatePrereqs
+    & $updateConsolePatchRule
+    & $updateLazyUnbindUi
+    & $appendLog "Reset launch parameters to defaults (kept detected paths)."
+})
+
+$ctrl.BtnStop.Add_Click({
+    & $appendLog "Stopping $script:ActiveMode (PID $($runner.Pid))..."
+    $runner.KillTree()
+})
+
+$ctrl.BtnLaunch.Add_Click({
+    $s = Get-SettingsFromUi $ctrl
+    $spec = Build-LaunchSpec $s
+    if ($spec.Errors.Count -gt 0) {
+        [System.Windows.MessageBox]::Show(($spec.Errors -join "`n"), "Invalid Launch Settings", "OK", "Warning") | Out-Null
+        return
+    }
+    $missing = @((Get-PrereqStatus $s) | Where-Object { $_.Required -and -not $_.Ok })
+    if ($missing.Count -gt 0) {
+        $msg = "Missing required files:`n" + (($missing | ForEach-Object { " - $($_.Name): $($_.Path)" }) -join "`n")
+        [System.Windows.MessageBox]::Show($msg, "Missing Prerequisites", "OK", "Error") | Out-Null
+        & $updatePrereqs
+        return
+    }
+    Save-SettingsJson $s $ConfigPath
+    & $updateConfigLabel
+    & $appendLog "=== Launching game ==="
+    & $appendLog ("Cmd: " + $spec.CommandPreview)
+    & $startTask "Running" "#14532D" "#22C55E" "#DCFCE7" "powershell.exe" $spec.EncodedArgs $spec.EnvSet $spec.EnvRemove
+})
+
+$ctrl.BtnWarm.Add_Click({
+    $s = Get-SettingsFromUi $ctrl
+    $spec = Build-LaunchSpec $s
+    $eff = $spec.EffectivePaths
+    if (-not (Test-Path $eff.VkStore)) {
+        [System.Windows.MessageBox]::Show("Missing $($eff.VkStore). Run Rebuild first.", "Warm Shaders", "OK", "Warning") | Out-Null
+        return
+    }
+    $warmEnv = @{}
+    foreach ($k in $spec.EnvSet.Keys) { $warmEnv[$k] = $spec.EnvSet[$k] }
+    $warmEnv["STORE_WARM"] = "1"
+    $warmScript = Join-Path $ToolsDir "store-warm.ps1"
+    $cmd = "& $(Quote-PsSingle $warmScript) -BinDir $(Quote-PsSingle $eff.BinDir); exit `$LASTEXITCODE"
+    & $appendLog "=== Warming shader store ==="
+    & $startTask "Warming" "#713F12" "#EAB308" "#FEF9C3" "powershell.exe" (Build-PowerShellEncodedArgs $cmd) $warmEnv $spec.EnvRemove
+})
+
+$ctrl.BtnBuild.Add_Click({
+    $s = Get-SettingsFromUi $ctrl
+    $spec = Build-LaunchSpec $s
+    $eff = $spec.EffectivePaths
+    $jobsInt = 6
+    if (-not [int]::TryParse($s.BuildJobs, [ref]$jobsInt) -or $jobsInt -le 0) { $jobsInt = 6 }
+    $buildScript = Join-Path $ToolsDir "build.ps1"
+    $cmd = "& $(Quote-PsSingle $buildScript) -OutDir $(Quote-PsSingle $eff.BinDir) -Jobs $jobsInt; exit `$LASTEXITCODE"
+    & $appendLog "=== Rebuilding binaries (Jobs=$jobsInt) -> $($eff.BinDir) ==="
+    & $startTask "Building" "#1E3A8A" "#3B82F6" "#DBEAFE" "powershell.exe" (Build-PowerShellEncodedArgs $cmd) $spec.EnvSet $spec.EnvRemove
+})
+
+$ctrl.BtnOpenRun.Add_Click({
+    $s = Get-SettingsFromUi $ctrl
+    $eff = Resolve-EffectivePaths $s
+    $runs = $eff.RunsDir
+    if (-not (Test-Path $runs)) {
+        [System.Windows.MessageBox]::Show("Runs directory does not exist yet: $runs", "Open Latest Run", "OK", "Information") | Out-Null
+        return
+    }
+    $latest = Get-ChildItem -Path $runs -Directory -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+    $target = if ($latest) { $latest.FullName } else { $runs }
+    Start-Process "explorer.exe" -ArgumentList "`"$target`""
+})
+
+$timer = New-Object System.Windows.Threading.DispatcherTimer
+$timer.Interval = [TimeSpan]::FromMilliseconds(150)
+$timer.Add_Tick({
+    $lines = $runner.DrainLines()
+    if ($lines -and $lines.Length -gt 0) {
+        $ctrl.TxtOutput.AppendText(($lines -join [Environment]::NewLine) + [Environment]::NewLine)
+        $ctrl.TxtOutput.ScrollToEnd()
+    }
+    if ($script:ActiveMode -ne "Idle" -and $runner.HasExited) {
+        $rc = $runner.ExitCode
+        $finalLines = $runner.DrainLines()
+        if ($finalLines -and $finalLines.Length -gt 0) {
+            $ctrl.TxtOutput.AppendText(($finalLines -join [Environment]::NewLine) + [Environment]::NewLine)
+            $ctrl.TxtOutput.ScrollToEnd()
+        }
+        & $appendLog "=== $script:ActiveMode finished with exit code $rc ==="
+        $script:ActiveMode = "Idle"
+        & $syncControlsState
+        & $updatePrereqs
+    }
+})
+$timer.Start()
+
+$win.Add_Closing({
+    $timer.Stop()
+    if ($runner.IsRunning) {
+        $ans = [System.Windows.MessageBox]::Show(
+            "A child process ($script:ActiveMode, PID $($runner.Pid)) is still running. Stop it and close the launcher?",
+            "VKtory Launcher",
+            "YesNo",
+            "Warning"
+        )
+        if ($ans -ne [System.Windows.MessageBoxResult]::Yes) {
+            $_.Cancel = $true
+            $timer.Start()
+            return
+        }
+        $runner.KillTree()
+    }
+})
+
+[void]$win.ShowDialog()

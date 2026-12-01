@@ -208,6 +208,45 @@ mod imp {
         }
     }
 
+    /// Ensures `[at, at + len)` is a single exact placeholder by splitting any larger leading or
+    /// trailing placeholder at `at` and `at + len`, then coalescing sub-placeholders inside it.
+    unsafe fn prepare_placeholder_range(at: usize, len: usize) {
+        if len == 0 {
+            return;
+        }
+        let end = at + len;
+        let mut mbi = MEMORY_BASIC_INFORMATION::default();
+        let got = unsafe { VirtualQuery(at as *const c_void, &mut mbi, std::mem::size_of::<MEMORY_BASIC_INFORMATION>()) };
+        if got == 0 || mbi.State != MEM_RESERVE {
+            return;
+        }
+        // On Windows, VirtualQuery reports a placeholder's base in AllocationBase and its end as
+        // BaseAddress + RegionSize (BaseAddress itself is rounded from the queried address).
+        let p_start = mbi.AllocationBase as usize;
+        let p_end = (mbi.BaseAddress as usize).saturating_add(mbi.RegionSize);
+        if p_start <= at && p_end >= end {
+            if p_start < at || p_end > end {
+                unsafe { VirtualFree(at as *mut c_void, len, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER) };
+            }
+            return;
+        }
+        if p_end < end {
+            if p_start < at {
+                unsafe { VirtualFree(at as *mut c_void, p_end - at, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER) };
+            }
+            let mut mbi_last = MEMORY_BASIC_INFORMATION::default();
+            let got_last = unsafe { VirtualQuery((end - 1) as *const c_void, &mut mbi_last, std::mem::size_of::<MEMORY_BASIC_INFORMATION>()) };
+            if got_last != 0 && mbi_last.State == MEM_RESERVE {
+                let last_start = mbi_last.AllocationBase as usize;
+                let last_end = (mbi_last.BaseAddress as usize).saturating_add(mbi_last.RegionSize);
+                if last_start >= at && last_end > end {
+                    unsafe { VirtualFree(last_start as *mut c_void, end - last_start, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER) };
+                }
+            }
+            unsafe { VirtualFree(at as *mut c_void, len, MEM_RELEASE | MEM_COALESCE_PLACEHOLDERS) };
+        }
+    }
+
     /// Maps `[off, off + len)` of Win32 `section` into a placeholder at `[at, at + len)`.
     /// When `commit_reserved` is true (a `SEC_RESERVE` section already materialized), commits the view's pages.
     unsafe fn map_section_into_placeholder(
@@ -219,12 +258,7 @@ mod imp {
         commit_reserved: bool,
     ) -> Result<()> {
         let proc = unsafe { GetCurrentProcess() };
-        // First coalesce adjacent placeholders inside [at, at + len), then split any surrounding
-        // larger placeholder around [at, at + len); each fails harmlessly if not needed.
-        unsafe {
-            VirtualFree(at as *mut c_void, len, MEM_RELEASE | MEM_COALESCE_PLACEHOLDERS);
-            VirtualFree(at as *mut c_void, len, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER);
-        }
+        unsafe { prepare_placeholder_range(at, len) };
         let view = unsafe {
             MapViewOfFile3(
                 section as HANDLE,
@@ -302,10 +336,9 @@ mod imp {
             }
         }
         if coalesce && unmapped_count > 0 {
-            // Merge adjacent placeholders inside [at, at + len) so a single MapViewOfFile3 can cover the whole range.
-            unsafe {
-                VirtualFree(at as *mut c_void, len, MEM_RELEASE | MEM_COALESCE_PLACEHOLDERS);
-            }
+            // Merge adjacent placeholders inside [at, at + len) (splitting boundary overhangs first)
+            // so a single MapViewOfFile3 or VirtualFree(MEM_RELEASE) can cover the range cleanly.
+            unsafe { prepare_placeholder_range(at, len) };
         }
         Ok(())
     }
@@ -389,7 +422,7 @@ mod imp {
                 return Err(Error::Invalid("Windows MapViewOfFile3 requires 64 KiB aligned address and offset"));
             }
             let mut v = views();
-            unsafe { clear_views_locked(&mut v, at, len as usize, true) }?;
+            unsafe { clear_views_locked(&mut v, at, len as usize, false) }?;
             unsafe { map_section_into_placeholder(self.section, off, len as usize, at, prot, self.reserved) }?;
             v.insert(at, ViewEntry { len: len as usize, section: self.section, off, prot, reserved: self.reserved });
             Ok(())
@@ -403,7 +436,7 @@ mod imp {
                 return Err(Error::Invalid("Windows MapViewOfFile3 requires 64 KiB aligned address and offset"));
             }
             let mut v = views();
-            unsafe { clear_views_locked(&mut v, at, len as usize, true) }?;
+            unsafe { clear_views_locked(&mut v, at, len as usize, false) }?;
             unsafe { map_section_into_placeholder(self.section, off, len as usize, at, Prot::ReadWrite, false) }?;
             v.insert(at, ViewEntry { len: len as usize, section: self.section, off, prot: Prot::ReadWrite, reserved: true });
             Ok(())

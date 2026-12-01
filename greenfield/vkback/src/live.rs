@@ -416,6 +416,17 @@ impl Live {
                 // Remaps are not waited for any more (the remapper maps what is left in order).
                 crate::maporder::stop();
                 (self.log)(&format!("vkback live: DEVICE LOST at present {}; the renderer stops recording and frees its work (issues: {:?})", self.stats.presents, self.be.issues.iter().filter(|(k, _)| k.contains("lost") || k.contains("failed")).collect::<Vec<_>>()));
+                if let Some(fault) = self.be.device_fault_report() {
+                    (self.log)(&format!("vkback live: VK_EXT_device_fault: {fault}"));
+                }
+                let recent = self.be.recent_ops_report();
+                if !recent.is_empty() {
+                    (self.log)(&format!(
+                        "vkback live: recent GPU ops (completed={}, submitted={}):\n{recent}",
+                        self.be.completed_serial(),
+                        self.be.submitted_serial()
+                    ));
+                }
                 self.be.release_after_loss();
             }
             self.answer_signals(d);
@@ -678,6 +689,14 @@ impl Live {
                     }
                     self.release(false);
                 } else {
+                    if !drop {
+                        let rec_slices: Vec<&[Rec]> = lists
+                            .iter()
+                            .enumerate()
+                            .filter_map(|(i, _)| closed(i).map(|v| v.as_slice()))
+                            .collect();
+                        self.prewarm_lists(&rec_slices);
+                    }
                     let (mut ran, mut ran_recs) = (vec![], vec![]);
                     for (i, &l) in lists.iter().enumerate() {
                         // A list stays executable (the title submits some lists again without recording them anew).
@@ -941,6 +960,7 @@ impl Live {
                     moved = true;
                     match self.held.get_mut(&q).and_then(|h| h.pop_front()) {
                         Some(Held::Part { list, src, cut, .. }) => {
+                            self.prewarm_lists(&[src.as_slice()]);
                             self.run_list(list, &src, cut.picks());
                             self.stats.lists_run += 1;
                             self.be.submit(q, &[list]);
@@ -1012,6 +1032,28 @@ impl Live {
                 self.stats.targets_unresolved += 1;
                 TargetRef { handle, resource: 0, desc: None, depth }
             }
+        }
+    }
+
+    /// Registers pipeline objects referenced by `lists` and starts background translation and
+    /// pipeline compilation before executing draws sequentially.
+    fn prewarm_lists(&mut self, lists: &[&[Rec]]) {
+        let mut ids = Vec::new();
+        for c in lists.iter().flat_map(|v| v.iter()) {
+            if !matches!(Entry::from_u16(c.entry), Some(Entry::SetPipeline | Entry::ListReset)) {
+                continue;
+            }
+            let Ok(rec) = decode::decode_call(c.entry, c.this, &c.args) else { continue };
+            let p = match rec.call {
+                Call::SetPipeline(p) | Call::ListReset { pipeline: p, .. } => p,
+                _ => continue,
+            };
+            if p != 0 && self.obj(p, c.seq).is_some() {
+                ids.push(p);
+            }
+        }
+        if !ids.is_empty() {
+            self.be.prewarm_pipelines(&ids);
         }
     }
 

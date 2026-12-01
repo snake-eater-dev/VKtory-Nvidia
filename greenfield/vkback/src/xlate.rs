@@ -111,11 +111,16 @@ struct Pool {
     done: (Mutex<u64>, Condvar),
 }
 
+fn default_threads(cores: usize) -> usize {
+    (cores / 2).clamp(4, 8)
+}
+
 fn pool() -> &'static Pool {
     static P: OnceLock<&'static Pool> = OnceLock::new();
     P.get_or_init(|| {
         let p: &'static Pool = Box::leak(Box::new(Pool { q: Default::default(), queued: Default::default(), done: Default::default() }));
-        let n = crate::envc!("VKB_TRANSLATE_THREADS").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(4).max(1);
+        let fallback = std::thread::available_parallelism().map_or(4, |n| default_threads(n.get()));
+        let n = crate::envc!("VKB_TRANSLATE_THREADS").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(fallback).max(1);
         for i in 0..n {
             let _ = std::thread::Builder::new().name(format!("vkback-xlate{i}")).spawn(move || loop {
                 let (key, job) = {
@@ -409,5 +414,12 @@ mod tests {
         assert_eq!(judge(&Job::Running(t0), t0 + STUCK - Duration::from_secs(1)), Ok(()));
         assert_eq!(judge(&Job::Running(t0), t0 + STUCK), Err(JobErr::Stuck(STUCK)));
         assert_eq!(judge(&Job::Failed("x".into()), t0), Err(JobErr::Failed("x".into())));
+    }
+
+    #[test]
+    fn default_threads_scales_with_cores() {
+        assert_eq!(default_threads(4), 4);
+        assert_eq!(default_threads(12), 6);
+        assert_eq!(default_threads(32), 8);
     }
 }

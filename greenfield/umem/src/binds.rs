@@ -229,6 +229,15 @@ pub(crate) fn lazy_unbind_window() -> std::time::Duration {
     std::time::Duration::from_millis(*MS.get_or_init(|| std::env::var("UMEM_LAZY_UNBIND_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(1000)))
 }
 
+/// Bumps any buried chunk waiting on reader serial `from` to `to`.
+fn defer_graveyard(graveyard: &mut [Dead], from: u64, to: u64) {
+    for d in graveyard {
+        if d.reader_after == from {
+            d.reader_after = to;
+        }
+    }
+}
+
 /// Drops the stale entries (`State::stale`) inside `[s, e)` (a bind replaces them: the pair of an unview
 /// and this bind costs one VA operation), keeping the parts outside (made again now, unsampled).
 fn drop_stale(st: &mut State, s: usize, e: usize) {
@@ -312,6 +321,14 @@ impl Memory {
     /// at each serial step). A chunk dying now keeps its memory until the timeline passed it.
     pub fn reader_reserve(&self, value: u64) {
         self.order().reader_reserved.fetch_max(value, Ordering::AcqRel);
+    }
+
+    /// Defers buried chunks waiting on reader serial `from` to `to` (when a setup-only
+    /// submission takes `from` while recorded command lists remain unsubmitted).
+    pub fn defer_reader_buried(&self, from: u64, to: u64) {
+        self.reader_reserve(to);
+        let mut st = crate::lockwait::lock(&self.state).unwrap();
+        defer_graveyard(&mut st.graveyard, from, to);
     }
 
     /// What a submission that touches title memory waits for (stage ALL_COMMANDS): umem's bind
@@ -630,5 +647,25 @@ mod tests {
         merge_adjacent(&mut v);
         let got: Vec<_> = v.iter().map(|x| (x.resource_offset, x.size, x.memory.as_raw(), x.memory_offset)).collect();
         assert_eq!(got, vec![(0x00, 0x30, 1, 0x100), (0x30, 0x10, 1, 0x200), (0x40, 0x10, 2, 0x210), (0x50, 0x30, 0, 0), (0x90, 0x10, 0, 0)]);
+    }
+
+    #[test]
+    fn defers_only_matching_reader_serial_in_graveyard() {
+        #[cfg(unix)]
+        let backing = crate::os::Backing::from_fd(-1);
+        #[cfg(windows)]
+        let backing = crate::os::Backing { section: 0, host_ptr: 0, size: 0, reserved: false };
+        let dead = |reader_after| Dead {
+            after: 1,
+            reader_after,
+            backing,
+            buffer: vk::Buffer::null(),
+            memory: vk::DeviceMemory::null(),
+        };
+        let mut graveyard = vec![dead(9), dead(10), dead(10), dead(12)];
+        defer_graveyard(&mut graveyard, 10, 11);
+        defer_graveyard(&mut graveyard, 11, 12);
+        let got: Vec<u64> = graveyard.iter().map(|d| d.reader_after).collect();
+        assert_eq!(got, vec![9, 12, 12, 12]);
     }
 }

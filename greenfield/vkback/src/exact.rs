@@ -170,6 +170,16 @@ impl Homes {
         }
     }
 
+    /// Defers homes waiting on serial `from` to `to` (when a setup-only submission takes `from`
+    /// while recorded command lists remain unsubmitted).
+    pub(crate) fn defer_serial(&mut self, from: u64, to: u64) {
+        for l in &mut self.later {
+            if l.0 == from {
+                l.0 = to;
+            }
+        }
+    }
+
     pub(crate) fn is_empty(&self) -> bool {
         self.slots.is_empty()
     }
@@ -423,5 +433,24 @@ mod tests {
         assert_eq!(h.attach(1, key(0x2, 0), 1), None);
         assert_eq!(h.attach(1, key(0x2, MOST + 1), 1), None);
         assert!(h.is_empty());
+    }
+
+    #[test]
+    fn deferred_home_stays_busy_until_post_list_serial_retires() {
+        let mut h = Homes::default();
+        let a = h.attach(1, key(0x2, MOST), 1).unwrap();
+        let _ = h.attach(2, key(0x6, MOST), 1).unwrap();
+        let _ = h.attach(3, key(0xa, MOST), 1).unwrap();
+        let _ = h.attach(4, key(0xe, MOST - 1024), 1).unwrap();
+        // Detach slot 1 at serial 10, then simulate two setup-only flushes before list submission.
+        h.detach(1, 10);
+        h.defer_serial(10, 11);
+        h.retire(10);
+        assert_eq!(h.attach(5, key(0x16, MOST), 11), None);
+        h.defer_serial(11, 12);
+        h.retire(11);
+        assert_eq!(h.attach(5, key(0x16, MOST), 12), None);
+        h.retire(12);
+        assert_eq!(h.attach(5, key(0x16, MOST), 12), Some(a));
     }
 }

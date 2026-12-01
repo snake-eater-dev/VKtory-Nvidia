@@ -495,6 +495,9 @@ struct PagePool {
     chunk: u64,
     window: usize,
     max: u64,
+    /// Serializes `pool_window` (`missing -> pool_view -> mark`) so concurrent DirectStorage
+    /// workers never race to unmap an active window view under another worker's `memcpy`.
+    window_lock: Mutex<()>,
     /// Free ranges of offsets: start -> bytes.
     free: Mutex<BTreeMap<u64, u64>>,
     allocated: AtomicU64,
@@ -549,6 +552,7 @@ fn create_pool(c: &Client) -> Option<PagePool> {
         window,
         // The limit every run set (`VICTORY_UMEM_POOL_MAX_MB`, removed).
         max: 16384 * MIB,
+        window_lock: Mutex::new(()),
         free: Mutex::new(BTreeMap::from([(0, POOL_SPACE)])),
         allocated: AtomicU64::new(0),
         allocations: AtomicU64::new(0),
@@ -629,7 +633,9 @@ pub(crate) fn pool_alloc(bytes: usize) -> Option<u64> {
 pub(crate) fn pool_free(start: u64, bytes: usize) {
     let (Some(p), Some(Some(c))) = (POOL.get().and_then(Option::as_ref), CLIENT.get()) else { return };
     let len = (bytes as u64).div_ceil(p.chunk) * p.chunk;
+    let wg = p.window_lock.lock().unwrap_or_else(|e| e.into_inner());
     let r = call(c, OP_POOL_RELEASE, &[p.id, start, len]);
+    drop(wg);
     if r.ret != 0 {
         POOL_ERRORS.fetch_add(1, Ordering::Relaxed);
         tracing::warn!(ret = r.ret, error = %last_error(c), "umem: pool release failed (the offsets stay taken)");
@@ -715,6 +721,10 @@ pub(crate) fn pool_window(offset: u64, len: usize, missing: impl Fn(u64) -> bool
     const PAGE: u64 = 64 << 10;
     let p = POOL.get().and_then(Option::as_ref)?;
     let (first, end) = (offset / PAGE, (offset + len as u64).div_ceil(PAGE));
+    if (first..end).all(|q| !missing(q)) {
+        return Some(p.window + offset as usize);
+    }
+    let _guard = p.window_lock.lock().unwrap_or_else(|e| e.into_inner());
     let mut page = first;
     while page < end {
         if !missing(page) {

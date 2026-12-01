@@ -376,6 +376,7 @@ pub struct Memory {
     fdx: ash::khr::external_memory_fd::Device,
     #[cfg(windows)]
     _emh: ash::ext::external_memory_host::Device,
+    device_fault: Option<ash::ext::device_fault::Device>,
     queue_family: u32,
     has_budget: bool,
     capture_replay: bool,
@@ -526,6 +527,7 @@ impl Memory {
             }
             let feats = vk::PhysicalDeviceFeatures::default()
                 .sparse_binding(sparse_ok).sparse_residency_buffer(sparse_ok);
+            let mut has_device_fault = false;
             let device = if cfg.full_features {
                 let mut g11 = vk::PhysicalDeviceVulkan11Features::default();
                 let mut g12 = vk::PhysicalDeviceVulkan12Features::default();
@@ -542,6 +544,7 @@ impl Memory {
                 let mut depth_clip = vk::PhysicalDeviceDepthClipEnableFeaturesEXT::default();
                 let mut border = vk::PhysicalDeviceCustomBorderColorFeaturesEXT::default();
                 let mut pageable = vk::PhysicalDevicePageableDeviceLocalMemoryFeaturesEXT::default();
+                let mut fault_f = vk::PhysicalDeviceFaultFeaturesEXT::default();
                 let mut exts = exts.clone();
                 let mut g2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut g11).push_next(&mut g12).push_next(&mut g13);
                 if has(ash::ext::mesh_shader::NAME) { exts.push(ash::ext::mesh_shader::NAME.as_ptr()); g2 = g2.push_next(&mut mesh); }
@@ -576,6 +579,17 @@ impl Memory {
                     exts.push(ash::ext::pageable_device_local_memory::NAME.as_ptr());
                     g2 = g2.push_next(&mut pageable);
                 }
+                // Fault info on VK_ERROR_DEVICE_LOST (GPU virtual address, fault type, vendor fault codes).
+                if has(ash::ext::device_fault::NAME) {
+                    let mut probe = vk::PhysicalDeviceFaultFeaturesEXT::default();
+                    let mut probe2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut probe);
+                    instance.get_physical_device_features2(pdev, &mut probe2);
+                    if probe.device_fault == vk::TRUE {
+                        exts.push(ash::ext::device_fault::NAME.as_ptr());
+                        g2 = g2.push_next(&mut fault_f);
+                        has_device_fault = true;
+                    }
+                }
                 // Device memory by owner (UMEM_MEMREPORT=1, diagnostics; memreport.rs): full_features devices only.
                 let report = memreport::enabled() && has(ash::ext::device_memory_report::NAME) && {
                     let mut f = vk::PhysicalDeviceDeviceMemoryReportFeaturesEXT::default();
@@ -600,6 +614,7 @@ impl Memory {
             let fdx = ash::khr::external_memory_fd::Device::new(&instance, &device);
             #[cfg(windows)]
             let emh = ash::ext::external_memory_host::Device::new(&instance, &device);
+            let device_fault = has_device_fault.then(|| ash::ext::device_fault::Device::new(&instance, &device));
 
             if !sparse_ok || (use_capture_replay && !capture_replay) {
                 return Err(Error::Setup("umem needs sparse binding + sparse residency".into()));
@@ -688,6 +703,7 @@ impl Memory {
                 cfg, _entry: entry, instance, pdev, device,
                 #[cfg(unix)] fdx,
                 #[cfg(windows)] _emh: emh,
+                device_fault,
                 queue_family: qf, has_budget, capture_replay, use_capture_replay, vendor_id, subgroup_range,
                 sparse_align, vram_device_heap, sparse_queue, order, device_bias: 0.into(),
                 types, heaps, max_bo, lookup: Lookup::new(), state: Mutex::new(State::new()), idle: Condvar::new(),
@@ -749,6 +765,72 @@ impl Memory {
     pub fn has_maintenance5(&self) -> bool {
         self.cfg.full_features && unsafe { self.instance.enumerate_device_extension_properties(self.pdev) }
             .is_ok_and(|v| v.iter().any(|e| e.extension_name_as_c_str() == Ok(ash::khr::maintenance5::NAME)))
+    }
+    /// VK_EXT_device_fault enabled on the device (full_features, offered, and supported).
+    pub fn has_device_fault(&self) -> bool {
+        self.device_fault.is_some()
+    }
+    /// Queries `VK_EXT_device_fault` info on `VK_ERROR_DEVICE_LOST`.
+    /// Must only be called after the device is lost (VUID-vkGetDeviceFaultInfoEXT-device-07337).
+    pub fn device_fault_report(&self) -> Option<String> {
+        let df = self.device_fault.as_ref()?;
+        let mut counts = vk::DeviceFaultCountsEXT::default();
+        let r = unsafe { (df.fp().get_device_fault_info_ext)(self.device.handle(), &mut counts, std::ptr::null_mut()) };
+        if r != vk::Result::SUCCESS && r != vk::Result::INCOMPLETE {
+            return Some(format!("vkGetDeviceFaultInfoEXT counts failed: {r:?}"));
+        }
+        // Skip vendor binary blobs; textual description, addresses, and vendor codes fit in vk.log.
+        counts.vendor_binary_size = 0;
+        let mut addrs = vec![vk::DeviceFaultAddressInfoEXT::default(); counts.address_info_count as usize];
+        let mut vendors = vec![vk::DeviceFaultVendorInfoEXT::default(); counts.vendor_info_count as usize];
+        let mut info = vk::DeviceFaultInfoEXT::default();
+        if !addrs.is_empty() {
+            info.p_address_infos = addrs.as_mut_ptr();
+        }
+        if !vendors.is_empty() {
+            info.p_vendor_infos = vendors.as_mut_ptr();
+        }
+        let r = unsafe { (df.fp().get_device_fault_info_ext)(self.device.handle(), &mut counts, &mut info) };
+        if r != vk::Result::SUCCESS && r != vk::Result::INCOMPLETE {
+            return Some(format!("vkGetDeviceFaultInfoEXT info failed: {r:?}"));
+        }
+        addrs.truncate(counts.address_info_count as usize);
+        vendors.truncate(counts.vendor_info_count as usize);
+        let desc = info
+            .description_as_c_str()
+            .map_or_else(|_| String::from("?"), |s| s.to_string_lossy().into_owned());
+        let mut parts = vec![format!("desc={desc:?}")];
+        let bias = self.device_bias();
+        if bias != 0 { parts.push(format!("title_win={bias:#x}..{:#x}", bias + WIN_SIZE)); }
+        for a in &addrs {
+            let va = a.reported_address;
+            let prec = a.address_precision;
+            let title_note = if bias != 0 && va >= bias && va < bias + WIN_SIZE {
+                let ta = va - bias;
+                match self.lookup.get(ta) {
+                    Some(d) => format!(
+                        " (title={ta:#x} mapped=true materialized={} range={:#x}+{:#x})",
+                        d.memory != 0,
+                        d.start,
+                        d.len
+                    ),
+                    None => format!(" (title={ta:#x} mapped=false materialized=false)"),
+                }
+            } else {
+                String::new()
+            };
+            parts.push(format!("addr[{:?} va={va:#x} prec={prec:#x}{title_note}]", a.address_type));
+        }
+        for v in &vendors {
+            let vdesc = v
+                .description_as_c_str()
+                .map_or_else(|_| String::new(), |s| s.to_string_lossy().into_owned());
+            parts.push(format!(
+                "vendor[code={:#x} data={:#x} desc={vdesc:?}]",
+                v.vendor_fault_code, v.vendor_fault_data
+            ));
+        }
+        Some(parts.join(" | "))
     }
     pub fn physical_device(&self) -> vk::PhysicalDevice { self.pdev }
     pub fn memory_type(&self, k: Kind) -> Option<u32> { self.types[k.index()] }

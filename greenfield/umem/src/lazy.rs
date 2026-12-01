@@ -475,4 +475,57 @@ mod tests {
         assert_eq!(m.budget(Kind::Vram).held, 0);
         assert_ne!(unsafe { VirtualFree(base as *mut std::ffi::c_void, 0, MEM_RELEASE) }, 0, "coalesced placeholder released cleanly");
     }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_placeholder_split_and_coalesce_overlapping_views() {
+        use crate::{Config, KIB, Kind, Memory, MIB};
+        use windows_sys::Win32::System::Memory::{MEM_RELEASE, VirtualFree};
+        const MEM_COALESCE_PLACEHOLDERS: u32 = 0x0000_0001;
+
+        let mut cfg = Config::default();
+        cfg.full_features = true;
+        let m = Memory::new(cfg).expect("umem::Memory::new with full_features");
+        if m.is_nvidia() {
+            assert!(m.has_device_fault(), "RTX GPU should enable VK_EXT_device_fault");
+        }
+
+        let len = 2 * MIB;
+        let base = crate::reserve(None, len).expect("reserve 2 MiB placeholder");
+        m.host_range(base, len);
+        let pool = m.create_pool(Kind::GttCached, 4 * MIB, 4 * MIB).expect("create_pool");
+
+        // 1. Right overhang (reproduces 20261201-110525): 64 KiB mapped at +0, then 128 KiB overlapping at +0.
+        m.pool_view(pool, 0, 64 * KIB, base).expect("map [0, 64K)");
+        unsafe { (base as *mut u32).write_volatile(0x1122_3344) };
+        m.pool_view(pool, 0, 128 * KIB, base).expect("remap [0, 128K) over right boundary placeholder");
+        unsafe {
+            assert_eq!((base as *const u32).read_volatile(), 0x1122_3344);
+            ((base + (64 * KIB) as usize) as *mut u32).write_volatile(0xDEAD_C0DE);
+            assert_eq!(((base + (64 * KIB) as usize) as *const u32).read_volatile(), 0xDEAD_C0DE);
+        }
+
+        // 2. Left overhang: 64 KiB mapped at +256K, then 128 KiB mapped at +192K..+320K.
+        let a256 = base + (256 * KIB) as usize;
+        let a192 = base + (192 * KIB) as usize;
+        m.pool_view(pool, 256 * KIB, 64 * KIB, a256).expect("map [256K, 320K)");
+        unsafe { (a256 as *mut u32).write_volatile(0x5566_7788) };
+        m.pool_view(pool, 192 * KIB, 128 * KIB, a192).expect("remap [192K, 320K) over left boundary placeholder");
+        unsafe { assert_eq!((a256 as *const u32).read_volatile(), 0x5566_7788) };
+
+        // 3. Both-ends overhang: 64 KiB mapped at +512K, then 192 KiB mapped at +448K..+640K.
+        let a512 = base + (512 * KIB) as usize;
+        let a448 = base + (448 * KIB) as usize;
+        m.pool_view(pool, 512 * KIB, 64 * KIB, a512).expect("map [512K, 576K)");
+        unsafe { (a512 as *mut u32).write_volatile(0x99AA_BBCC) };
+        m.pool_view(pool, 448 * KIB, 192 * KIB, a448).expect("remap [448K, 640K) over both boundary placeholders");
+        unsafe { assert_eq!((a512 as *const u32).read_volatile(), 0x99AA_BBCC) };
+
+        m.unview(base, len).expect("unview [0, 2M)");
+        m.destroy_pool(pool).expect("destroy_pool");
+        unsafe {
+            VirtualFree(base as *mut std::ffi::c_void, len as usize, MEM_RELEASE | MEM_COALESCE_PLACEHOLDERS);
+            assert_ne!(VirtualFree(base as *mut std::ffi::c_void, 0, MEM_RELEASE), 0, "coalesced 2 MiB placeholder released");
+        }
+    }
 }

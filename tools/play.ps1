@@ -12,6 +12,11 @@ param(
     [int]$RunSecs = 0,
     [ValidateSet("", "series-x", "series-s")]
     [string]$Console = "",
+    [ValidateSet("", "trap", "zero")]
+    [string]$Unimplemented = "",
+    [switch]$Strict,
+    [string[]]$TitleArgs = @(),
+    [switch]$NoLocalConfig,
     [switch]$NoStoreWarm,
     [switch]$NoAutoPress
 )
@@ -21,7 +26,7 @@ $env:Path = [System.Environment]::GetEnvironmentVariable("Path", "Machine") + ";
 
 $Root = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
 $LocalConf = Join-Path $Root "vktory.local.ps1"
-if (Test-Path $LocalConf) { . $LocalConf }
+if (-not $NoLocalConfig -and (Test-Path $LocalConf)) { . $LocalConf }
 
 $DataDir = if ($env:VKTORY_DATA) { $env:VKTORY_DATA } else { Join-Path $env:LOCALAPPDATA "victory" }
 if (-not $BinDir) { $BinDir = if ($env:VKTORY_BIN) { $env:VKTORY_BIN } else { Join-Path $DataDir "bin" } }
@@ -80,10 +85,10 @@ if (-not $env:VICTORY_HOST_GPU) { $env:VICTORY_HOST_GPU = "nvidia" }
 $env:VKB_LIVE_DIR  = Join-Path $RunDir "vk"
 $env:VKB_LIVE_LOG  = Join-Path $RunDir "vk.log"
 $env:VKB_LIVE_SHOT = Join-Path $RunDir "shot"
-$env:VKB_STATS     = "1"
+if (-not $env:VKB_STATS) { $env:VKB_STATS = "1" }
 
 $KeysFile = Join-Path $RunDir "keys.txt"
-if ($NoAutoPress -and $env:AUTOPRESS -ne "0") {
+if (-not $NoAutoPress -and $env:AUTOPRESS -ne "0") {
     Set-Content -Path $KeysFile -Value "" -Encoding ASCII
     $env:VICTORY_KEYS_FILE = $KeysFile
 }
@@ -95,6 +100,19 @@ if ($Console -and $Console -notin @("series-x", "series-s")) {
 
 $VictoryArgs = @("run", "`"$TitleExe`"", "--execute")
 if ($Console) { $VictoryArgs += @("--console", $Console) }
+if ($Unimplemented) { $VictoryArgs += @("--unimplemented", $Unimplemented) }
+if ($Strict) { $VictoryArgs += "--strict" }
+$CleanTitleArgs = @($TitleArgs | Where-Object { $_ -ne $null -and $_ -ne "" })
+if ($CleanTitleArgs.Count -gt 0) {
+    $VictoryArgs += "--"
+    foreach ($a in $CleanTitleArgs) {
+        if ($a -match '[\s"]') {
+            $VictoryArgs += "`"$($a -replace '"', '\"')`""
+        } else {
+            $VictoryArgs += $a
+        }
+    }
+}
 
 $LogPath = Join-Path $RunDir "log.txt"
 Write-Host "Run folder: $RunDir"
@@ -106,7 +124,7 @@ $Proc = Start-Process -FilePath $VictoryExe `
     -PassThru
 
 $AutoJob = $null
-if ($NoAutoPress -and $env:AUTOPRESS -ne "0") {
+if (-not $NoAutoPress -and $env:AUTOPRESS -ne "0") {
     $AutoJob = Start-Job -ArgumentList $KeysFile, $LogPath, $Proc.Id -ScriptBlock {
         param($kfile, $lfile, $procId)
         Start-Sleep -Seconds 5

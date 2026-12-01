@@ -261,6 +261,16 @@ pub struct ListStatus {
     pub issues: BTreeMap<String, u64>,
 }
 
+/// Compact record of one draw or dispatch, kept in a fixed-size ring for `DEVICE LOST` reports.
+#[derive(Clone, Copy, Default)]
+struct RecentOp {
+    serial: u64,
+    kind: &'static str,
+    pipeline: u64,
+    args: [u32; 3],
+    targets: u8,
+}
+
 pub struct VulkanBackend {
     /// What the list being recorded owns (listrec.rs), reset at every `begin_list`.
     rec: listrec::ListRec,
@@ -659,6 +669,9 @@ pub struct VulkanBackend {
     /// that needs the float bits back (the c5/c5b losses were a build confound, correctness.md).
     pub clear_convert: bool,
     pub sync_stats: SyncStats,
+    /// Fixed-size ring of recent draws/dispatches (zero heap alloc on the hot path).
+    recent_ops: [RecentOp; 32],
+    recent_ops_next: usize,
 }
 
 /// Counters of the precise sync mode.
@@ -962,6 +975,8 @@ impl VulkanBackend {
                 prof_indirect: vec![],
                 clear_convert: crate::envc!("VKB_CLEAR_CONVERT").map_or(true, |v| v != "0"),
                 sync_stats: SyncStats::default(),
+                recent_ops: [RecentOp::default(); 32],
+                recent_ops_next: 0,
             };
             be.mk_pool = be.d.dev.create_query_pool(&vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::TIMESTAMP).query_count(MK_CAP), None).map_err(|e| format!("timestamp pool: {e}"))?;
             let mp = be.mk_pool;
@@ -1820,6 +1835,51 @@ impl VulkanBackend {
             }
             None => "unknown".into(),
         }
+    }
+
+    fn record_recent_op(&mut self, kind: &'static str, pipeline: u64, args: [u32; 3], targets: u8) {
+        let len = self.recent_ops.len();
+        self.recent_ops[self.recent_ops_next % len] = RecentOp {
+            serial: self.serial + 1,
+            kind,
+            pipeline,
+            args,
+            targets,
+        };
+        self.recent_ops_next = self.recent_ops_next.wrapping_add(1);
+    }
+
+    /// Queries `VK_EXT_device_fault` info on `VK_ERROR_DEVICE_LOST`.
+    pub fn device_fault_report(&self) -> Option<String> {
+        self.d.keep.as_ref().and_then(|m| m.device_fault_report())
+    }
+
+    /// Formats up to the last 32 recorded draws/dispatches in chronological order.
+    pub fn recent_ops_report(&self) -> String {
+        let cap = self.recent_ops.len();
+        let start = self.recent_ops_next.saturating_sub(cap);
+        let mut lines = Vec::new();
+        for idx in start..self.recent_ops_next {
+            let op = self.recent_ops[idx % cap];
+            if op.kind.is_empty() {
+                continue;
+            }
+            let shaders = self.pipelines.get(&op.pipeline).map_or_else(
+                || String::from("?"),
+                |p| {
+                    p.shaders
+                        .iter()
+                        .map(|(s, i)| format!("{s}:{}", self.cfg.shaders.get(*i as usize).map_or("?", |x| x.1.as_str())))
+                        .collect::<Vec<_>>()
+                        .join(",")
+                },
+            );
+            lines.push(format!(
+                "  serial={} {} pipeline={:#x} args={:?} targets={} shaders=[{}]",
+                op.serial, op.kind, op.pipeline, op.args, op.targets, shaders
+            ));
+        }
+        lines.join("\n")
     }
 
     /// The resource a target handle resolved to, its image size and format (live trace).
@@ -2696,6 +2756,14 @@ impl VulkanBackend {
 
     fn draw_call_inner(&mut self, call: DrawCall) {
         let call_kind_mesh = matches!(call, DrawCall::Mesh { .. } | DrawCall::Indirect { kind: IndirectKind::DispatchMesh, .. });
+        let (op_kind, op_args) = match &call {
+            DrawCall::Draw { vertex_count, instance_count, start_vertex, .. } => ("draw", [*vertex_count, *instance_count, *start_vertex]),
+            DrawCall::Indexed { index_count, instance_count, start_index, .. } => ("draw_indexed", [*index_count, *instance_count, *start_index]),
+            DrawCall::Mesh { x, y, z } => ("draw_mesh", [*x, *y, *z]),
+            DrawCall::Indirect { kind: IndirectKind::Draw, .. } => ("draw_indirect", [0, 0, 0]),
+            DrawCall::Indirect { kind: IndirectKind::DrawIndexed, .. } => ("draw_indexed_indirect", [0, 0, 0]),
+            DrawCall::Indirect { .. } => ("draw_mesh_indirect", [0, 0, 0]),
+        };
         let Some(cb) = self.cb else { return };
         let id = self.rec.cur_pipeline;
         if self.skip_listed(id) {
@@ -2963,6 +3031,8 @@ impl VulkanBackend {
         self.dirty = true;
         self.draws += 1;
         let (p, t) = (self.rec.cur_pipeline, self.touched.len());
+        let target_count = self.rec.targets.len().min(u8::MAX as usize) as u8;
+        self.record_recent_op(op_kind, p, op_args, target_count);
         self.prev_pipe = p;
         self.sync_op(|| format!("draw pipeline {p:#x} targets {t}"));
         // Live: only in the trace frame's per-op mode, where the draw has run by now (`sync_op`).
@@ -3030,6 +3100,11 @@ impl VulkanBackend {
         self.dirty = true;
         self.dispatches += 1;
         let p = self.rec.cur_pipeline;
+        let (op_kind, op_args) = match direct {
+            Some((x, y, z)) => ("dispatch", [x, y, z]),
+            None => ("dispatch_indirect", [0, 0, 0]),
+        };
+        self.record_recent_op(op_kind, p, op_args, 0);
         self.prev_pipe = p;
         self.sync_op(|| format!("dispatch pipeline {p:#x} {direct:?}"));
     }
@@ -3057,6 +3132,11 @@ impl VulkanBackend {
                     if let Err(e) = probe {
                         eprintln!("[op LATE FAULT] {label}: {e}");
                         eprintln!("[culprit] pipeline {:#x}", self.prev_pipe);
+                        if e == vk::Result::ERROR_DEVICE_LOST {
+                            if let Some(fault) = self.device_fault_report() {
+                                eprintln!("[device_fault] {fault}");
+                            }
+                        }
                         self.lost = true;
                         self.cb = None;
                         return;
@@ -3092,6 +3172,11 @@ impl VulkanBackend {
                 Err(e) => {
                     eprintln!("[op FAILED] {label}: {e} after {:.1} ms", t0.elapsed().as_secs_f64() * 1e3);
                     eprintln!("[culprit] pipeline {:#x}", self.prev_pipe);
+                    if e == vk::Result::ERROR_DEVICE_LOST {
+                        if let Some(fault) = self.device_fault_report() {
+                            eprintln!("[device_fault] {fault}");
+                        }
+                    }
                     self.lost = true;
                     self.cb = None;
                 }
@@ -4094,6 +4179,11 @@ impl Backend for VulkanBackend {
         };
         if let Err(e) = r {
             eprintln!("[submit] FAILED for lists {:x?}: {e}", lists);
+            if e == vk::Result::ERROR_DEVICE_LOST {
+                if let Some(fault) = self.device_fault_report() {
+                    eprintln!("[device_fault] {fault}");
+                }
+            }
             self.note("submit failed (device lost?)", || format!("{lists:x?}: {e}"));
             self.lost = true;
             // The timeline never reaches a serial that was not submitted: queue signals take the

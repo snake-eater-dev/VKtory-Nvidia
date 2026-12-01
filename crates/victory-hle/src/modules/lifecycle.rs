@@ -96,6 +96,13 @@ pub extern "system" fn UnregisterAppConstrainedChangeNotification(registration: 
 /// The window procedure a title window had before ours.
 const TITLE_PROC: PCWSTR = w!("victory.wndproc");
 
+/// Stops Windows DWM from replacing a stalled UI window with a frozen ghost snapshot while
+/// VKtory compiles shaders behind the scene.
+fn disable_ghosting() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| unsafe { wm::DisableProcessWindowsGhosting() });
+}
+
 pub extern "system" fn CreateWindowExW(
     ex_style: u32,
     class: PCWSTR,
@@ -119,6 +126,7 @@ pub extern "system" fn CreateWindowExW(
     };
     hook(hwnd);
     if parent.is_null() && !hwnd.is_null() {
+        disable_ghosting();
         victory_gpu::title_window_made(hwnd as usize);
     }
     if fitted {
@@ -151,6 +159,7 @@ pub extern "system" fn CreateWindowExA(
     };
     hook(hwnd);
     if parent.is_null() && !hwnd.is_null() {
+        disable_ghosting();
         victory_gpu::title_window_made(hwnd as usize);
     }
     if fitted {

@@ -152,6 +152,10 @@ pub struct Hold {
     /// Stalls (waits between two presents), draws given up, presents showing the line, time
     /// waited, the longest stall (since the start).
     pub stats: (u64, u64, u64, Duration, Duration),
+    /// Look-ahead pipelines whose shaders/rect stage are still translating (`prewarm_pipelines`).
+    prewarm: Vec<u64>,
+    /// Pipelines already queued/inspected for look-ahead prewarm since the last present.
+    prewarm_seen: FxSet<u64>,
 }
 
 impl Hold {
@@ -167,6 +171,7 @@ impl Hold {
     /// The title released object `id`.
     pub(crate) fn gone(&mut self, id: u64) {
         self.stuck.remove(&id);
+        self.prewarm_seen.remove(&id);
     }
 }
 
@@ -245,6 +250,70 @@ impl VulkanBackend {
         }
     }
 
+    /// Whether pipeline `id` is eligible for non-blocking look-ahead compilation.
+    fn can_prewarm(&self, id: u64) -> bool {
+        self.pipelines.contains_key(&id)
+            && !self.built.contains_key(&id)
+            && !self.pipe_failed.contains_key(&id)
+            && !self.making.contains_key(&id)
+            && !self.hold.is_stuck(id)
+    }
+
+    /// Kicks off non-blocking shader translation and pipeline compilation for all unbuilt
+    /// pipelines in a batch before executing draws sequentially (`live::Live::prewarm_lists`).
+    pub fn prewarm_pipelines(&mut self, ids: &[u64]) {
+        if !self.live || ids.is_empty() {
+            return;
+        }
+        for &id in ids {
+            if !self.can_prewarm(id) || !self.hold.prewarm_seen.insert(id) {
+                continue;
+            }
+            self.workers_busy(true);
+            self.hold_want(id);
+            if let Err(NotMade::Being(b)) = self.build_pipeline_inner(id, false) {
+                if b != Being::Stuck {
+                    self.hold.prewarm.push(id);
+                }
+            }
+        }
+    }
+
+    /// Moves look-ahead pipelines whose shader translations finished onto idle pipeline workers.
+    pub(crate) fn pump_prewarm(&mut self) {
+        if !self.live || self.hold.prewarm.is_empty() {
+            return;
+        }
+        let pending = std::mem::take(&mut self.hold.prewarm);
+        let mut still = Vec::new();
+        for id in pending {
+            if !self.can_prewarm(id) {
+                continue;
+            }
+            if let Err(NotMade::Being(b)) = self.build_pipeline_inner(id, false) {
+                if b != Being::Stuck {
+                    still.push(id);
+                }
+            }
+        }
+        self.hold.prewarm.extend(still);
+    }
+
+    /// Saves the Vulkan pipeline cache in the background at most once every 30 s when new
+    /// pipelines have been built.
+    pub(crate) fn maybe_save_pcache(&mut self) {
+        let n = self.built.len() + self.sstore.made as usize;
+        if n > self.pcache_saved.1 && self.pcache_saved.0.elapsed().as_secs() >= 30 {
+            self.pcache_saved = (Instant::now(), n);
+            if let Some(path) = self.pcache_path.clone().filter(|_| self.pcache_off.is_none()) {
+                let (dev, cache) = (self.d.dev.clone(), self.pcache);
+                let _ = std::thread::Builder::new().name("vkback-pcache".into()).spawn(move || {
+                    let _ = pipejob::save_cache(&dev, cache, &path);
+                });
+            }
+        }
+    }
+
     /// The renderer is waiting for pipelines (any wait: a draw's, an inline make): every worker
     /// works; the line goes on screen once the stall is long enough, again every [`OVERLAY_EVERY`].
     pub(crate) fn overlay_tick(&mut self) {
@@ -254,6 +323,7 @@ impl VulkanBackend {
         let now = Instant::now();
         let began = *self.hold.stall_began.get_or_insert(now);
         self.workers_busy(true);
+        self.maybe_save_pcache();
         if !self.hold.on || (now - began < OVERLAY_AFTER && !self.lingering(now)) || self.hold.last_line.is_some_and(|t| now - t < OVERLAY_EVERY) {
             return;
         }
@@ -308,6 +378,8 @@ impl VulkanBackend {
         if self.wait_stuck() {
             return false;
         }
+        self.collect_made(Duration::ZERO);
+        self.pump_prewarm();
         self.overlay_tick();
         let t0 = crate::tick::Tick::now();
         crate::xlate::wait(Duration::from_millis(5));
@@ -343,6 +415,7 @@ impl VulkanBackend {
     pub(crate) fn wait_made(&mut self, id: u64) -> Result<(), NotMade> {
         loop {
             self.collect_made(Duration::ZERO);
+            self.pump_prewarm();
             if self.built.contains_key(&id) {
                 return Ok(());
             }
@@ -391,6 +464,8 @@ impl VulkanBackend {
             self.hold.line_until = None;
         }
         self.hold.batch.clear();
+        self.hold.prewarm.clear();
+        self.hold.prewarm_seen.clear();
         self.hold.last_line = None;
         self.frame_no += 1;
         if self.live {
@@ -407,16 +482,7 @@ impl VulkanBackend {
             self.workers_busy(store_busy);
             self.pf("warm: step (starting listed pipelines)", t0);
         }
-        let n = self.built.len() + self.sstore.made as usize;
-        if n > self.pcache_saved.1 && self.pcache_saved.0.elapsed().as_secs() >= 30 {
-            self.pcache_saved = (Instant::now(), n);
-            if let Some(path) = self.pcache_path.clone().filter(|_| self.pcache_off.is_none()) {
-                let (dev, cache) = (self.d.dev.clone(), self.pcache);
-                let _ = std::thread::Builder::new().name("vkback-pcache".into()).spawn(move || {
-                    let _ = pipejob::save_cache(&dev, cache, &path);
-                });
-            }
-        }
+        self.maybe_save_pcache();
         dropped == 0
     }
 }
@@ -468,5 +534,18 @@ mod tests {
         assert_eq!(e.to_string(), "vertex 00aa: translate-dir: no");
         assert_eq!(NotMade::from("pipeline object unknown").to_string(), "pipeline object unknown");
         assert_eq!(NotMade::Being(Being::Translating).to_string(), "being made (shaders translating in the background)");
+    }
+
+    #[test]
+    fn hold_gone_clears_prewarm_seen_and_stuck() {
+        let mut h = Hold::new();
+        h.stuck.insert(42, Instant::now());
+        h.prewarm_seen.insert(42);
+        h.prewarm_seen.insert(99);
+        assert!(h.is_stuck(42));
+        h.gone(42);
+        assert!(!h.is_stuck(42));
+        assert!(!h.prewarm_seen.contains(&42));
+        assert!(h.prewarm_seen.contains(&99));
     }
 }

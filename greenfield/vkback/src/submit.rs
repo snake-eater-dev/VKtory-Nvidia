@@ -6,6 +6,15 @@ use crate::dev::{self, Buf};
 use crate::{lat, VulkanBackend, LAT_QUERIES};
 use ash::vk;
 
+/// Bumps every pending retirement serial equal to `from` up to `to`.
+fn defer_serials<'a>(serials: impl IntoIterator<Item = &'a mut u64>, from: u64, to: u64) {
+    for s in serials {
+        if *s == from {
+            *s = to;
+        }
+    }
+}
+
 /// What the submission thread is handed, in queue order.
 pub(crate) enum Job {
     /// Command buffers, signalling the timeline at the serial (merged with the batches next to them).
@@ -95,6 +104,23 @@ impl VulkanBackend {
         }
     }
 
+    /// When `flush_setup` takes serial `taken` while command lists are recorded and unsubmitted
+    /// (`cb` or `ended`), push list-bound retirements tagged `taken` forward to `taken + 1` so
+    /// `retire()` / `umem::reap()` cannot free resources before `submit()` actually submits them.
+    /// Setup-owned `setup_temps` are pushed AFTER this call and keep `taken`.
+    fn defer_unsubmitted_retirements(&mut self, taken: u64) {
+        if self.cb.is_none() && self.ended.is_empty() {
+            return;
+        }
+        let next = taken + 1;
+        defer_serials(self.retired.iter_mut().map(|r| &mut r.0), taken, next);
+        defer_serials(self.inflight_temps.iter_mut().map(|t| &mut t.0), taken, next);
+        self.exact.defer_serial(taken, next);
+        if let Some(m) = &self.d.keep {
+            m.defer_reader_buried(taken, next);
+        }
+    }
+
     /// Live: submits the setup work now (no wait), ordered on the timeline like a batch. With the
     /// submission thread it goes there, behind what it holds, as `submit`'s batches do (vkd3d-proton
     /// sends every submission through its queue's worker, `d3d12_command_queue_submission_worker_main`):
@@ -107,6 +133,7 @@ impl VulkanBackend {
         let Some((cbs, temps)) = taken else { return };
         if self.submitter.is_some() && self.batch {
             self.bump_serial();
+            self.defer_unsubmitted_retirements(self.serial);
             // A taped fill buffer goes to the recording threads now (as `submit`'s lists).
             let tapes = self.vk.take(&cbs, self.serial, self.timeline);
             self.vk.pending.borrow_mut().extend(tapes);
@@ -128,6 +155,7 @@ impl VulkanBackend {
         self.drain_submits();
         self.pf("wait: setup flush drains the submission thread", t0);
         self.bump_serial();
+        self.defer_unsubmitted_retirements(self.serial);
         // (Never taped here: `take_setup` tapes only with the submission thread.)
         let t0 = crate::tick::Tick::now();
         let r = self.d.submit(&cbs, Some((self.timeline, self.serial)), vk::Fence::null());
@@ -360,5 +388,28 @@ impl VulkanBackend {
                 self.held_failed.set(true);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::defer_serials;
+
+    #[test]
+    fn setup_flush_defers_only_unsubmitted_list_serials() {
+        let mut retired = vec![(9u64, "older"), (10, "list_img")];
+        let mut temps = vec![(9u64, "older_tmp"), (10, "list_tmp")];
+        // First setup flush takes serial 10, then setup-owned temps are pushed at 10.
+        defer_serials(retired.iter_mut().map(|r| &mut r.0), 10, 11);
+        defer_serials(temps.iter_mut().map(|t| &mut t.0), 10, 11);
+        temps.push((10, "setup_10"));
+
+        // Second setup flush takes serial 11, then setup-owned temps are pushed at 11.
+        defer_serials(retired.iter_mut().map(|r| &mut r.0), 11, 12);
+        defer_serials(temps.iter_mut().map(|t| &mut t.0), 11, 12);
+        temps.push((11, "setup_11"));
+
+        assert_eq!(retired, vec![(9, "older"), (12, "list_img")]);
+        assert_eq!(temps, vec![(9, "older_tmp"), (12, "list_tmp"), (10, "setup_10"), (11, "setup_11")]);
     }
 }
