@@ -2473,6 +2473,7 @@ mod parts_tests {
 
     #[test]
     fn fault_again_retries_up_to_limit_for_same_address() {
+        use super::fault::again;
         assert!(again(0x1234_5000, 1));
         assert!(!again(0x1234_5000, 1));
         // A different address resets the streak immediately.
