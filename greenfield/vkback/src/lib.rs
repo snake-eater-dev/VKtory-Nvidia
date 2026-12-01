@@ -719,8 +719,8 @@ impl VulkanBackend {
             let sampler_size = props.sampler_descriptor_size as u64;
             let boff: Vec<u64> = (0..7).map(|i| dbx.get_descriptor_set_layout_binding_offset(l0, i)).collect();
             let size0 = dbx.get_descriptor_set_layout_size(l0);
-            let dbuf0 = d.buffer(size0, vk::BufferUsageFlags::RESOURCE_DESCRIPTOR_BUFFER_EXT | vk::BufferUsageFlags::TRANSFER_DST, false)?;
-            let dbuf1 = d.buffer(2048 * sampler_size, vk::BufferUsageFlags::SAMPLER_DESCRIPTOR_BUFFER_EXT | vk::BufferUsageFlags::TRANSFER_DST, false)?;
+            let dbuf0 = d.buffer(size0, vk::BufferUsageFlags::RESOURCE_DESCRIPTOR_BUFFER_EXT | vk::BufferUsageFlags::TRANSFER_DST | vk::BufferUsageFlags::TRANSFER_SRC, false)?;
+            let dbuf1 = d.buffer(2048 * sampler_size, vk::BufferUsageFlags::SAMPLER_DESCRIPTOR_BUFFER_EXT | vk::BufferUsageFlags::TRANSFER_DST | vk::BufferUsageFlags::TRANSFER_SRC, false)?;
             desccheck::set_bases(dbuf0.addr, dbuf1.addr);
             let stage = d.buffer(STAGE_SIZE, vk::BufferUsageFlags::TRANSFER_SRC, true)?;
             let mut tl = vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE).initial_value(0);
@@ -972,7 +972,7 @@ impl VulkanBackend {
             let tp = be.ts_pool;
             be.d.one_shot(|cb| be.d.dev.cmd_reset_query_pool(cb, tp, 0, TS_CAP))?;
             if be.qstats {
-                let flags = vk::QueryPipelineStatisticFlags::CLIPPING_INVOCATIONS | vk::QueryPipelineStatisticFlags::FRAGMENT_SHADER_INVOCATIONS | vk::QueryPipelineStatisticFlags::TASK_SHADER_INVOCATIONS_EXT | vk::QueryPipelineStatisticFlags::MESH_SHADER_INVOCATIONS_EXT;
+                let flags = vk::QueryPipelineStatisticFlags::CLIPPING_INVOCATIONS | vk::QueryPipelineStatisticFlags::FRAGMENT_SHADER_INVOCATIONS | if be.d.mesh_queries { vk::QueryPipelineStatisticFlags::TASK_SHADER_INVOCATIONS_EXT | vk::QueryPipelineStatisticFlags::MESH_SHADER_INVOCATIONS_EXT } else { vk::QueryPipelineStatisticFlags::empty() };
                 be.qpool = be.d.dev.create_query_pool(&vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::PIPELINE_STATISTICS).query_count(1).pipeline_statistics(flags), None).map_err(|e| format!("query pool: {e}"))?;
             }
             be.pcache_path = if crate::envc!("VKB_NO_PIPELINE_CACHE").ok().map(std::ffi::OsStr::new).is_some() { None } else { pipejob::cache_path(&be.d.instance.get_physical_device_properties(be.d.phys)) };
@@ -1000,11 +1000,11 @@ impl VulkanBackend {
     /// t255, the zeroed buffer, and the views over title memory (`flatviews.rs`).
     fn setup_root_buffers(&mut self) -> Result<(), String> {
         self.null_fill()?;
-        let dz = self.d.buffer(16 << 20, vk::BufferUsageFlags::STORAGE_BUFFER, false)?;
+        let dz = self.d.buffer(16 << 20, vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST, false)?;
         self.one_shot_timed(|cb| unsafe { self.vk.cmd_fill_buffer(cb, dz.buf, 0, vk::WHOLE_SIZE, 0) })?;
         self.zero_buf = Some(dz);
         // Device-local: entries are written in command order through the staging copies (a CPU write would race recorded ops).
-        let st = self.d.buffer(SLOT_STRIDES_BYTES, vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST, false)?;
+        let st = self.d.buffer(SLOT_STRIDES_BYTES, vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST | vk::BufferUsageFlags::TRANSFER_SRC, false)?;
         self.one_shot_timed(|cb| unsafe { self.vk.cmd_fill_buffer(cb, st.buf, 0, vk::WHOLE_SIZE, 0) })?;
         let bar = crate::envc!("VKB_ROOT_VRAM").is_ok();
         let scratch = if bar { self.d.buffer_bar(SCRATCH_SLOTS * 32, vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::INDIRECT_BUFFER)? } else { self.d.buffer(SCRATCH_SLOTS * 32, vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::INDIRECT_BUFFER, true)? };
@@ -1065,9 +1065,6 @@ impl VulkanBackend {
     }
 
     /// `binding`: 2 UTB, 3 STB, 4/5 SSBO, 6 UBO. `addr` 0 gives the null descriptor.
-    fn buf_blob(&self, binding: u32, addr: u64, range: u64, format: vk::Format) -> Blob {
-        descjob::buf_blob(&self.dbx, &self.dsz, binding, addr, range, format)
-    }
 
     fn sampler_blob(&self, s: vk::Sampler) -> Blob {
         let mut out = Blob::new(self.sampler_size);
@@ -1704,9 +1701,9 @@ impl VulkanBackend {
             return;
         }
         let made = (|| -> Result<(Buf, Buf, Buf), String> {
-            let u0 = vk::BufferUsageFlags::RESOURCE_DESCRIPTOR_BUFFER_EXT | vk::BufferUsageFlags::TRANSFER_DST;
-            let u1 = vk::BufferUsageFlags::SAMPLER_DESCRIPTOR_BUFFER_EXT | vk::BufferUsageFlags::TRANSFER_DST;
-            let us = vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST;
+            let u0 = vk::BufferUsageFlags::RESOURCE_DESCRIPTOR_BUFFER_EXT | vk::BufferUsageFlags::TRANSFER_DST | vk::BufferUsageFlags::TRANSFER_SRC;
+            let u1 = vk::BufferUsageFlags::SAMPLER_DESCRIPTOR_BUFFER_EXT | vk::BufferUsageFlags::TRANSFER_DST | vk::BufferUsageFlags::TRANSFER_SRC;
+            let us = vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST | vk::BufferUsageFlags::TRANSFER_SRC;
             let st = self.strides.as_ref().ok_or("no stride table")?;
             Ok((self.d.buffer_bar(self.dbuf0.size, u0)?, self.d.buffer_bar(self.dbuf1.size, u1)?, self.d.buffer_bar(st.size, us)?))
         })();
@@ -2737,7 +2734,11 @@ impl VulkanBackend {
         if self.watched(id) {
             self.watch_dump(id, &words);
         }
-        let (mut colors, mut ext) = (vec![], vk::Extent2D { width: 0, height: 0 });
+        // With no target the render area must not clip: D3D11.3 spec 3.5.6.4, "the viewport/scissor identify the
+        // pixel dimensions"; the device's largest framebuffer, as vkd3d-proton (command.c:15282).
+        // The render area is the smallest extent of all targets (VUID-VkRenderingInfo-pNext-06079/-06080, issue #37).
+        let lim = &self.d.limits;
+        let (mut colors, mut ext) = (vec![], vk::Extent2D { width: lim.max_framebuffer_width, height: lim.max_framebuffer_height });
         for t in self.rec.targets.iter().chain(self.rec.depth_target.iter()).map(|t| t.resource).collect::<Vec<_>>() {
             if !self.touched.contains(&t) {
                 self.touched.push(t);
@@ -2750,7 +2751,7 @@ impl VulkanBackend {
             }
             match self.attach_view(&t) {
                 Ok((v, e, l)) => {
-                    ext = e;
+                    ext = vk::Extent2D { width: ext.width.min(e.width), height: ext.height.min(e.height) };
                     att_layers = att_layers.min(l);
                     colors.push(vk::RenderingAttachmentInfo::default().image_view(v).image_layout(vk::ImageLayout::GENERAL).load_op(vk::AttachmentLoadOp::LOAD).store_op(vk::AttachmentStoreOp::STORE));
                 }
@@ -2764,7 +2765,7 @@ impl VulkanBackend {
         if let Some(t) = self.rec.depth_target {
             match self.attach_view(&t) {
                 Ok((v, e, l)) => {
-                    ext = e;
+                    ext = vk::Extent2D { width: ext.width.min(e.width), height: ext.height.min(e.height) };
                     att_layers = att_layers.min(l);
                     depth_att = Some(vk::RenderingAttachmentInfo::default().image_view(v).image_layout(vk::ImageLayout::GENERAL).load_op(vk::AttachmentLoadOp::LOAD).store_op(vk::AttachmentStoreOp::STORE));
                 }
@@ -3806,6 +3807,12 @@ impl Backend for VulkanBackend {
         self.census_copy_dst(dst);
         self.gpu_wrote(dst);
         self.twin_copy_use(dst, src);
+        if dst == src {
+            // D3D12 requires two different resources; a copy onto itself leaves the bytes as they were, so skipping it is the
+            // console's result (Vulkan rejects the overlap, VUID-vkCmdCopyImage-pRegions-00124). Loud: the title broke the rule.
+            self.fail("CopyResource onto itself (skipped: the result is unchanged bytes)", || format!("{dst:#x}"));
+            return;
+        }
         let Some(cb) = self.cb else { return };
         let cb = self.pre_op(cb, "op: copy");
         if let (Some(&(db, dsz)), Some(&(sb, ssz))) = (self.buffers.get(&dst), self.buffers.get(&src)) {
@@ -3834,12 +3841,12 @@ impl Backend for VulkanBackend {
         }
         let regions: Vec<_> = (0..d.mips.min(s.mips))
             .map(|m| {
-                let sub = |i: &Img| vk::ImageSubresourceLayers::default().aspect_mask(aspect_of(i.fmt, true)).mip_level(m).layer_count(i.layers.min(d.layers));
+                let sub = |i: &Img| vk::ImageSubresourceLayers::default().aspect_mask(if s.fmt != d.fmt && i.depth { vk::ImageAspectFlags::DEPTH } else { aspect_of(i.fmt, true) }).mip_level(m).layer_count(i.layers.min(d.layers));
                 let e = ext(&s);
                 vk::ImageCopy::default().src_subresource(sub(&s)).dst_subresource(sub(&d)).extent(vk::Extent3D { width: (e.width >> m).max(1), height: (e.height >> m).max(1), depth: (e.depth >> m).max(1) })
             })
             .collect();
-        unsafe { self.vk.cmd_copy_image(cb, s.image, vk::ImageLayout::GENERAL, d.image, vk::ImageLayout::GENERAL, &regions) };
+        self.copy_image_regions(cb, &s, &d, &regions);
         self.dirty = true;
         self.sync_op(|| format!("copy resource {dst:#x} <- {src:#x}"));
     }
@@ -4162,7 +4169,14 @@ impl Drop for VulkanBackend {
         // The helper writes the descriptor buffers freed below.
         self.aside_join();
         unsafe {
-            let _ = self.d.dev.device_wait_idle();
+            // Our queue, not the whole device: umem's bind thread owns the sparse queue and
+            // vkDeviceWaitIdle would race it (issue #38). umem's own drop waits for its binds
+            // before it frees the memory they name.
+            // The queue is the submission thread's too: under its lock, as `dev.rs` waits (external sync).
+            {
+                let _q = crate::dev::queue_lock();
+                let _ = self.d.dev.queue_wait_idle(self.d.queue);
+            }
             self.vk.shutdown();
             for (_, p) in self.built.drain() {
                 self.d.dev.destroy_pipeline(p.pipeline, None);

@@ -112,7 +112,7 @@ Measured with `vk-scopetest 18 8` (262,144 leaves, 8,192 workgroups of 32, 8 rou
   - `victory-gpu/src/draw.rs` + `list.rs` emit a temporary `3840x2160` viewport (keeping the `2560x1440` scissor via `vkback/src/viewport.rs`) for frontend screens that project against the legacy 4K canvas.
 - **Frame-rate unlock, audio DSP, Sony HID, display modes, and fault retry:**
   - `VICTORY_FRAME_INTERVAL_MS=<ms>` (with `victory-loader/src/frame_rate.rs` + `victory-gpu/src/frame.rs`) unlocks the title's 30 fps cap and simulation min-step (`VICTORY_TITLE_FPS=off|<fps>` override, `VICTORY_TIMER_LOG=1` pacing log).
-  - `victory-hle/src/modules/dsp/convolve.rs` computes 2048-point partitioned FFT mono convolution on CPU (`VICTORY_DSP_CONVOLVE=0` opt-out, `VICTORY_DSP_GAIN` default `2.0`).
+  - `victory-hle/src/modules/dsp/convolve.rs` computes 2048-point partitioned FFT mono convolution asynchronously on per-stream worker threads using AVX2+FMA (`VICTORY_DSP_CONVOLVE=0` opt-out, `VICTORY_DSP_GAIN` default `1.0`).
   - `victory-hle/src/modules/gameinput/hid.rs` adds native DualShock 4 / DualSense / DualSense Edge USB & Bluetooth HID + rumble (`VICTORY_HID_PADS=0` opt-out).
   - `lifecycle.rs` adds `SetThreadExecutionState` keep-awake (`VICTORY_KEEP_AWAKE=0` opt-out) and `VICTORY_DISPLAY=fullscreen|borderless`; `xuser.rs` adds `VICTORY_GAMERTAG`; `windows.rs` adds case-insensitive `file_in()`; `vklive.rs` logs `victory_gpu::frame_times` p50/p95/p99/max; `watch.rs` retries recently opened fault blocks once before calling `VirtualQuery` (`VICTORY_FAULT_ASK=1` opt-out).
 

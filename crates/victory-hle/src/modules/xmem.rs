@@ -247,16 +247,11 @@ pub extern "system" fn XMemVirtualAlloc(
     if whole && !at.is_null() {
         committed_whole().insert(at as usize, size);
     }
-    if !at.is_null() {
-    }
     if !at.is_null() && !placeholder {
         victory_gpu::title_memory_allocated(at as usize, size);
     } else if !at.is_null() {
         // Pages come to be there only by views the runtime maps (`VICTORY_HOLES_TOLD`).
         victory_gpu::title_placeholder_reserved(at as usize, size);
-    }
-    if whole && !at.is_null() {
-        committed_whole().insert(at as usize, size);
     }
     // (the title asks for its 32-bit heap with kind 0x42000,
     // without the 64 KiB page bits: not `placeholder` above, though the host

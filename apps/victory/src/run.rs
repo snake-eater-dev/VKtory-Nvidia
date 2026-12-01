@@ -142,6 +142,9 @@ pub fn run(
     // (victory_gpu::unixgate).
     #[cfg(windows)]
     victory_loader::before_threads_end(victory_gpu::unixgate::close);
+    // The loader's detach-deadline exit needs the same gate closed, without logging (no heap/lock).
+    #[cfg(windows)]
+    victory_loader::before_end_process(victory_gpu::unixgate::close_no_alloc);
     let cfg = victory_core::Config::load()?;
     // A folder in place of the executable: the title's executable in it (reading a folder
     // as a file fails with "Access is denied", which says nothing of the mistake).

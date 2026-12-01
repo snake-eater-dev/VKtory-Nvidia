@@ -74,7 +74,11 @@ pub fn dxgi(f: u32, depth_ok: bool) -> Option<(F, u32)> {
         58 => (F::R16_SNORM, 2),
         59 => (F::R16_SINT, 2),
         60 | 62 => (F::R8_UINT, 1),
-        61 | 65 => (F::R8_UNORM, 1),
+        61 => (F::R8_UNORM, 1),
+        // A8_UNORM as Vulkan's alpha-only format (VK_KHR_maintenance5), as vkd3d-proton (utils.c:106). As R8 a
+        // render target kept red and dropped the alpha a pixel shader exports, so the UI's A8 masks stayed empty
+        // and the text drawn through them vanished (controls menu lists and tab names, the notoriety HUD).
+        65 => (F::A8_UNORM_KHR, 1),
         63 => (F::R8_SNORM, 1),
         64 => (F::R8_SINT, 1),
         70 | 71 => (F::BC1_RGBA_UNORM_BLOCK, 8),
@@ -130,11 +134,12 @@ pub fn linear_of(f: F) -> Option<F> {
     }
 }
 
+/// The depth formats vkback makes (no D24: `dxgi` maps D24S8 to D32_SFLOAT_S8_UINT).
 pub fn is_depth(f: F) -> bool {
-    matches!(f, F::D32_SFLOAT | F::D16_UNORM | F::D24_UNORM_S8_UINT | F::D32_SFLOAT_S8_UINT | F::D16_UNORM_S8_UINT)
+    matches!(f, F::D32_SFLOAT | F::D16_UNORM | F::D32_SFLOAT_S8_UINT | F::D16_UNORM_S8_UINT)
 }
 pub fn has_stencil(f: F) -> bool {
-    matches!(f, F::D24_UNORM_S8_UINT | F::D32_SFLOAT_S8_UINT | F::D16_UNORM_S8_UINT)
+    matches!(f, F::D32_SFLOAT_S8_UINT | F::D16_UNORM_S8_UINT)
 }
 
 /// D3D12_BLEND to a Vulkan blend factor.

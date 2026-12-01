@@ -139,6 +139,8 @@ struct Presenter {
     child: u32,
     #[cfg(windows)]
     win: win32::Win32,
+    /// The queue presents and blits are submitted on; waited on at teardown instead of the device.
+    queue: vk::Queue,
     /// False while the game window is unmapped (minimised): frames are not shown then.
     mapped: bool,
     /// X errors on our connection, by (major request, error code): each kind logged once.
@@ -250,6 +252,7 @@ impl Presenter {
                 x,
                 #[cfg(unix)]
                 conn,
+                queue: d.queue,
                 parent,
                 #[cfg(unix)]
                 child,
@@ -325,10 +328,13 @@ impl Presenter {
         // No present of the old swapchain may still be on its way to the queue.
         self.settle();
         unsafe {
-            // Only at a size change (or a stale swapchain): the old swapchain's images may still be
-            // presented, and without VK_EXT_swapchain_maintenance1 only an idle device says they
-            // are done.
-            let _ = d.dev.device_wait_idle();
+            // Wait on our own queue, not the device: umem's bind thread uses the sparse queue at
+            // the same time, and vkDeviceWaitIdle would race it (issue #38).
+            // Under the queue lock: the submission thread submits to this queue too (external sync).
+            {
+                let _q = crate::dev::queue_lock();
+                let _ = d.dev.queue_wait_idle(d.queue);
+            }
             self.free_held();
             // The device is idle: the last blit's copy is done.
             if let Some(t) = self.pending.take() {
@@ -752,6 +758,17 @@ impl Presenter {
             if src != vk::Image::null() && !props.optimal_tiling_features.contains(vk::FormatFeatureFlags::BLIT_SRC) {
                 return Err(Failed(format!("present source format {fmt:?} cannot be blitted")));
             }
+            // The submission thread still has the last present (`Queued::run`): its vkQueueSubmit
+            // takes `fence` and its vkQueuePresentKHR takes `swapchain`, and both parameters must be
+            // externally synchronized (Vulkan spec, "Threading Behavior"), so neither the fence check
+            // nor the acquire below may run beside it. Not waited for either, for the reason the
+            // fence check gives: this frame is not shown. While it is queued its fence cannot be
+            // signaled yet, so only the time between its submit and its present's return skips a
+            // frame that the fence check alone would have shown.
+            if lock_out(&self.out.0).queued > 0 {
+                self.skipped += 1;
+                return Ok(());
+            }
             // The previous blit (and the frame before it on this queue) is done long since, as a
             // rule; its semaphores and command buffer are free again after this.
             if self.in_flight {
@@ -878,8 +895,13 @@ impl Drop for Presenter {
     fn drop(&mut self) {
         self.settle();
         unsafe {
-            // The swapchain's images may still be presented (see `recreate`).
-            let _ = self.dev.device_wait_idle();
+            // The swapchain's images may still be presented (see `recreate`). Our own queue, not
+            // the device: the bind thread owns the sparse queue (issue #38).
+            // Under the queue lock, as in `recreate`.
+            {
+                let _q = crate::dev::queue_lock();
+                let _ = self.dev.queue_wait_idle(self.queue);
+            }
             self.free_held();
             // The device is idle: a recorded copy is done; the ring goes with the presenter (a buffer the
             // writer threads still read is freed when they let go).

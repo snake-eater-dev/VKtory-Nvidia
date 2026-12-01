@@ -35,6 +35,11 @@ pub const KIB: u64 = 1 << 10;
 pub const MIB: u64 = 1 << 20;
 pub const GIB: u64 = 1 << 30;
 
+/// `VK_KHR_compute_shader_derivatives`: the title's compute and mesh programs declare its SPIR-V
+/// capability/extension, so the device has to enable it. ash 0.38 names only the NV extension; its
+/// feature struct is the KHR one (same two booleans, same sType: KHR promoted it unchanged).
+pub const KHR_COMPUTE_SHADER_DERIVATIVES: &std::ffi::CStr = c"VK_KHR_compute_shader_derivatives";
+
 /// Where memory lives.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Kind {
@@ -544,6 +549,8 @@ impl Memory {
                 let mut interlock = vk::PhysicalDeviceFragmentShaderInterlockFeaturesEXT::default();
                 let mut depth_clip = vk::PhysicalDeviceDepthClipEnableFeaturesEXT::default();
                 let mut border = vk::PhysicalDeviceCustomBorderColorFeaturesEXT::default();
+                let mut image64 = vk::PhysicalDeviceShaderImageAtomicInt64FeaturesEXT::default();
+                let mut deriv = vk::PhysicalDeviceComputeShaderDerivativesFeaturesNV::default();
                 let mut pageable = vk::PhysicalDevicePageableDeviceLocalMemoryFeaturesEXT::default();
                 let mut fault_f = vk::PhysicalDeviceFaultFeaturesEXT::default();
                 let mut exts = exts.clone();
@@ -574,6 +581,12 @@ impl Memory {
                 // Border colours other than the three standard ones (heap samplers' BorderColor), as vkd3d-proton
                 // (resource.c:8505-8540, without format).
                 if has(ash::ext::custom_border_color::NAME) { exts.push(ash::ext::custom_border_color::NAME.as_ptr()); g2 = g2.push_next(&mut border); }
+                // 64-bit atomics on image storage: translated programs use them (VUID-RuntimeSpirv-None-06288).
+                if has(ash::ext::shader_image_atomic_int64::NAME) { exts.push(ash::ext::shader_image_atomic_int64::NAME.as_ptr()); g2 = g2.push_next(&mut image64); }
+                // Compute shader derivatives (OpDPdx/OpDPdy and the group variants in the title's compute
+                // and mesh programs): VUID-VkShaderModuleCreateInfo-pCode-08740/-08742 and
+                // RuntimeSpirv-meshAndTaskShaderDerivatives-10153 without the KHR feature.
+                if has(KHR_COMPUTE_SHADER_DERIVATIVES) { exts.push(KHR_COMPUTE_SHADER_DERIVATIVES.as_ptr()); g2 = g2.push_next(&mut deriv); }
                 // Pageable device-local memory (NVIDIA Windows WDDM residency on 8 GB cards).
                 if has(ash::ext::memory_priority::NAME) && has(ash::ext::pageable_device_local_memory::NAME) {
                     exts.push(ash::ext::memory_priority::NAME.as_ptr());
@@ -759,6 +772,18 @@ impl Memory {
             let mut f2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut f);
             unsafe { self.instance.get_physical_device_features2(self.pdev, &mut f2) };
             f.custom_border_colors == vk::TRUE && f.custom_border_color_without_format == vk::TRUE
+        }
+    }
+
+    /// VK_EXT_mesh_shader's `meshShaderQueries` feature (full_features, offered and supported).
+    pub fn has_mesh_queries(&self) -> bool {
+        let offered = self.cfg.full_features && unsafe { self.instance.enumerate_device_extension_properties(self.pdev) }
+            .is_ok_and(|v| v.iter().any(|e| e.extension_name_as_c_str() == Ok(ash::ext::mesh_shader::NAME)));
+        offered && {
+            let mut f = vk::PhysicalDeviceMeshShaderFeaturesEXT::default();
+            let mut f2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut f);
+            unsafe { self.instance.get_physical_device_features2(self.pdev, &mut f2) };
+            f.mesh_shader_queries == vk::TRUE
         }
     }
 
@@ -1018,7 +1043,8 @@ impl Memory {
         if let Some(w) = st.windows.get(&idx) { return Ok(*w); }
         use vk::BufferUsageFlags as U;
         let usage = U::TRANSFER_SRC | U::TRANSFER_DST | U::SHADER_DEVICE_ADDRESS | U::STORAGE_BUFFER
-            | U::UNIFORM_BUFFER | U::VERTEX_BUFFER | U::INDEX_BUFFER | U::INDIRECT_BUFFER;
+            | U::UNIFORM_BUFFER | U::VERTEX_BUFFER | U::INDEX_BUFFER | U::INDIRECT_BUFFER
+            | U::STORAGE_TEXEL_BUFFER | U::UNIFORM_TEXEL_BUFFER;
         let base_flags = vk::BufferCreateFlags::SPARSE_BINDING | vk::BufferCreateFlags::SPARSE_RESIDENCY;
         let buffer = unsafe {
             if self.use_capture_replay {

@@ -944,7 +944,7 @@ $WindowXaml = @"
                             <TextBox x:Name="TxtGamertag" Grid.Row="6" Grid.Column="1" Margin="4" ToolTip="Blank = Player"/>
 
                             <Label Grid.Row="7" Grid.Column="0" Content="Audio DSP Gain (VICTORY_DSP_GAIN)"/>
-                            <TextBox x:Name="TxtDspGain" Grid.Row="7" Grid.Column="1" Margin="4" ToolTip="Blank = 2"/>
+                            <TextBox x:Name="TxtDspGain" Grid.Row="7" Grid.Column="1" Margin="4" ToolTip="Blank = 1"/>
                         </Grid>
 
                         <CheckBox x:Name="ChkShaderOverlay" Content="Show 'Compiling shaders' overlay line (VKB_SHADER_OVERLAY; uncheck sets 0)" Margin="4,10,4,4"/>

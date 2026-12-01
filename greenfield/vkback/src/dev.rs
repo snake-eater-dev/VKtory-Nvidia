@@ -75,6 +75,9 @@ pub struct Dev {
     pub min_lod: bool,
     /// The `depthBounds` feature (enabled with every other feature the device offers).
     pub depth_bounds: bool,
+    /// VK_EXT_mesh_shader's `meshShaderQueries` (off on RADV): the diagnostics query pool leaves out
+    /// the mesh/task statistics bits when it is false.
+    pub mesh_queries: bool,
     /// VK_EXT_conservative_rasterization is enabled (umem's device; the replay tools' own device has
     /// it off): pipelines with ConservativeRaster get it (`pipestate::host_state`, `pipejob::make_gfx`).
     pub conservative: bool,
@@ -152,6 +155,7 @@ impl Dev {
             let mut rob2 = vk::PhysicalDeviceRobustness2FeaturesEXT::default();
             let mut mesh = vk::PhysicalDeviceMeshShaderFeaturesEXT::default();
             let mut m5f = vk::PhysicalDeviceMaintenance5FeaturesKHR::default();
+            let mut deriv = vk::PhysicalDeviceComputeShaderDerivativesFeaturesNV::default();
             let mut mem_prio = vk::PhysicalDeviceMemoryPriorityFeaturesEXT::default();
             let mut pageable = vk::PhysicalDevicePageableDeviceLocalMemoryFeaturesEXT::default();
             // Pipeline statistics and the compiled code of a pipeline (the offline cost tool, vk-xlcost):
@@ -159,6 +163,7 @@ impl Dev {
             let mut pexf = vk::PhysicalDevicePipelineExecutablePropertiesFeaturesKHR::default();
             let has_pex = has_ext(&instance, phys, ash::khr::pipeline_executable_properties::NAME);
             let has_m5 = has_ext(&instance, phys, ash::khr::maintenance5::NAME);
+            let has_deriv = has_ext(&instance, phys, umem::KHR_COMPUTE_SHADER_DERIVATIVES);
             let has_mem_prio = has_ext(&instance, phys, ash::ext::memory_priority::NAME);
             let has_pageable = has_mem_prio && has_ext(&instance, phys, ash::ext::pageable_device_local_memory::NAME);
             let mut f2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut f11).push_next(&mut f12).push_next(&mut f13).push_next(&mut dbf).push_next(&mut rob2).push_next(&mut mesh);
@@ -167,6 +172,9 @@ impl Dev {
             }
             if has_pex {
                 f2 = f2.push_next(&mut pexf);
+            }
+            if has_deriv {
+                f2 = f2.push_next(&mut deriv);
             }
             if has_mem_prio {
                 f2 = f2.push_next(&mut mem_prio);
@@ -184,6 +192,9 @@ impl Dev {
             }
             if has_pex {
                 exts.push(ash::khr::pipeline_executable_properties::NAME.as_ptr());
+            }
+            if has_deriv {
+                exts.push(umem::KHR_COMPUTE_SHADER_DERIVATIVES.as_ptr());
             }
             if has_mem_prio {
                 exts.push(ash::ext::memory_priority::NAME.as_ptr());
@@ -212,7 +223,7 @@ impl Dev {
             crate::fmt::set_d16s8_supported(d16s8_ok);
             crate::pipejob::set_subgroup_range(subgroup_range.0, subgroup_range.1);
             let sampler_pool = SamplerPool::new(dev.clone());
-            Ok(Dev { entry, instance, phys, dev, queue, family, mem, pool, name, vendor_id, subgroup_range, bar_heap_size, limits, m5, min_lod: false, depth_bounds, conservative: false, custom_border: false, sampler_pool, keep: None })
+            Ok(Dev { entry, instance, phys, dev, queue, family, mem, pool, name, vendor_id, subgroup_range, bar_heap_size, limits, m5, min_lod: false, depth_bounds, mesh_queries: mesh.mesh_shader_queries == vk::TRUE, conservative: false, custom_border: false, sampler_pool, keep: None })
         }
     }
 
@@ -249,7 +260,7 @@ impl Dev {
             crate::pipejob::set_subgroup_range(subgroup_range.0, subgroup_range.1);
             let depth_bounds = instance.get_physical_device_features(phys).depth_bounds == vk::TRUE;
             let sampler_pool = SamplerPool::new(dev.clone());
-            Ok(Dev { entry, instance, phys, dev, queue, family, mem, pool, name, vendor_id, subgroup_range, bar_heap_size, limits, m5, min_lod, depth_bounds, conservative, custom_border, sampler_pool, keep: Some(m) })
+            Ok(Dev { entry, instance, phys, dev, queue, family, mem, pool, name, vendor_id, subgroup_range, bar_heap_size, limits, m5, min_lod, depth_bounds, mesh_queries: m.has_mesh_queries(), conservative, custom_border, sampler_pool, keep: Some(m) })
         }
     }
 

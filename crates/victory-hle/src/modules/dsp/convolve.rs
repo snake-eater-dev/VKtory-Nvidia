@@ -16,7 +16,7 @@
 //! second half of IFFT(sum over k of X[t-k] * H[k]) / 2048. How the hardware
 //! scales its result is not known; `dsp::GAIN` makes up for it.
 
-const N: usize = 2048;
+pub(super) const N: usize = 2048;
 const B: usize = 1024;
 const TRAILER: u32 = 0xFFFF_ACE1;
 
@@ -94,6 +94,11 @@ impl Convolver {
         if ir.is_empty() || !ir.len().is_multiple_of(N) {
             return None;
         }
+        if !avx2_fma() {
+            // The launcher requires AVX2; a CPU without FMA is deliberately unhandled (rule 36).
+            crate::loud::fail("audio DSP: no AVX2+FMA on this CPU, convolutions left silent (deliberately unhandled)", String::new);
+            return None;
+        }
         let mut blocks = ir.len() / N;
         if ir[(blocks - 1) * N].to_bits() == TRAILER {
             blocks -= 1;
@@ -105,14 +110,22 @@ impl Convolver {
         let parts = blocks.max(1);
         let mut h_re = vec![0f32; parts * B];
         let mut h_im = vec![0f32; parts * B];
+        let mut bad = 0;
         for k in 0..blocks {
             let block = &ir[k * N..(k + 1) * N];
             for bin in 0..B {
                 let (r, i) = (block[2 * bin], block[2 * bin + 1]);
-                // a non-finite value is not response data; leave it out
-                h_re[k * B + bin] = if r.is_finite() { r } else { 0.0 };
-                h_im[k * B + bin] = if i.is_finite() { i } else { 0.0 };
+                // a non-finite value is not response data; zeroed (the
+                // hardware's behaviour is unknown), counted (rule 9), never
+                // spread into the mix
+                h_re[k * B + bin] = if r.is_finite() { r } else { bad += 1; 0.0 };
+                h_im[k * B + bin] = if i.is_finite() { i } else { bad += 1; 0.0 };
             }
+        }
+        if bad > 0 {
+            crate::loud::fail("audio DSP: non-finite words in a convolution's impulse response, zeroed", || {
+                format!("{bad} of {} floats", ir.len())
+            });
         }
         Some(Self {
             h_re,
@@ -127,6 +140,13 @@ impl Convolver {
 
     /// One block: 1024 input samples in, 1024 output samples out, times `gain`.
     pub(super) fn process(&mut self, input: &[f32], output: &mut [f32], gain: f32) {
+        if input.iter().any(|&v| !v.is_finite()) {
+            // zeroed (the hardware's behaviour is unknown), counted (rule
+            // 32); a NaN spread through the mix would silence everything
+            crate::loud::fail("audio DSP: non-finite samples in a convolution block's input, zeroed", || {
+                format!("{} of {} samples", input.iter().filter(|&&v| !v.is_finite()).count(), input.len())
+            });
+        }
         let silent = input.iter().all(|&v| v == 0.0 || !v.is_finite());
         self.quiet = if silent { self.quiet.saturating_add(1) } else { 0 };
         self.head = (self.head + 1) % self.parts;
@@ -156,10 +176,7 @@ impl Convolver {
             let h = k * B;
             let (xr, xi) = (&self.x_re[x..x + B], &self.x_im[x..x + B]);
             let (hr, hi) = (&self.h_re[h..h + B], &self.h_im[h..h + B]);
-            for bin in 0..B {
-                yr[bin] += xr[bin] * hr[bin] - xi[bin] * hi[bin];
-                yi[bin] += xr[bin] * hi[bin] + xi[bin] * hr[bin];
-            }
+            mac(&mut yr[..B], &mut yi[..B], xr, xi, hr, hi);
         }
         // the spectrum of a real signal: the upper half mirrors the lower (Nyquist bin stays 0)
         for bin in 1..B {
@@ -171,6 +188,62 @@ impl Convolver {
         let scale = gain / N as f32;
         for (o, &v) in output.iter_mut().zip(&yr[B..]) {
             *o = v * scale;
+        }
+    }
+}
+
+/// Adds one response window's spectrum into the output spectrum, bin for
+/// bin: `yr += xr*hr - xi*hi`, `yi += xr*hi + xi*hr`. The dominant per-block
+/// cost (parts x 1024 complex MACs; the two 2048-point FFTs are ~18x less at
+/// a 1100-window reverb), so it runs eight bins at a time under AVX2+FMA.
+/// The launcher refuses to run without AVX2 (apps/victory run.rs) and
+/// `Convolver::new` checks FMA too, so there is no other path (rule 36; the
+/// scalar loop is the tests' reference). Bins, not windows, are the vector lanes,
+/// so each bin still sums over k in the scalar order: the results differ
+/// from scalar only by FMA contraction, which rounds tighter, not wider.
+fn mac(yr: &mut [f32], yi: &mut [f32], xr: &[f32], xi: &[f32], hr: &[f32], hi: &[f32]) {
+    debug_assert_eq!(yr.len(), B);
+    // SAFETY: `Convolver::new` refused to make a convolver without AVX2 and FMA.
+    unsafe { mac_avx2(yr, yi, xr, xi, hr, hi) };
+}
+
+/// AVX2+FMA on this CPU, decided once (`is_x86_feature_detected` reads an
+/// atomic per call).
+fn avx2_fma() -> bool {
+    static AVX2: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *AVX2.get_or_init(|| std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma"))
+}
+
+#[cfg(test)]
+fn mac_scalar(yr: &mut [f32], yi: &mut [f32], xr: &[f32], xi: &[f32], hr: &[f32], hi: &[f32]) {
+    for bin in 0..B {
+        yr[bin] += xr[bin] * hr[bin] - xi[bin] * hi[bin];
+        yi[bin] += xr[bin] * hi[bin] + xi[bin] * hr[bin];
+    }
+}
+
+#[target_feature(enable = "avx2,fma")]
+unsafe fn mac_avx2(yr: &mut [f32], yi: &mut [f32], xr: &[f32], xi: &[f32], hr: &[f32], hi: &[f32]) {
+    use std::arch::x86_64::*;
+    for bin in (0..B).step_by(8) {
+        // SAFETY: B is a multiple of 8 and every slice is B long, so the
+        // eight-float windows at `bin` are in bounds in each slice.
+        unsafe {
+            let yri = _mm256_loadu_ps(yr.as_ptr().add(bin));
+            let yii = _mm256_loadu_ps(yi.as_ptr().add(bin));
+            let xri = _mm256_loadu_ps(xr.as_ptr().add(bin));
+            let xii = _mm256_loadu_ps(xi.as_ptr().add(bin));
+            let hri = _mm256_loadu_ps(hr.as_ptr().add(bin));
+            let hii = _mm256_loadu_ps(hi.as_ptr().add(bin));
+            // yr += xr*hr - xi*hi, yi += xr*hi + xi*hr
+            _mm256_storeu_ps(
+                yr.as_mut_ptr().add(bin),
+                _mm256_fmadd_ps(xri, hri, _mm256_fnmadd_ps(xii, hii, yri)),
+            );
+            _mm256_storeu_ps(
+                yi.as_mut_ptr().add(bin),
+                _mm256_fmadd_ps(xri, hii, _mm256_fmadd_ps(xii, hri, yii)),
+            );
         }
     }
 }
@@ -228,5 +301,50 @@ mod tests {
             c.process(&[0.0; B], &mut out, 1.0);
         }
         assert!(out.iter().all(|&v| v == 0.0));
+    }
+
+    #[test]
+    fn a_non_finite_ir_word_is_zeroed_and_counted() {
+        let kind = "audio DSP: non-finite words in a convolution's impulse response, zeroed";
+        let before = crate::loud::count(kind);
+        let mut ir = layout(&[1.0]);
+        ir[3] = f32::NAN;
+        Convolver::new(&ir).unwrap();
+        assert!(crate::loud::count(kind) > before);
+    }
+
+    #[test]
+    fn non_finite_input_samples_are_zeroed_and_counted() {
+        let kind = "audio DSP: non-finite samples in a convolution block's input, zeroed";
+        let before = crate::loud::count(kind);
+        let mut c = Convolver::new(&layout(&[1.0])).unwrap();
+        let mut input = vec![0f32; B];
+        input[5] = f32::NAN;
+        let mut out = vec![0f32; B];
+        c.process(&input, &mut out, 1.0);
+        assert!(crate::loud::count(kind) > before);
+        assert!(out.iter().all(|v| v.is_finite()));
+    }
+
+    #[test]
+    fn the_wide_mac_matches_the_scalar_one() {
+        let xr: Vec<f32> = (0..B).map(|i| ((i * 7 % 31) as f32 - 15.0) / 16.0).collect();
+        let xi: Vec<f32> = (0..B).map(|i| ((i * 11 % 23) as f32 - 11.0) / 12.0).collect();
+        let hr: Vec<f32> = (0..B).map(|i| ((i * 13 % 19) as f32 - 9.0) / 10.0).collect();
+        let hi: Vec<f32> = (0..B).map(|i| ((i * 17 % 29) as f32 - 14.0) / 15.0).collect();
+        for parts in [1, 3, 33] {
+            let (mut yr1, mut yi1) = ([0f32; B], [0f32; B]);
+            let (mut yr2, mut yi2) = ([0f32; B], [0f32; B]);
+            for _ in 0..parts {
+                mac_scalar(&mut yr1, &mut yi1, &xr, &xi, &hr, &hi);
+                assert!(avx2_fma(), "the tests need AVX2+FMA, as the game does");
+                // SAFETY: checked just above.
+                unsafe { mac_avx2(&mut yr2, &mut yi2, &xr, &xi, &hr, &hi) };
+            }
+            for bin in 0..B {
+                assert!((yr1[bin] - yr2[bin]).abs() < 1e-4 * yr1[bin].abs().max(1.0), "yr bin {bin}");
+                assert!((yi1[bin] - yi2[bin]).abs() < 1e-4 * yi1[bin].abs().max(1.0), "yi bin {bin}");
+            }
+        }
     }
 }
