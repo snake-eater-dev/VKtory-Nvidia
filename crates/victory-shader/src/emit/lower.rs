@@ -892,7 +892,7 @@ fn lane_uniform(p: &Program, st: &Structured, all: &[bool]) -> HashSet<Value> {
                             // swap or a relative store keeps or moves old values: for those
                             // every register read from this one on counts.
                             let whole = name.starts_with("v_movrel") || name.starts_with("v_swap");
-                            let end = reg.saturating_add(dwords);
+                            let end = reg.saturating_add(u16::from(dwords));
                             let read: Vec<Value> = inst
                                 .reads
                                 .iter()
@@ -4270,15 +4270,18 @@ impl<'a> Lower<'a> {
                 let x = self.src0.expect("checked");
                 self.as_float(x)
             }
-            Operand::Vector { reg, .. } | Operand::Scalar { code: reg, .. }
-                if !matches!(op, Operand::Scalar { code: NULL, .. }) =>
-            {
-                let r = if matches!(op, Operand::Vector { .. }) {
-                    Reg::V(reg)
-                } else {
-                    Reg::S(reg)
-                };
-                let val = inst.read(r).ok_or("an unread operand")?;
+            Operand::Vector { reg, .. } => {
+                let val = inst.read(Reg::V(reg)).ok_or("an unread operand")?;
+                match self.floats.get(&val) {
+                    Some(&f) => f,
+                    None => {
+                        let x = self.i32_of(val)?;
+                        self.as_float(x)
+                    }
+                }
+            }
+            Operand::Scalar { code: reg, .. } if reg != NULL => {
+                let val = inst.read(Reg::S(reg)).ok_or("an unread operand")?;
                 match self.floats.get(&val) {
                     Some(&f) => f,
                     None => {
@@ -11585,7 +11588,7 @@ impl<'a> Lower<'a> {
 
     /// `x` (an f16 in the low bits) as the low half of VGPR `reg`: 16-bit
     /// results keep the register's high half (GFX10).
-    fn low_half(&mut self, inst: &Inst, reg: u8, x: V) -> V {
+    fn low_half(&mut self, inst: &Inst, reg: u16, x: V) -> V {
         let c = self.cur;
         let old = match inst.read(Reg::V(reg)).map(|o| self.i32_of(o)) {
             Some(Ok(o)) => o,
@@ -11687,7 +11690,7 @@ impl<'a> Lower<'a> {
         let mut regs = Vec::new();
         for a in addr {
             if let Operand::Vector { reg, dwords } = *a {
-                regs.extend((0..dwords).map(|k| reg + k));
+                regs.extend((0..u16::from(dwords)).map(|k| reg + k));
             }
         }
         // Full 32-bit address VGPR at `reg_idx` (offset, bias, z-compare).

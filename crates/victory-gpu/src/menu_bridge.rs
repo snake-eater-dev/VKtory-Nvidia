@@ -156,9 +156,9 @@ pub(crate) fn apply_ui_sync_outputs(o: &[u64; 6]) {
             }
         }
     }
-    let gen = o[1];
-    let prev = LAST_BINDINGS_GEN.swap(gen, Ordering::Relaxed);
-    if gen > prev && gen > 0 {
+    let bindings_gen = o[1];
+    let prev = LAST_BINDINGS_GEN.swap(bindings_gen, Ordering::Relaxed);
+    if bindings_gen > prev && bindings_gen > 0 {
         MNK_BINDINGS_CHANGED.fetch_add(1, Ordering::Relaxed);
     }
     let fps = o[2] as u32;

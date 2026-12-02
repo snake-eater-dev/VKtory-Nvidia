@@ -142,12 +142,6 @@ pub fn home_override() -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
-/// `VICTORY_HOME/<name>`, or `%LOCALAPPDATA%/victory/<name>` (elsewhere the
-/// XDG or home cache).
-fn default_dir(name: &str) -> Result<PathBuf> {
-    default_dir_with(name, |k| std::env::var_os(k))
-}
-
 fn default_dir_with(
     name: &str,
     env: impl Fn(&str) -> Option<std::ffi::OsString>,
@@ -155,10 +149,11 @@ fn default_dir_with(
     if let Some(home) = env("VICTORY_HOME").filter(|v| !v.is_empty()).map(PathBuf::from) {
         return Ok(home.join(name));
     }
-    let base = env("LOCALAPPDATA")
-        .or_else(|| env("XDG_CACHE_HOME"))
+    let get = |k: &str| env(k).or_else(|| std::env::var_os(k));
+    let base = get("LOCALAPPDATA")
+        .or_else(|| get("XDG_CACHE_HOME"))
         .map(PathBuf::from)
-        .or_else(|| env("HOME").map(|h| PathBuf::from(h).join(".cache")))
+        .or_else(|| get("HOME").map(|h| PathBuf::from(h).join(".cache")))
         .context("cannot determine a user directory; set VICTORY_CACHE_DIR and VICTORY_DATA_DIR")?;
     Ok(base.join("victory").join(name))
 }

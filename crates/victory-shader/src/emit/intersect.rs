@@ -86,7 +86,7 @@ impl<'a> Lower<'a> {
         let mut regs = Vec::new();
         for a in addr {
             if let Operand::Vector { reg, dwords } = *a {
-                regs.extend((0..dwords).map(|k| reg + k));
+                regs.extend((0..u16::from(dwords)).map(|k| reg + k));
             }
         }
         if regs.len() != if wide { 12 } else { 11 } {
