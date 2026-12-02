@@ -1,293 +1,421 @@
-# README NOT UPDATED
+# Creator message (02-12-2026)
 
-AI model used: Gemini 4 Neon Extra High
+Weekly Gemini limit is used, the project is stalled. 
 
-No tests has been made yet. Expect personal tests in 3 days
 
-<details>
+Run a Series X test. Data captured from the cell segment:
 
-<summary>Full Gemini message</summary>
+Average FPS: 2.9. Average Ms: 340.0 ms
+P99: 1798.8
+Max Ms: 1741.1 ms
+Resolution: 2560x1440 -> 1920x1017
+Draws: 5912
+Disp: 4494
+VRAM Used/Budget: 6.8 GB / 7.1 GB
+GTT Used/Budget: 6.2 GB / 7.1 GB
+RAM Used/Budget: 12.2 GM / 16 GB
+CPU Game/PC: 209% / 19
 
-### 1. Native Windows + NVIDIA Architecture Changes
 
-- **Zero-copy unified memory (`umem`) — `os.rs`, `lib.rs`, `binds.rs`, `mapping.rs`**
-  - Replaced Linux `dma-buf` + `mmap(MAP_FIXED)` with Win32 section + placeholder virtual memory (`CreateFileMappingW`, `VirtualAlloc2(MEM_RESERVE_PLACEHOLDER)`, `MapViewOfFile3(MEM_REPLACE_PLACEHOLDER)`, `UnmapViewOfFile2(MEM_PRESERVE_PLACEHOLDER)`, `MEM_COALESCE_PLACEHOLDERS`) imported into Vulkan via `VK_EXT_external_memory_host`.
-  - Supports in-place import of existing committed `VirtualAlloc` blocks (including `MEM_WRITE_WATCH` blocks from `XMemVirtualAlloc`), releases Vulkan `VkBuffer`/`VkDeviceMemory` before unmapping OS backings, aligns sparse suballocations to 64 KiB, and skips `BUFFER_DEVICE_ADDRESS_CAPTURE_REPLAY` opaque address requests on NVIDIA (`vendor_id == 0x10de`).
-  - Enables `VK_KHR_win32_surface`, `VK_EXT_memory_priority`, and `VK_EXT_pageable_device_local_memory` when offered by the driver.
-- **Native Windows bridge (no Wine) — `vkback-unix/src/lib.rs`, `umem.rs`, `xmem.rs`, `vklive.rs`**
-  - `vkback-unix` now compiles as a native Windows DLL (`vkback_unix.dll`) exporting `vktory_dispatch(_funcs, op, args)` with `victory_gpu::unixgate::Dispatcher` ABI over the shared `codes.rs` table.
-  - `victory.exe` loads `vkback_unix.dll` directly via `LoadLibraryW` + `GetProcAddress`, reserves the pool window with `MEM_RESERVE_PLACEHOLDER`, maps/unmaps pools directly via `umem::pool_show`/`pool_hide`, and passes the native Win32 `HWND` to `win32.rs` (`VK_KHR_win32_surface`).
-- **NVIDIA Vulkan renderer (`vkback`) & tools — `dev.rs`, `layout.rs`, `pipejob.rs`, `residency.rs`**
-  - **214 MiB non-ReBAR BAR fallback:** `dbuf0` is ~240 MiB on NVIDIA descriptor sizes, exceeding the RTX 3070's 214 MiB BAR heap (`memoryHeaps[2]`). `Dev::buffer_bar` now checks `req.size <= bar_heap_size / 2` and falls back to `HOST_VISIBLE | HOST_COHERENT` (`memoryTypes[3]`) on non-ReBAR GPUs while preserving BAR placement on ReBAR GPUs.
-  - **4,000 sampler cap fix (`maxSamplerAllocationCount = 4000`):** Added canonical `SamplerPool` deduplication on `Dev` and only bind declared static samplers in descriptor set 2 (verified on RTX 3070: 5,000 pipeline layouts reuse 2 `VkSampler` handles instead of crashing at ~444 pipelines).
-  - **Wave32-only subgroup handling:** `pipejob.rs` records the device's `(min, max)` subgroup range and omits `RequiredSubgroupSize` when `min == max` (preventing `VUID-02760` on NVIDIA's fixed 32-lane warps).
-  - **8 GB VRAM budget scaling:** `umem::Memory::device_vram_budget()` queries the largest `DEVICE_LOCAL` heap (`7.83 GiB`) and `residency.rs` scales free headroom / RT reserve proportionally for `< 12 GiB` GPUs.
-  - Ported Windows OS primitives across `selfread.rs`, `lat.rs`, `live.rs` (`renderdoc.dll`), `hotkey.rs`, `tmem.rs`, `restore.rs`, `memrestore.rs`, `rawdesc.rs`, and `shader/tools.rs`.
-- **Shader pipeline & `dxil-probe.exe` — `lower.rs`, `probe.cpp`**
-  - `set_vkback_host()` defaults to `(max_wave = 32, is_rdna = false)` on Windows and `(64, true)` on Linux (overridable via `VICTORY_HOST_GPU=nvidia|amd`, hashed into `translation_fingerprint()`).
-  - `probe.cpp` builds with MSVC and accepts `--subgroup-min` / `--subgroup-max` (default `32, 32` on `_WIN32`).
-  - Documented measured RTX 3070 hardware facts (including cross-SM memory coherence via `vk-scopetest`) in `docs/learnings/nvidia-windows.md`.
+Specifications:
 
----
+Videocard: RTX 3070 8 GB
+CPU: AMD Ryzen 5 5600X 6-Core
+RAM: 16 GB
+Disc: HDD
 
-### 2. Roadmap Improvements Applied
 
-1. **Skip GPU sparse binds for `host_range` pool windows (`docs/ROADMAP.md`, `greenfield/umem/src/lib.rs`):** Avoids unnecessary sparse page-table updates for CPU-only pool mappings.
-2. **Negative miss cache for "not a view" descriptor slots (`slotcache.rs`, `live/slots.rs`):** Unified `SlotCache` (16-entry `recent` page cache + direct `NotAView` caching + packed `SlotFlags`) skips repeated resolve/null work on non-view slots in O(1) without scanning descriptors or touching `miss_cache`.
-3. **Only bind declared static samplers in set 2 (`layout.rs`):** Eliminates dummy immutable sampler bindings when a pipeline uses fewer than 9 static samplers.
-4. **Move debug trigger file polling off the renderer thread (`triggers.rs`, `live/present.rs`, `switches.rs`):** Background `vkback-triggers` thread polls `.rdc`/`.gpuprof`/`.texcheck`/`.dump`/`.trace`/`.skip`/`.toggle`/`.probe` into an atomic bitmask (`take()`), leaving normal presents with zero filesystem syscalls on the renderer thread.
-5. **Wake pending fence/remap waiters if the renderer stops or panics (`vkback-unix/src/lib.rs`):** Prevents deadlocks on title threads if the Vulkan renderer exits unexpectedly.
-6. **Ignore host XInput controllers during scripted `VICTORY_KEYS_FILE` runs (`gameinput.rs`)** and **log + count silenced DSP stream commands (`dsp.rs`)**.
+Final verdict: runs bad as hell. Will do another test when a proper SSD will arrive
 
----
+Now for the Gemini part of the Readme
 
-### 3. Windows Build & Run Scripts
+# VKtory-Nvidia
 
-- `tools/vktory.example.ps1` — local config template (copy to git-ignored `vktory.local.ps1`).
-- `tools/build-dxil-probe.ps1` — clones pinned `dxil-spirv` (`b540c8a2`) and builds `dxil-spirv-c-shared.dll` + `dxil-probe.exe` via CMake + MSVC.
-- `tools/build.ps1` — builds and stages all 7 native artifacts into `%LOCALAPPDATA%\victory\bin`.
-- `tools/store-warm.ps1` & `tools/play.ps1` — shader store warming and native launch workflow (documented in `README.md`).
+**VKtory-Nvidia** is a native **Windows + NVIDIA direct Vulkan** fork of [VKtory](https://github.com/vktory6/VKtory) (itself a direct-Vulkan fork of [VIctory](https://github.com/Marvisak/VIctory)).
+
+This is a port of an Xbox Series title's platform layer, not an interpreter or D3D12 translation wrapper: the title's x64 binary runs natively on Windows while VKtory-Nvidia provides the PE loader, console high-level system libraries (HLE), RDNA ISA-to-DXIL-to-SPIR-V shader translator, unified memory manager (`umem`), and a direct Vulkan renderer (`vkback` / `vkback_unix.dll` loaded in-process via `LoadLibraryW`, with no Wine or Proton required).
+
+> **Nothing from the title is included.**
+> You need your own legally obtained copy of the title and the BCPack constant tables (`VICTORY_BCPACK_TABLES`). This repository contains no game files, shaders, captures, saves, or data tables (see [docs/asset-policy.md](docs/asset-policy.md)).
 
 ---
 
-### 4. Verification Results (RTX 3070, No Game Files)
+## Expectations: Read First
 
-| Check | Result |
-| --- | --- |
-| `.\tools\build-dxil-probe.ps1` | **PASS** — `dxil-probe.exe` + `dxil-spirv-c-shared.dll` built |
-| `.\tools\build.ps1 -Jobs 6` | **PASS** — all 7 binaries staged in `%LOCALAPPDATA%\victory\bin` (`victory.exe`, `vkback_unix.dll`, `vk-store.exe`, `translate-dir.exe`, `rect-gs.exe`, `dxil-probe.exe`, `dxil-spirv-c-shared.dll`) |
-| `cargo xtask policy` & `cargo test -p xtask` | **PASS** — `asset policy: 539 files ok`, `6/6` tests passed |
-| `greenfield` `vkback --test policy` | **PASS** — `6/6` (`file_size`, `toggles_registered`, `list_commands_go_through_the_tape`, `unix_call_codes_come_from_codes_rs`) |
-| `umem` unit + live RTX 3070 sparse zero-copy test | **PASS** — `16/16` (including `umem_windows_nvidia_end_to_end`) |
-| `frame` & `vicrec` unit tests | **PASS** — `10/10` |
-| `vkback` unit + live RTX 3070 GPU tests | **PASS** — `146/146` + both ignored GPU tests (`gpu_detile_matches_the_cpu_detile`, `gpu_only_wait_value_is_read_through_umem`), including live 240 MiB BAR fallback + 5,000-pipeline sampler pool test and end-to-end `dxc -> dxil-probe --vkmm --subgroup-min 32 --subgroup-max 32 -> coherent::device_scope -> VkPipeline` on RTX 3070 |
-| `spirv-val.exe --target-env vulkan1.3` on `dxil-probe.exe` output | **PASS** — exit `0` (`2496` bytes valid Vulkan 1.3 SPIR-V) |
-| `vk-scopetest.exe 18 8` on RTX 3070 | **PASS** — empirically confirmed Ampere L1 returns up to `56,729` stale cross-SM loads in CU scope vs `0` stale loads / `0/8` wrong roots with `coherent.rs` device-scope patching |
-| `victory-core`, `victory-formats`, `victory-pe`, `victory-loader` | **PASS** — `148/148` |
-| `victory-gpu --features diagnostics` | **PASS** — `121/121` (`1` ignored) |
-| `victory-hle --features diagnostics` (incl. live `umem_backs_gpu_allocations` loading `vkback_unix.dll` on RTX 3070) | **PASS** — `170/170` (`2` benchmarks ignored) |
-| `cargo clippy -D clippy::correctness` on `umem` & `vkback-unix` | **PASS** — `0` correctness issues |
-| `victory-shader --lib` | `294` passed (incl. `wave64_tests`, `permlane_tests`, `diff_tests`, `cube_lod_tests`), `5` ignored; `45` D3D12-harness tests failed only because inbox Windows 10 `d3d12.dll` caps at SM 6.5 (`0x65`) without the DirectX Agility SDK (`43` tests) and Vulkan SDK's newer `dxil.dll` rejected PSV0 in `2` validator tests — none affect the Vulkan + `dxil-spirv` runtime path. |
+- **Work in progress — build from source.** There are no prebuilt releases or installers.
+- **Keep game content out of issues and PRs.** Never attach screenshots of game content, videos, game files, shader dumps, captures, story spoilers, character names, or locations. Describe issues strictly in technical terms (logs, tool errors, frame timings, shader hashes/pass names).
+- **Expect rough edges.** While boot, shader caching, audio DSP, input, and Vulkan rendering work on tested hardware, long sessions, heavy streaming, or 8 GB VRAM cards can still hit visual bugs, frame-time hitches, or crashes depending on drivers and system RAM.
 
 ---
 
-### Usage (Once Game Files Are Available)
+## Architecture Overview
 
-```powershell
-Copy-Item tools\vktory.example.ps1 vktory.local.ps1   # set $env:VKTORY_GAME and $env:VKTORY_BCPACK
-.\tools\play.ps1                                      # warms the shader store, then launches victory.exe natively
-```
-</details>
-
-# VKtory
-
-VKtory runs an Xbox Series title on Linux under Wine/Proton, with a **direct Vulkan backend**
-instead of a Direct3D 12 translation layer. The name is VIctory + Vulkan: it is a fork of
-[VIctory](https://github.com/Marvisak/VIctory) (see [CREDITS.md](CREDITS.md)).
-
-This is a port of the title's platform layer, not an emulator. The title's own x64 code runs
-natively. VKtory supplies what the console would: a loader, high-level implementations of the
-console's system libraries, and a renderer that executes the title's GPU work on a PC GPU.
-
-**Nothing from the title is included.** You need your own, legally obtained copy of the title. The
-repository holds no game files, shaders, captures, saves or data tables (see
-[docs/asset-policy.md](docs/asset-policy.md)).
-
-## ⚠️ Expectations: read this first
-
-**VKtory is a work in progress for developers. It is not ready to play.**
-
-- **Not 30 fps yet.** The title targets 30 fps. On the reference system (RX 9070 XT) the reference scenes run at
-  roughly 22-23 fps, with long stalls and hitches while the world streams in. See
-  [docs/ROADMAP.md](docs/ROADMAP.md) for the current numbers.
-- **Not at console parity yet.** Lighting, ray tracing, LOD transitions and other effects still differ from the
-  console in places, some things are missing (e.g. headlights cast no light), and there are known visual bugs.
-  The list of known issues is in the roadmap.
-- **No builds are published.** There are no releases, binaries or installers, and there won't be until it is
-  ready. You build it yourself, and you need your own copy of the title.
-- **Expect crashes, black screens and breaking changes.** Interfaces, formats and scripts change without notice.
-- **Only one target system** (Linux + AMD RDNA4 with RADV, see [Target system](#target-system)). Other hardware
-  may not work at all.
-
-If you want to help get it there, start with [CONTRIBUTING](#contributing) and
-[PHILOSOPHY.md](PHILOSOPHY.md). If you want to play the game, this is not for you yet.
-
-## How it works
-
-| Part | Where | What it does |
+| Component | Location | Role |
 |---|---|---|
-| Loader | `crates/victory-loader`, `crates/victory-pe` | Maps the title's executable and DLLs, resolves imports, patches the few sites that need it |
-| HLE | `crates/victory-hle` | The console system libraries (memory, files, DirectStorage, input, audio, saves, timers, ...) |
-| umem | `greenfield/umem`, `greenfield/wine/umem-*` | Title memory *is* GPU memory, at the console's addresses: the GPU reads title memory where the title wrote it, with no per-frame copies |
-| vkback | `greenfield/vkback`, `greenfield/wine/vkback-unix` | The renderer: records the title's command lists straight into Vulkan, runs on the Unix side of Wine (a unixlib) |
-| Shader translator | `crates/victory-shader` | Console RDNA ISA to DXIL; `dxil-spirv` then makes SPIR-V |
-| Frame tools | `greenfield/frame`, `greenfield/vicrec` | Decoding, replay and statistics for recorded frames |
+| **Loader & PE Bridge** | `apps/victory`, `crates/victory-loader`, `crates/victory-pe` | Maps the title executable/DLLs, applies optional native resolution/FPS patches, and loads `vkback_unix.dll` directly on Windows |
+| **Console HLE** | `crates/victory-hle` | High-level implementations of Xbox Series OS APIs (virtual memory, files, DirectStorage, async audio DSP convolution, keyboard/mouse & HID controllers, saves, timers) |
+| **GPU Bridge** | `crates/victory-gpu` | Command-list capture/tape bridge, frame pacing, startup settings (`victory-settings.txt`), and render resolution overrides |
+| **Unified Memory (`umem`)** | `greenfield/umem` | Win32 section + placeholder virtual memory (`VK_EXT_external_memory_host`), lazy `SEC_RESERVE` paging, batched tiered eviction, and `DEVICE_LOCAL` VRAM pool placement |
+| **Vulkan Backend (`vkback`)** | `greenfield/vkback`, `greenfield/wine/vkback-unix` | Direct Vulkan 1.3+ renderer compiled to `vkback_unix.dll`, including non-ReBAR BAR fallback, sampler pooling, in-game F1/F2/F3 overlays, and empty-arena reclamation |
+| **Shader Pipeline** | `crates/victory-shader`, `greenfield/vkback/translate`, `dxil-probe.exe` | Translates console RDNA ISA to DXIL (default Wave32 host profile on Windows NVIDIA), then compiles to Vulkan SPIR-V via `dxil-spirv` |
+| **Launcher & Scripts** | `tools/launcher.ps1`, `tools/launch.cmd`, `tools/play.ps1`, `tools/build.ps1` | Native Windows WPF GUI launcher, build scripts, and shader store pre-warming workflow |
 
-`crates/victory-gpu` and parts of `crates/victory-hle` still carry pieces of the original D3D12
-path. They are being slimmed down (see the roadmap).
+---
 
-## Status (2026-11-30)
+## Target Specifications
 
-Measured on the reference system: AMD RX 9070 XT (RDNA4, 16 GB), 31 GB RAM, Mesa/RADV 26.3, Linux
-7.x, KWin/Wayland (the title runs through Xwayland), Proton 11.
+**Tested reference system:** Windows 10/11 x86-64, **NVIDIA GeForce RTX 3070** (Ampere, 8 GB GDDR6, non-ReBAR 214 MiB BAR), 16 GB system RAM, Vulkan 1.3+ NVIDIA driver.
 
-**Works:**
-
-- The title boots, plays its intro and runs its world. All rendering goes through vkback.
-- The prison cell scene renders with the title's own ray-traced indirect light (its BVH builder and
-  walkers, translated, at the console's wave sizes).
-- The boat scene and its cutscenes render correctly: shore and sea, the boat floats, faces animate,
-  hair and glass look right.
-- Free roam after the boat mission is reachable. Audio plays, autosaves are written and load.
-- Shaders that are not translated yet make the draw wait (a small overlay shows the progress)
-  instead of being dropped. Translations are kept in a shader store across runs.
-- No crash in a 45-minute play session.
-
-**Performance** (goal: a stable 30 fps, every frame at or under 33.3 ms):
-
-| Scene | fps | Frame time |
+| Spec | Minimum | Recommended |
 |---|---|---|
-| Boat scene, world start with cutscenes, every frame counted | 23.1 | mean 43.5 ms, p99 164 ms |
-| Prison cell, steady state | 22-23 | mean 42.7-45.1 ms, p90 58-61 ms |
+| **Operating System** | Windows 10 (22H2+) or Windows 11 x86-64 *(upstream Linux + AMD RADV Wine/Proton scripts also remain in `tools/`)* | Windows 11 x86-64 |
+| **GPU & Driver** | NVIDIA Turing / Ampere / Ada / Blackwell with Vulkan 1.3+ driver supporting `VK_EXT_external_memory_host`, `VK_EXT_descriptor_buffer`, `VK_EXT_mesh_shader`, `VK_KHR_win32_surface`, `VK_EXT_memory_priority`, and `VK_EXT_pageable_device_local_memory` *(Resizable BAR optional)* | NVIDIA GPU with 12 GB+ VRAM and Resizable BAR enabled |
+| **VRAM** | **8 GB** *(tuned with 128 MiB arena blocks, 88% WDDM VRAM ceiling, empty arena reclamation; use Series X `VICTORY_RENDER_1080P=1` or Series S profile)* | **12 GB+** *(for stock Series X 4K profile)* |
+| **System RAM** | **16 GB** *(handled via 4 MiB lazy `SEC_RESERVE` commits, CPU-only OOM fallback, and tiered `umem` eviction under Windows WDDM's 50% shared GPU memory cap)* | **32 GB+** *(greatly reduces eviction churn under heavy streaming)* |
+| **Storage** | SSD (NVMe/SATA) recommended for DirectStorage streaming and compiled shader/pipeline caches | NVMe SSD |
 
-For comparison, the D3D12 path this started from ran the same world at 62-68 ms a frame. In the
-prison cell both the GPU (~35 ms a frame, mostly ray-tracing and GI compute) and the renderer thread
-(~33 ms of CPU) are over budget. In the boat scene the worst frames come from streaming.
+---
 
-**Known issues:**
+## Required Software for Building
 
-- Frame-time spikes while the world streams in; occasional multi-second stalls.
-- Car headlights cast no light.
-- After 30+ minutes, parts of the static world can turn black (reloading a save fixes it).
-- The player character's voice is silent in phone calls.
-- LOD cross-fades draw both levels.
-- No vsync yet: frame-time variation reaches the screen directly.
-- The first start after a translator change is slow while shaders are translated again.
+### Windows (Primary Target)
 
-The full list of open work, with what is known and where to start: [docs/ROADMAP.md](docs/ROADMAP.md).
+| Software | Purpose |
+|---|---|
+| **Rust (`rustup`)** | Pinned in [rust-toolchain.toml](rust-toolchain.toml) (`1.98.1`, target `x86_64-pc-windows-msvc`, components `rustfmt`, `clippy`) |
+| **Visual Studio 2022** *(Build Tools, Community, Professional, or Enterprise)* | **Desktop development with C++** workload (MSVC x64 `cl.exe`, `vcvars64.bat`, Windows SDK) |
+| **CMake** *(on `PATH`)* | Configures and builds `dxil-spirv-c-shared.dll` with generator `Visual Studio 17 2022` (`-A x64`) |
+| **LunarG Vulkan SDK** *(on `PATH`)* | Provides `glslc` (compiles `vkback`'s `.comp`/`.vert`/`.frag` helper shaders), Vulkan headers, and optional validation layers / `spirv-val` |
+| **Git** *(on `PATH`)* | Clones `HansKristian-Work/dxil-spirv` (`b540c8a2484eecc7c2155994c806bbd8a8706f41`) and submodules |
+| **PowerShell 5.1+** *(built into Windows)* | Runs all build scripts (`tools/*.ps1`) and the WPF GUI launcher |
+| **Python 3** *(optional)* | For run summaries (`greenfield/tools/loud/loud-summary.py`) and frame-time analysis (`greenfield/tools/frec/frames.py`) |
 
-## Target system
+### User-Supplied Runtime Files
 
-**Linux with an AMD RDNA4 GPU (RX 9070 XT) on RADV is the target.** Every design decision and every
-optimisation is made for this exact system, and that will not change.
+- **Your copy of the title** (`VKTORY_GAME_DIR` + `VKTORY_TITLE_EXE`).
+- **BCPack constant tables** (`VICTORY_BCPACK_TABLES`): DirectStorage textures in the title are BCPack-compressed and require these entropy/control/dictionary tables (layout documented at `Tables::parse` in `crates/victory-formats/src/bcpack.rs`).
 
-Fixes for NVIDIA or other GPUs, other drivers, or a Windows port are welcome **only if** they do not
-limit how far the code can be optimised for the target system and do not make the code worse or
-messier. Changes that add vendor branches through hot paths, lowest-common-denominator designs,
-abstraction layers for other platforms, or extra maintenance burden on the target path will not be
-merged, however useful they are elsewhere. Work on other platforms happens in your own fork first (see
-[Contributing](#contributing)).
+---
 
 ## Building
 
-### Windows + NVIDIA (native Vulkan, no Wine)
+### Windows + NVIDIA (Native)
 
-Requirements:
+1. **Create your local config** (git-ignored):
+   ```powershell
+   Copy-Item tools\vktory.example.ps1 vktory.local.ps1
+   ```
+   Edit `vktory.local.ps1` and set `$env:VKTORY_GAME_DIR`, `$env:VKTORY_TITLE_EXE`, and `$env:VICTORY_BCPACK_TABLES`.
 
-- Windows 10/11 x86-64 with an NVIDIA GPU (Vulkan 1.3+ driver supporting `VK_EXT_external_memory_host`, `VK_EXT_descriptor_buffer`, `VK_EXT_mesh_shader`, `VK_KHR_win32_surface`).
-- Rust via rustup (`rust-toolchain.toml` pins the exact MSVC toolchain).
-- Visual Studio 2022 C++ Build Tools (MSVC x64) and CMake.
-- LunarG Vulkan SDK (`glslc`, validation layers, Vulkan headers/tools).
-- Git (for cloning `dxil-spirv` once).
-- Your own copy of the title and the BCPack constant tables (below).
+2. **Build `dxil-probe.exe` and `dxil-spirv-c-shared.dll` (once):**
+   ```powershell
+   .\tools\build-dxil-probe.ps1
+   ```
+   Clones `HansKristian-Work/dxil-spirv` at the pinned commit into `%LOCALAPPDATA%\victory\deps\dxil-spirv` and installs `dxil-probe.exe` + `dxil-spirv-c-shared.dll` into `%LOCALAPPDATA%\victory\vkback`.
 
-```powershell
-Copy-Item tools\vktory.example.ps1 vktory.local.ps1   # edit paths (git-ignored)
-.\tools\build-dxil-probe.ps1                          # once: builds dxil-spirv + dxil-probe.exe
-.\tools\build.ps1                                     # builds victory.exe, vkback_unix.dll, vk-store.exe, translate-dir.exe, rect-gs.exe
-```
+3. **Build and stage all native binaries:**
+   ```powershell
+   .\tools\build.ps1
+   ```
+   Staged artifacts in `%LOCALAPPDATA%\victory\bin` (or `$env:VKTORY_BIN` / `-OutDir`):
+   - `victory.exe` (`diag` + `diagnostics` by default; pass `-Release` for `--release`, `-Jobs <N>` to change parallelism)
+   - `vkback_unix.dll` (loaded directly by `victory.exe`)
+   - `vk-store.exe`
+   - `translate-dir.exe`
+   - `rect-gs.exe`
+   - `dxil-probe.exe` and `dxil-spirv-c-shared.dll` (copied from `%LOCALAPPDATA%\victory\vkback` if present)
 
-Running natively on Windows:
+4. **Verify tests & policy checks (optional):**
+   ```powershell
+   cargo xtask policy
+   cd greenfield
+   cargo test --lib -p frame -p umem -p vkback
+   cargo test -p vkback --test policy
+   cd ..
+   powershell -NoProfile -ExecutionPolicy Bypass -File tools\launcher.ps1 -SelfTest
+   ```
+   *(On Windows, pass `--lib` to `umem` tests because its integration test targets Linux `libc`.)*
 
-```powershell
-.\tools\play.ps1                                      # warms shader store, then launches victory.exe natively
-.\tools\play.ps1 -RunSecs 300 -NoAutoPress
-```
+<details>
+<summary>Upstream Linux + AMD RADV (Wine/Proton) Build</summary>
 
-See [docs/learnings/nvidia-windows.md](docs/learnings/nvidia-windows.md) for measured NVIDIA/Windows findings (non-ReBAR 214 MiB BAR fallback, 4,000 sampler cap pooling, wave32-only subgroup control, `VK_EXT_external_memory_host` + sparse zero-copy).
-
-### Linux + AMD RADV (Wine/Proton)
-
-Requirements:
-
-- Linux on x86-64, Mesa/RADV, a Vulkan 1.3 driver with the extensions vkback asks for (it says
-  which one is missing at start).
-- Rust via rustup; `rust-toolchain.toml` pins the version and the `x86_64-pc-windows-msvc` target.
-- [cargo-xwin](https://github.com/rust-cross/cargo-xwin) for the Windows (PE) side.
-- `glslc` (shaderc) for vkback's helper shaders.
-- git, cmake, ninja and a C++17 compiler for dxil-probe (built once).
-- Proton (Experimental or 10+).
-- Your own copy of the title, and the BCPack format tables (below).
-
-```sh
-cp tools/vktory.example.conf vktory.conf   # then set your paths (vktory.conf is git-ignored)
-tools/build-dxil-probe.sh                  # once: dxil-spirv + dxil-probe into the data dir
-tools/build.sh                             # victory.exe, libvkback_unix.so, translate-dir, rect-gs, vk-store
-```
-
-Native unit tests of the pure crates:
+Upstream scripts remain in `tools/` for Linux + Mesa/RADV (requires `rustup` with `x86_64-pc-windows-msvc`, `cargo-xwin`, `glslc`, `git`, `cmake`, `ninja`, a C++17 compiler, and Proton 10+/Experimental):
 
 ```sh
-cargo test -p victory-shader -p victory-formats -p victory-core -p xtask   # xtask: the asset policy
-(cd greenfield && cargo test -p umem -p frame -p vkback --lib)
-```
-
-GPU tests and the translator's on-card tests (wave64, VALU, waterfall) need the GPU; the latter run
-under Proton (see `tools/proton-run.sh` and [docs/tools.md](docs/tools.md)).
-
-**BCPack tables.** The title's DirectStorage textures are BCPack-compressed. The decoder needs the
-format's constant tables (entropy models, rank tables, BC7 control words, dictionaries). They cannot
-be derived and are not ours to ship, so they are not in this repository. Point
-`VICTORY_BCPACK_TABLES` at a tables file you have (the layout is documented at `Tables::parse` in
-`crates/victory-formats/src/bcpack.rs`). Without it, BCPack reads fail loudly.
-
-## Running
-
-```sh
-tools/play.sh            # store warm-up, then the title; press-A is automatic until the world shows
+cp tools/vktory.example.conf vktory.conf
+tools/build-dxil-probe.sh
+tools/build.sh
 RUN_SECS=300 tools/play.sh
 ```
 
-Each start gets a run folder under `VKTORY_RUNS` with `log.txt` (PE side) and `vk.log` (vkback). F9
-in the game window marks a moment: a line in `vk.log` and a screenshot in the run folder. Every
-switch (`VKB_*`, `UMEM_*`, `VICTORY_*`) is documented where it is read, and listed in
-`greenfield/tools/policy/toggles.txt`.
+</details>
 
-## Contributing
+---
 
-**Don't ask for permission first: fork, build it, and show it working.** Pick an item from
-[docs/ROADMAP.md](docs/ROADMAP.md) or anything else you want to work on, including NVIDIA, Intel or Windows
-support, and do it in your own fork. Once you have something that works and is measured, open a pull request
-and we talk about merging it. Issues are for bugs you can show and findings you measured, not for asking
-whether something would be accepted.
+## Play Instructions
 
-**Expect slow answers.** This is a one-person project. Issues and pull requests can sit without a reply for
-days; that is not a rejection.
+### Option 1: GUI Launcher (Recommended)
 
-**Keep the game out of issues, pull requests and comments.** No screenshots, videos, game files, shader dumps
-or captures, and no story, characters, places or other game content. Describe problems technically: the scene
-("the boat start", "the prison cell"), what renders wrong, frame times, logs with our own messages. Technical
-identifiers our tools print (shader hashes, pass and shader names) are fine. Posts that break this get edited or
-removed.
+Double-click [tools/launch.cmd](tools/launch.cmd) or run:
 
-What keeps a fork mergeable:
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -STA -File tools\launcher.ps1
+```
 
-1. Read [docs/AGENTS.md](docs/AGENTS.md). It holds the codebase rules (for people and coding agents
-   alike), each with the incident behind it, and the learnings index in
-   [docs/learnings/](docs/learnings/README.md).
-2. **One topic per pull request.** Two unrelated fixes are two pull requests.
-3. **Performance claims need measurements:** the standard scene, before and after, interleaved runs
-   (A B B A), frame-time statistics from the latency trace (`VKB_LAT`, read with
-   `greenfield/tools/frec/frames.py`), and the machine you measured on. Changes that touch what is
-   drawn need before/after screenshots at fixed points.
-4. **The console is the reference.** A fix names the console behaviour it reproduces. A change whose
-   only evidence is "it looks better" is not a fix.
-5. Never commit anything from the title: no game files, shaders, captures, dumps or saves. `cargo
-   xtask policy` checks the tree.
+The launcher provides 4 configuration tabs (*Paths & Setup*, *Display, Input & Console*, *GPU, Memory & Performance*, *Run Behavior & Diagnostics*), saves state to `%LOCALAPPDATA%\victory\launcher.json`, and supports **Load / Export `vktory.local.ps1`**, **Warm Shaders**, **Rebuild**, and **Open Latest Run**.
 
-Issues and pull requests go to the project page: https://github.com/vktory6/VKtory
+### Option 2: Command Line (`tools/play.ps1`)
 
-## License
+```powershell
+# Warm shader store and launch (uses vktory.local.ps1)
+.\tools\play.ps1
 
-GPL-3.0-or-later, as VIctory. See [LICENSE](LICENSE). Copyright notices in individual files stay as
-their authors wrote them; contributors are listed in [CREDITS.md](CREDITS.md).
+# Launch using the Xbox Series S profile (8 GB / lower res, no RT by default)
+.\tools\play.ps1 -Console series-s
+
+# Timed 5-minute run without automatic button pressing
+.\tools\play.ps1 -RunSecs 300 -NoAutoPress
+
+# Clear cached translated shaders and Vulkan pipeline cache before launch
+.\tools\play.ps1 -ClearShaders
+```
+
+Common `play.ps1` switches: `-Console series-x|series-s`, `-RunSecs <N>`, `-Strict`, `-NoStoreWarm`, `-NoAutoPress`, `-NoMenu`, `-NoLocalConfig`, `-ClearShaders`, `-Unimplemented trap|zero`.
+
+### Recommended 8 GB VRAM Setup (e.g., RTX 3070)
+
+- **Series X + 1080p/1440p Render Patch (recommended visual/VRAM balance):** Keep `Console = series-x` and enable `VICTORY_RENDER_1080P=1` (*1440p Output, 1080p Scene*). Avoids the heavy 4K temporal targets while preserving Series X behavior.
+- **Series S Profile (`-Console series-s`):** Sets `VICTORY_RENDER_1080P` and `VICTORY_NATIVE_1440P` **off** (`Console Native`), since `victory.exe` rejects 1440p patches under `series-s` with `Error: 1440p output needs the Series X profile`. If switching to Series S in the GUI launcher while `Warm Shaders` is enabled, click **Export `vktory.local.ps1`** (or comment out `$env:VICTORY_RENDER_1080P = "1"` in `vktory.local.ps1`) so `store-warm.ps1` does not re-inject it.
+- **Ray Tracing:** There is no standalone live emulator flag to strip ray tracing (`VKB_NO_RTBUILD` applies only to `vk-replay`). Running `series-s` puts the title on its Series S preset (RT off by default), or you can select the non-RT *Performance* mode inside the game's graphics settings.
+
+### In-Game Hotkeys & Overlays
+
+| Key | Action |
+|---|---|
+| `F1` *(or `L3+R3` when `VICTORY_MENU_PAD=1`)* | Open/close the **7-page Vulkan Settings Menu** (`PICTURE`, `VULKAN / PERF`, `DISPLAY & HUD`, `STATS PANEL`, `CONTROLS`, `TOOLS`, `ADVANCED`). Changes persist to `%LOCALAPPDATA%\victory\victory-settings.txt` (precedence: `CLI / explicit env > victory-settings.txt > defaults`) |
+| `F2` | Toggle the **Vulkan Bottleneck Advisor** overlay |
+| `F3` | Toggle the **Vulkan Stats Panel** (FPS, p99/max frame times, draws/dispatches, shader compiles, VRAM/GTT usage, PC RAM/CPU%, and 2-minute sparklines) |
+| `F8` | Toggle vehicle camera auto-center in mouse mode (`VICTORY_VEHICLE_AUTO_CENTER`) |
+| `F9` | Log a marker in `vk.log` and capture a screenshot (`shot-*`) into the active run folder |
+| `F10` | Toggle mouse capture |
+| `[` / `]` | Decrease / increase live mouse sensitivity |
+
+### Run Outputs & Logs
+
+Every launch creates a timestamped run directory under `%LOCALAPPDATA%\victory\runs\<YYYYMMDD-HHMMSS>\` containing:
+- `log.txt` — PE loader & HLE stdout
+- `vk.log` — `vkback` & `umem` renderer/memory diagnostics
+- `stderr.txt` / `loud.txt` — error output & rule-32 loud-error summary (`loud-summary.py`)
+- `store-warm.txt` — pre-run shader warming log
+- `build.txt` — git commit info from `commit.txt`
+- `shot-*` — F9 screenshots
+
+---
+
+## Environment Variable & Options Reference
+
+All `greenfield/` and `crates/victory-gpu/` toggles are also tracked in [greenfield/tools/policy/toggles.txt](greenfield/tools/policy/toggles.txt).
+
+### Paths, Build & Launch
+
+| Variable | Default | Description |
+|---|---|---|
+| `VKTORY_GAME_DIR` | *(required)* | Folder containing your copy of the title |
+| `VKTORY_TITLE_EXE` | *(required)* | Title executable filename inside `VKTORY_GAME_DIR` |
+| `VICTORY_BCPACK_TABLES` | *(required for BCPack)* | Path to your `bcpack-tables.bin` constant tables file |
+| `VICTORY_HOME` | `%LOCALAPPDATA%\victory` | Root directory for `victory-settings.txt` and `bindings.ini` |
+| `VKTORY_DATA` | `%LOCALAPPDATA%\victory` | Base data directory for shader store, `vkback\dxil-probe.exe`, and `deps` |
+| `VKTORY_BIN` | `%LOCALAPPDATA%\victory\bin` | Directory where `build.ps1` stages binaries and `play.ps1` launches from |
+| `VKTORY_RUNS` | `%LOCALAPPDATA%\victory\runs` | Directory where timestamped run logs and screenshots are written |
+| `VKTORY_JOBS` | `6` | Parallel job count passed to `cargo` / CMake by build scripts |
+| `DXIL_SPIRV_COMMIT` | `b540c8a2484eecc7c2155994c806bbd8a8706f41` | Pinned `dxil-spirv` commit checked out by `build-dxil-probe.ps1` |
+| `STORE_WARM` | `1` *(in `play.ps1`)* | Set to `0` to skip `store-warm.ps1` (`vk-store warm`) before launch |
+| `AUTOPRESS` | `1` *(in `play.ps1`)* | Set to `0` to disable automatic title-screen keypresses during boot |
+| `VKB_DXIL_PROBE` | `<BinDir>\dxil-probe.exe` | Override path to `dxil-probe.exe` |
+| `VKB_SHADER_STORE` | `~/.local/share/victory/shader-store` / data dir | Folder for shared shader store; set `0` to disable recording/warming |
+| `VKB_LIVE_CACHE` | `<store>\db` | Folder for per-key SQLite shader translation databases |
+| `VKB_TRANSLATE_DIR` | `<BinDir>\translate-dir.exe` | Override path to `translate-dir.exe` |
+| `GLSLC` | `glslc` on `PATH` | Compiler used by `vkback`'s `build.rs` for `.comp`/`.vert`/`.frag` shaders |
+
+### Console, Resolution, Display & Frame Pacing
+
+| Variable | Default | Description |
+|---|---|---|
+| `VKTORY_CONSOLE` | `series-x` | Console model reported to title: `series-x` (13.5 GB / 4K) or `series-s` (8 GB / lower res) |
+| `VICTORY_RENDER_1080P` | unset | `1` = patch retail Series X executable for 1080p scene rendering + 1440p output *(requires `series-x`)* |
+| `VICTORY_NATIVE_1440P` | unset | `1` = patch retail Series X executable for native `2560x1440` SDR output *(requires `series-x`)* |
+| `VICTORY_NATIVE_SIZE` | `2560x1440` | Custom `WxH` target resolution used with `VICTORY_NATIVE_1440P` / `VICTORY_MENU_RES` |
+| `VICTORY_NATIVE_WIDE` | unset | `1` = experimental ultrawide aspect scaling at 1440p height |
+| `VICTORY_DISPLAY` | `borderless` | Startup window mode: `borderless`, `fullscreen`, or `windowed` |
+| `VICTORY_DISPLAY_MODE` | `3840x2160` | Reported console display dimensions |
+| `VICTORY_FULLSCREEN` | `keep` | Fullscreen aspect handling: `keep`, `fill`, or `stretch` |
+| `VICTORY_FULLSCREEN_BARS` | `1` | `0` = disable aspect letterbox/pillarbox bars in fullscreen |
+| `VICTORY_FRAME_INTERVAL_MS` | Title default | Target frame pacer interval in ms (e.g. `16.667` for 60 fps, `0` = uncapped) |
+| `VICTORY_FRAME_INTERVAL_US` | unset | Target frame pacer interval in microseconds |
+| `VICTORY_FRAME_INTERVAL_DRAWS` | unset | Apply frame interval override only on frames with `>= N` draws (keeps intro videos at 30 fps) |
+| `VICTORY_TITLE_FPS` | auto from interval | Override simulation step cap (`off` or numeric FPS) |
+| `VICTORY_MENU_FPS` | `none` | Live & saved F1 menu FPS limit (`none`, `120`, `60`, `30`) |
+| `VKB_PRESENT_MODE` | `auto` | Live Vulkan swapchain present mode: `auto`, `immediate`, `mailbox`, or `fifo` |
+| `VICTORY_SHADOW_LIFT` | `0` | Live dark-shadow lift percentage (`0..=100`) in Vulkan present scaling shader |
+
+### GPU, Memory, VRAM & `umem`
+
+| Variable | Default | Description |
+|---|---|---|
+| `VICTORY_HOST_GPU` | `nvidia` on Windows | Shader lowering target: `nvidia` (Wave32, non-RDNA) or `amd` (Wave64, RDNA) |
+| `VICTORY_ADAPTER` | auto (discrete GPU) | Select Vulkan GPU by device index or case-insensitive name substring |
+| `VICTORY_VRAM_BUDGET_MB` | Vulkan heap budget | Cap reported device-local VRAM budget in MiB (minimum `2048`) |
+| `VKB_GTT_BUDGET_GB` | OS shared GPU budget | Override GTT (shared memory) budget ceiling in GiB for texture residency |
+| `VKB_ARENA_BLOCK_MB` | `256` (`128` if VRAM `< 12 GiB`) | Override `vkback` texture arena allocation block size in MiB (`>= 4`) |
+| `VICTORY_KEEP_RAM_GB` | unset | Minimum Windows working-set RAM floor in GiB (`SetProcessWorkingSetSizeEx`) |
+| `UMEM_LAZY_COMMIT_MB` | `4` | Windows lazy `SEC_RESERVE` chunk size in MiB for virtual pool mappings (`0` = eager commit) |
+| `UMEM_EVICT` | `1` | Windows background/OOM tiered LRU eviction of idle `umem` chunks back to CPU-only (`0` = off) |
+| `UMEM_VRAM_POOL` | `1` | Windows placement of GPU-only pool chunks into `DEVICE_LOCAL` VRAM when headroom exists (`0` = off) |
+| `UMEM_LAZY_UNBIND` | `0` | `1` = delay sparse GPU unbinds up to `UMEM_LAZY_UNBIND_MS` (perf opt-in; forced off by `UMEM_STRICT=1`) |
+| `UMEM_LAZY_UNBIND_MS` | `1000` | Grace period in ms for `UMEM_LAZY_UNBIND` |
+| `UMEM_BIND_COALESCE` | `1` | `0` = flush instead of replacing duplicate pending binds on the same range (runtime toggleable) |
+| `UMEM_BIND_MERGE` | `1` | `0` = disable merging contiguous `SparseMemoryBind` ranges before `vkQueueBindSparse` (runtime toggleable) |
+| `VKB_PIPE_THREADS` | `3` during play | Pipeline compilation worker threads (scales up while waiting/warming) |
+| `VKB_REC_THREADS` | auto | Command-list Vulkan recording worker threads (`1` = record all commands on renderer thread) |
+| `VKB_SHADER_OVERLAY` | `1` | `"Compiling shaders N/M"` overlay banner (`0` hides text while draws still wait) |
+| `VKB_TEXTURE_SWEEP` | `1` | `0` = disable idle texture eviction sweeps in `residency.rs` |
+
+### Shader Translator & Cache
+
+| Variable | Default | Description |
+|---|---|---|
+| `VICTORY_HOST_FLOAT` | `1` on NVIDIA Wave32 | `0` = disable NVIDIA-native float lowering (`MAX_MIN \| LEGACY \| MED3 \| ZERO_SIGN`) for A/B testing |
+| `VICTORY_SHADER_LOOP_LIMIT` | `4096` *(in `play.ps1`)* | Loop trip/unroll bound passed to the shader translator |
+| `VICTORY_SHADER_CACHE_DAYS` | unset | Prune unused cached shader entries older than N days at startup |
+| `VICTORY_KEEP_OLD_SHADERS` | unset | `1` = keep older translator shader caches across `TRANSLATOR_VERSION` upgrades |
+| `VICTORY_CLEAR_SHADERS` | unset | `1` = one-shot clear of PE shader cache & `.vkcache` files on next start |
+| `VICTORY_PRELOAD_SHADERS` | unset | `1` = one-shot shader store warm before launching |
+| `VICTORY_LEAVE_OUT` | unset | Comma/whitespace-separated shader or pipeline hashes to skip |
+| `VKB_SKIP_FILE` | unset | File containing pipeline/shader hashes to skip |
+| `VICTORY_WATER_TILE_APPEND` | `1` | `0` = disable Wave32 water tile-append rewrite |
+| `VICTORY_WATER_LOCAL_PLAIN` | `1` | `0` = disable routing local-light water tiles through the plain `_Tiled` pass |
+| `VICTORY_WATER_ALL_WRITE` | `1` | `0` = disable Wave32 water light-writer rewrite |
+| `VICTORY_MINMAX_NONZERO` / `VICTORY_MED3_CLAMP` / `VICTORY_NAN_SCRUB` / `VICTORY_HDR_CLAMP` | translator defaults | Shader float/clamp/NaN lowering switches (folded into translation fingerprint) |
+
+### Input, Audio & Desktop Comfort
+
+| Variable | Default | Description |
+|---|---|---|
+| `VICTORY_CONTROLS` | auto | Input preference (e.g. `keyboard` for mouse & keyboard) |
+| `VICTORY_MNK` | unset (`1` in launcher) | `1` = enable customizable `bindings.ini` mouse & keyboard mapping |
+| `VICTORY_MNK_BINDINGS` | `<home>\bindings.ini` | Explicit path to `bindings.ini` (hot-reloaded by F1 Controls) |
+| `VICTORY_NATIVE_MOUSE` | `1` | `0` = disable raw-input 1:1 mouse aiming hook |
+| `VICTORY_MENU_MOUSE` | `1` | `0` = disable interactive cursor support in menus/map/radial wheels |
+| `VICTORY_VEHICLE_AUTO_CENTER` | `0` | `1` = keep automatic vehicle camera centering active in mouse mode (synced with `F8`) |
+| `VICTORY_SHOW_KEYS` | `1` | `1` = render keyboard/mouse button prompts in Scaleform UI when in MNK mode |
+| `VICTORY_DUALSENSE` | `0` | `1` = enable DualSense/DualShock 4 HID controller driver & rumble |
+| `VICTORY_HID_PADS` | `1` | `0` = disable Sony HID driver opt-out in `gameinput/hid.rs` |
+| `VICTORY_GENERIC_PADS` / `VICTORY_GAMEPAD_SHIM` | `0` | `1` = enable generic USB HID pad / XInput shim routing |
+| `VICTORY_MENU_PAD` | unset | `menu` = pad navigation inside F1 menu; `1` = also allow `L3+R3` chord to open F1 |
+| `VICTORY_DSP_CONVOLVE` | `1` | `0` = disable async AVX2+FMA mono FFT DSP convolution (reverb, phones, TVs) |
+| `VICTORY_DSP_GAIN` | `1.0` | Output gain multiplier for DSP convolution |
+| `VICTORY_XMA_PRIORITY` | unset | Adjust XMA audio worker thread priority |
+| `VICTORY_GAMERTAG` | default | Override player gamertag reported by `xuser` |
+| `VICTORY_SKIP_BINK` / `VICTORY_SKIP_MOVIES` | off | `1` / `all` skips Bink intro movies on startup |
+| `VICTORY_ICON` / `VICTORY_DARK_TITLE` / `VICTORY_DPI_AWARE` / `VICTORY_IME_ENGLISH` / `VICTORY_KEEP_AWAKE` | `1` | Desktop comfort toggles (`0` to opt out: title icon, dark titlebar, Per-Monitor V2 DPI, English IME lock, prevent display sleep) |
+
+### Overlays, Settings & Save Tools
+
+| Variable | Default | Description |
+|---|---|---|
+| `VICTORY_MENU_FILE` | `%LOCALAPPDATA%\victory\victory-settings.txt` | Path to persistent F1 settings file |
+| `VICTORY_MENU_CONSOLE` | saved from F1 | Saved console profile (`series-x` / `series-s`) |
+| `VICTORY_MENU_RES` | `native` | Saved resolution selector (`native`, `720p`, `1080p`, `1440p`, `4k`) |
+| `VICTORY_ADVISOR` | `0` | `1` = show F2 Vulkan Bottleneck Advisor at launch |
+| `VICTORY_PANEL` | `0` | `1` = show F3 Vulkan Stats Panel & sparklines at launch |
+| `VICTORY_PANEL_SECTIONS` | all | Comma-separated visible sections on F3 Stats Panel |
+| `VICTORY_FPS_LINE` | `0` | `1` = show compact top-left FPS pill |
+| `VICTORY_OVERLAY_OPACITY` | `25` | Overlay glass opacity percentage (`0`, `25`, `50`, `75`) |
+| `VICTORY_SAVE_DATA` / `VICTORY_SAVE_SHARE` | `<data>\<title id>` / `<game>\Saves` | Active save directory and ZIP export/import folder used by F1 Tools |
+
+### HLE, DirectStorage, Preflight & Watchdog
+
+| Variable | Default | Description |
+|---|---|---|
+| `VICTORY_ALLOW_MODDED` | `0` | `1` = allow modified title executables |
+| `VICTORY_SKIP_FILE_CHECK` | `0` | `1` = skip startup package file verification |
+| `VICTORY_ARCHIVE_CHECK` | `1` | `0` = skip `.rpf` archive header verification on startup |
+| `VICTORY_TITLE_WATCHDOG` | `0` | `1` = keep the title's 30 s stall watchdog active (silenced by default to avoid traps during shader stalls) |
+| `VICTORY_QUIET_WATCHDOG` | `1` | `1` = suppress periodic watchdog log spam |
+| `VICTORY_STARTUP_PRIORITIES` / `VICTORY_TITLE_AFFINITY` / `VICTORY_TITLE_SLOW_SPREAD` | defaults | Title thread scheduling & CPU affinity (`fast`/`free`/`keep`) in `kernel.rs` |
+| `VICTORY_FILE_BUFFERED` / `VICTORY_READ_BOUNCE` | `0` | File I/O buffering and 8 MiB user bounce buffer options in `files.rs` |
+| `VICTORY_DSTORAGE_*` | defaults | DirectStorage staging/queue controls (`_STAGING_MB`, `_STAGING_NEXT`, `_WORKERS`, `_PRIORITY`, `_POLL_WAIT_US`, `_BUFFERS`, `_BUFFER_BUDGET`) |
+
+### Diagnostics & Debugging
+
+| Variable | Default | Description |
+|---|---|---|
+| `VKB_STATS` | `1` *(in `play.ps1`)* | `1` = print per-present `vk.log` pipeline, memory, and `umem` statistics |
+| `VKB_STRICT` / `UMEM_STRICT` | `0` | `1` = abort on rule-32 errors / disable lazy unbinds so GPU faults surface immediately |
+| `VKB_SYNC` / `VKB_SYNC_OPS` | `0` | `1` = global sync / submit-and-wait per op (slow; used to isolate hangs/device lost) |
+| `VKB_NO_PIPELINE_CACHE` | `0` | `1` = ignore disk `VkPipelineCache` |
+| `VKB_LAT` | `0` | `1` = record per-frame latency trace (`greenfield/tools/frec/frames.py`) |
+| `VKB_POOL_TRIM_MS` | auto | Command-pool trim interval in ms (`0` = trim every retire) |
+| `UMEM_MEMREPORT` | `0` | `1` = print per-owner GPU memory breakdown in memory logs |
+| `UMEM_TIMELINE` / `UMEM_BINDLOG` | `0` | `1` = record title-memory hole classifications / detailed sparse bind logs |
+| `VKB_LIVE_SHOT` | `<RunDir>\shot` | Prefix for F9 screenshots and `.toggle` / `.watch` trigger files |
+| `VICTORY_TIMER_LOG` / `VICTORY_FAULT_ASK` | `0` | `1` = log frame pacing timer samples / always call `VirtualQuery` on unguarded write faults |
+| `RUST_LOG` | unset | Standard `tracing_subscriber` log filter |
+
+---
+
+## Differences Between Original VKtory and VKtory-Nvidia
+
+Upstream **VKtory** targets **Linux + AMD RDNA4 (RX 9070 XT) under Wine/Proton + Mesa RADV**, with 16 GB+ VRAM and Wave64 hardware subgroups. **VKtory-Nvidia** adapts the entire stack to run natively on **Windows 10/11 + NVIDIA GPUs**:
+
+| Area | Original VKtory (Upstream) | VKtory-Nvidia |
+|---|---|---|
+| **OS & Bridge** | Windows PE inside Wine/Proton talking to Linux `libvkback_unix.so` (`unixlib`) | Native Windows `victory.exe` loading `vkback_unix.dll` via `LoadLibraryW` (`vktory_dispatch`) + `VK_KHR_win32_surface` |
+| **Unified Memory (`umem`)** | Linux `memfd`/`dma-buf` + `mmap(MAP_FIXED)` + `USERFAULT` assumptions | Win32 `CreateFileMappingW` + `VirtualAlloc2(MEM_RESERVE_PLACEHOLDER)` + `MapViewOfFile3` / `UnmapViewOfFile2` + `VK_EXT_external_memory_host`, placeholder split/coalescing, and contiguous `Lookup::extend` mapping coalescing |
+| **WDDM 16 GB RAM Cap** | Assumes large Linux GTT (~15+ GB) | Handles WDDM's 50% physical RAM shared GPU cap (~7.3–7.9 GiB on 16 GB PCs) via 4 MiB `SEC_RESERVE` lazy chunks, Vectored Exception Handler materialization, single-flush batched LRU chunk eviction (`UMEM_EVICT`), CPU-only OOM fallback, and `DEVICE_LOCAL` VRAM pool placement (`UMEM_VRAM_POOL`) |
+| **8 GB VRAM & ReBAR** | Tuned for 16 GB VRAM / RADV BAR | Non-ReBAR 214 MiB BAR fallback for `dbuf0` (~240 MiB); adaptive 128 MiB arena blocks on `< 12 GiB` GPUs with empty-block reclamation; 25% free VRAM headroom + 88% WDDM VRAM usage ceiling |
+| **NVIDIA Vulkan Quirks** | Fixed 64-lane subgroups (`VUID` mismatch on NVIDIA); per-pipeline samplers; `D16_UNORM_S8_UINT`; 4 B uniform/storage alignment | Conditional `RequiredSubgroupSize` when `min == max == 32`; canonical `SamplerPool` deduplication (respecting NVIDIA's `maxSamplerAllocationCount = 4000`); `D16S8` probe falling back to `D32_SFLOAT_S8_UINT`; separate CBV vs SRV/UAV alignment (`view_align(cbv)`); skip opaque BDA capture replay on `0x10de` |
+| **Shader Lowering** | RDNA Wave64 (`is_rdna = true`), RADV subgroup rules | Default Windows `nvidia` Wave32 profile (`VICTORY_HOST_GPU`), Wave64→Wave32 folded lowering, Wave32 water/particle shader rewrites, NVIDIA native float lowering (`VICTORY_HOST_FLOAT`), `dxil-probe.exe` MSVC build (`--subgroup-min 32 --subgroup-max 32`) |
+| **Windows Runtime Fixes** | Wine `d3d12.dll` / X11/Xwayland windowing | Inbox Win10 `d3d12.dll` root-signature flag mask (`0x3ff`), DWM `DisableProcessWindowsGhosting`, keep-awake, case-insensitive file lookup, `odd-origin blend.frag` OOB guard, prewarm pipeline + 30 s `VkPipelineCache` persistence |
+| **User Experience** | Shell scripts (`tools/*.sh`) + `vktory.conf` | Full WPF GUI launcher (`tools/launcher.ps1`), F1 7-page Vulkan settings menu, F2 advisor, F3 telemetry panel, KBM prompts, DualSense/DS4 HID, async AVX2 audio DSP, Series X 1080p/1440p render patches |
+
+See [docs/learnings/nvidia-windows.md](docs/learnings/nvidia-windows.md) for measured RTX 3070 benchmarks and hardware notes (including cross-SM `vk-scopetest` L1 coherence verification).
+
+---
+
+## Additions from Other Versions & Community Forks
+
+In addition to direct native Windows/NVIDIA engineering, this repository incorporates upstream updates and ported community fork features adapted cleanly to `vkback` / `umem`:
+
+- **From upstream [`vktory6/VKtory`](https://github.com/vktory6/VKtory):**
+  - Renderer CPU hot-path optimizations: zero-copy `ViewRef`/`ResolvedRef`, flat primary view-heap table, fused `Job::Null`/address updates, per-slot dirty masks (`SlotMasks`), negative `SlotCache` miss caching, and FIFO idle texture sweep queues (`idle::Unnamed`).
+  - Per-heap VRAM/GTT residency splitting (`let_go_from` / `back_to_vram`), off-thread debug trigger polling (`vkback-triggers`), non-blocking bounded `bindlog` channel, striped `SentSlots` batch heap sync, null-descriptor fallback cleanup, BVH whole-triangle node reads, raw twin DXIL fix, and Vulkan validation/sync fixes.
+
+- **Adapted from `VIctory-NVIDIA` (`trustno1-coder`):**
+  - In-process Vulkan-native **F1 Settings Menu**, **F2 Bottleneck Advisor**, **F3 Stats Panel**, persistent `victory-settings.txt`, and ZIP save export/import (`save_share.rs`).
+  - Native 1:1 mouse aiming (`mousehook`), customizable `bindings.ini` (`mnk`), Scaleform GFx keyboard/mouse button prompts, generic/Stadia/DualSense controller support & XInput shim, desktop window polish (icon, dark title bar, DPI awareness, English IME, Bink skip).
+  - Wave64→Wave32 folded lowering (`fold.rs`, `cost.rs`) and DXIL bitcode optimizer upgrades (`LICM`, `single_latches`, iterative `Bdd::ite`).
+  - Pipeline/shader skiplist (`VICTORY_LEAVE_OUT`), HLE/DirectStorage/buffered-file/bounce-read controls, watchdog silencing (`VICTORY_TITLE_WATCHDOG`), `VICTORY_ADAPTER` GPU picker, `VICTORY_VRAM_BUDGET_MB`, draw-gated `VICTORY_FRAME_INTERVAL_DRAWS`, preflight archive/file checks, and shader cache pruning (`VICTORY_SHADER_CACHE_DAYS`).
+
+- **Adapted from `foxhound` (`readmet3xt-lab/foxhound`) & `cool_fox` (`DoubleGhosty/cool_fox`):**
+  - Asynchronous partitioned-FFT AVX2+FMA mono audio DSP convolver (`crates/victory-hle/src/modules/dsp/convolve.rs`), restoring reverb, TVs, and phone-call audio.
+  - Retail Series X `native_1440p` / `VICTORY_RENDER_1080P` render patches (`apps/victory/src/native_1440p.rs`) and frame-rate cap unlocker (`crates/victory-loader/src/frame_rate.rs`).
+  - DualShock 4 / DualSense / DualSense Edge USB + Bluetooth HID & rumble (`crates/victory-hle/src/modules/gameinput/hid.rs`).
+  - Wave32 water tile-append/light-writer passes and NVIDIA native float lowering (`VICTORY_HOST_FLOAT`).
+
+---
+
+## Credits & License
+
+VKtory-Nvidia builds upon the work of many authors and open-source projects:
+
+- **[VIctory](https://github.com/Marvisak/VIctory)** — Created and maintained by **Marvisak (Marvis)** alongside all VIctory contributors listed in [CREDITS.md](CREDITS.md).
+- **[VKtory](https://github.com/vktory6/VKtory)** — Upstream direct-Vulkan renderer (`vkback`), unified memory (`umem`), `frame`, `vicrec`, and ongoing optimization/correctness work.
+- **Community Forks:**
+  - **VIctory-NVIDIA** (`trustno1-coder`) — F1/F2/F3 UI & persistent settings concepts, Wave32/DXIL optimizations, native KBM/prompts/controllers, adapter/budget/cache controls.
+  - **foxhound** (`readmet3xt-lab/foxhound`) & **cool_fox** (`DoubleGhosty/cool_fox`) — AVX2 audio DSP convolver, native 1440p/1080p Series X patches, FPS unlocker, DualSense HID, NVIDIA Wave32 shader fixes.
+  - **fxceless**, **Duff**, **avatarmanz**, **Belobug**, **DexNom**, **Slaktarn700**, **Texbirds**, **myokex** (`victory-amd`), and **XCL** (`ivall`) — community fixes and research documented in [CREDITS.md](CREDITS.md).
+- **Dependencies & Prior Art:** **dxil-spirv** ([HansKristian-Work/dxil-spirv](https://github.com/HansKristian-Work/dxil-spirv), MIT), **vkd3d-proton**, **DXVK**, **shadPS4**, **Wine/Proton**, **LunarG Vulkan SDK / shaderc (`glslc`)**, and **ash**.
+- *Disclosure:* Portions of the native Windows/NVIDIA backend porting, launcher tooling, and cross-fork integrations were developed with AI coding assistance.
+
+**License:** GNU General Public License v3.0 or later ([LICENSE](LICENSE)), matching VIctory and upstream VKtory. Existing copyright notices in individual source files remain unchanged; full contributor attribution is preserved in [CREDITS.md](CREDITS.md).
