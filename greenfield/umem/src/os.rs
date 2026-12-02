@@ -458,12 +458,51 @@ mod imp {
         }
     }
 
-    /// Commits a mapped `SEC_RESERVE` section view at `[at, at + len)` read-write so CPU accesses succeed.
-    pub(crate) unsafe fn commit_view(at: usize, len: u64) -> Result<()> {
-        if unsafe { VirtualAlloc(at as *const c_void, len as usize, MEM_COMMIT, PAGE_READWRITE) }.is_null() {
-            return Err(os_err());
+    /// Invokes `f(sub_at, sub_len)` split along individual tracked `MapViewOfFile3` views overlapping
+    /// `[at, at + len)`, filling any gaps directly. Win32 `VirtualAlloc(MEM_COMMIT)` and `VirtualProtect`
+    /// fail with `ERROR_INVALID_ADDRESS` when a call spans across two adjacent mapped views.
+    fn for_each_view_subrange(at: usize, len: usize, mut f: impl FnMut(usize, usize) -> Result<()>) -> Result<()> {
+        if len == 0 {
+            return Ok(());
+        }
+        let end = at.saturating_add(len);
+        let parts: Vec<(usize, usize)> = {
+            let v = views();
+            v.range(..end)
+                .rev()
+                .take_while(|(&s, e)| s + e.len > at)
+                .map(|(&s, e)| {
+                    let lo = s.max(at);
+                    let hi = (s + e.len).min(end);
+                    (lo, hi - lo)
+                })
+                .collect()
+        };
+        if parts.is_empty() {
+            return f(at, len);
+        }
+        let mut cur = at;
+        for (sub_at, sub_len) in parts.into_iter().rev() {
+            if sub_at > cur {
+                f(cur, sub_at - cur)?;
+            }
+            f(sub_at, sub_len)?;
+            cur = sub_at + sub_len;
+        }
+        if cur < end {
+            f(cur, end - cur)?;
         }
         Ok(())
+    }
+
+    /// Commits a mapped `SEC_RESERVE` section view at `[at, at + len)` read-write so CPU accesses succeed.
+    pub(crate) unsafe fn commit_view(at: usize, len: u64) -> Result<()> {
+        for_each_view_subrange(at, len as usize, |sub_at, sub_len| {
+            if unsafe { VirtualAlloc(sub_at as *const c_void, sub_len, MEM_COMMIT, PAGE_READWRITE) }.is_null() {
+                return Err(os_err());
+            }
+            Ok(())
+        })
     }
 
     /// Whether `at` is currently committed and CPU-accessible (`PAGE_READWRITE`).
@@ -504,11 +543,14 @@ mod imp {
 
     pub(crate) unsafe fn protect(at: usize, len: usize, prot: Prot) -> Result<()> {
         let _t = crate::span!("sys VirtualProtect");
-        let mut old = 0u32;
-        if unsafe { VirtualProtect(at as *const c_void, len, win_prot(prot), &mut old) } == 0 {
-            return Err(os_err());
-        }
-        Ok(())
+        let wp = win_prot(prot);
+        for_each_view_subrange(at, len, |sub_at, sub_len| {
+            let mut old = 0u32;
+            if unsafe { VirtualProtect(sub_at as *const c_void, sub_len, wp, &mut old) } == 0 {
+                return Err(os_err());
+            }
+            Ok(())
+        })
     }
 
     pub fn reserve(at: Option<usize>, len: u64) -> Result<usize> {

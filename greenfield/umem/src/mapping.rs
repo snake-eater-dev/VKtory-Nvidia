@@ -28,10 +28,11 @@
 //! `Section::window`, one kept view instead of one per DirectStorage write).
 
 use crate::lockwait;
-use crate::lookup::PAGE;
+use crate::lookup::{PAGE, RecordData};
 use crate::os::{self, Backing};
-use crate::{Block, BlockState, Error, Extent, Kind, Memory, Pool, PoolState, Prot, Result, State};
+use crate::{Block, BlockState, Error, Extent, Kind, Mapping, Memory, Pool, PoolState, Prot, Result, State};
 use crate::{WIN_SHIFT, WIN_SIZE};
+use ash::vk;
 use std::collections::BTreeSet;
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::MutexGuard;
@@ -822,5 +823,133 @@ impl Memory {
         drop(st);
         self.finish_unmap(&removed, claim);
         Ok(())
+    }
+}
+
+impl Memory {
+    /// Enter a mapping into the lookup (and queue its bind), coalescing with an immediately
+    /// preceding contiguous mapping over the same chunk/window/CPU-mode so per-page 64 KiB views
+    /// do not trigger quadratic `set_runs_before` walks or inflate `st.maps`.
+    pub(crate) fn insert_mapping(&self, st: &mut State, start: usize, len: u64, block: u64, chunk: u32, chunk_off: u64, bind: bool, cpu: bool) -> Result<()> {
+        let _t = crate::span!("book insert_mapping");
+        let host_only = st.in_host(start, len);
+        let tail_run = st
+            .maps
+            .get(&(start + len as usize))
+            .filter(|n| n.chunk == chunk && n.chunk_off == chunk_off + len)
+            .map_or(0, |n| n.run);
+        let same_win = (start as u64) >> WIN_SHIFT == (start as u64 + len - 1) >> WIN_SHIFT;
+
+        if same_win {
+            let prev_start_opt = st
+                .maps
+                .range(..start)
+                .next_back()
+                .filter(|&(&ps, p)| {
+                    ps + p.len as usize == start
+                        && p.block == block
+                        && p.chunk == chunk
+                        && p.chunk_off + p.len == chunk_off
+                        && p.cpu == cpu
+                        && st.in_host(ps, p.len) == host_only
+                        && ((ps as u64) >> WIN_SHIFT) == ((start as u64) >> WIN_SHIFT)
+                        && (host_only || p.recs.len() == 1)
+                })
+                .map(|(&ps, _)| ps);
+            if let Some(prev_start) = prev_start_opt {
+                let new_len = st.maps[&prev_start].len + len;
+                let new_run = new_len + tail_run;
+                if !host_only {
+                    let rec = st.maps[&prev_start].recs[0].0;
+                    self.lookup.extend(rec, start as u64, len, new_len, new_run).map_err(Error::Invalid)?;
+                    st.maps.get_mut(&prev_start).unwrap().recs[0].2 = new_len;
+                }
+                crate::timeline::mapped(start as u64, len);
+                if bind && !host_only {
+                    let mem = st.chunks[&chunk].memory;
+                    if mem != vk::DeviceMemory::null() {
+                        let _q = crate::span!("book queue_bind");
+                        self.queue_bind(st, start, len, mem, chunk_off)?;
+                    }
+                }
+                {
+                    let prev = st.maps.get_mut(&prev_start).unwrap();
+                    prev.len = new_len;
+                    prev.run = new_run;
+                }
+                st.stats.maps_entered += 1;
+                self.set_runs_before(st, prev_start);
+                self.check_reach(st, start, len);
+                return Ok(());
+            }
+        }
+
+        let mut recs = Vec::new();
+        // The run goes on into the mapping that follows if it is the chunk's next bytes (a run is always committed
+        // memory in one chunk: `memory_of`; `locate_span` looks further only for a view longer than it).
+        let run = len + tail_run;
+        if !host_only {
+            let (mut s, e) = (start as u64, start as u64 + len);
+            while s < e {
+                let idx = s >> WIN_SHIFT;
+                let hi = e.min((idx + 1) << WIN_SHIFT);
+                let w = self.window(st, idx)?;
+                // (A mapping across a window boundary gives its second record the mapping's run, an
+                // overestimate by the first record's length; `locate_span` cuts at the window's end.)
+                let c = &st.chunks[&chunk];
+                let off = chunk_off + (s - start as u64);
+                let mem_raw = vk::Handle::as_raw(c.memory);
+                let backing_da = crate::evict::chunk_backing_id(chunk) + off;
+                let _l = crate::span!("book lookup insert");
+                let rec = self.lookup.insert(RecordData { start: s, len: hi - s, buffer: vk::Handle::as_raw(w.buffer),
+                    buffer_offset: s - (idx << WIN_SHIFT), device_base: w.da, run, backing: backing_da,
+                    memory: mem_raw, memory_off: off, memory_size: c.size, kind: c.kind.index() as u64 }).map_err(Error::Invalid)?;
+                recs.push((rec, s, hi - s));
+                s = hi;
+            }
+        }
+        crate::timeline::mapped(start as u64, len);
+        if bind && !host_only {
+            let mem = st.chunks[&chunk].memory;
+            if mem != vk::DeviceMemory::null() {
+                let _q = crate::span!("book queue_bind");
+                self.queue_bind(st, start, len, mem, chunk_off)?;
+            }
+        }
+        st.maps.insert(start, Mapping { len, block, recs, chunk, chunk_off, run, cpu });
+        if !host_only {
+            st.chunks.get_mut(&chunk).unwrap().title_views += 1;
+        }
+        st.stats.maps_entered += 1;
+        self.set_runs_before(st, start);
+        st.blocks.get_mut(&block).unwrap().mappings.insert(start);
+        self.check_reach(st, start, len);
+        Ok(())
+    }
+
+    /// Brings the `run` of the mappings that end at `at` (and of those that run into them) up to
+    /// date after the mappings from `at` on changed.
+    pub(crate) fn set_runs_before(&self, st: &mut State, at: usize) {
+        let _t = crate::span!("book set_runs_before");
+        let mut next = st.maps.get(&at).map(|m| (m.chunk, m.chunk_off, m.run));
+        let mut at = at;
+        loop {
+            let Some((&ms, m)) = st.maps.range(..at).next_back() else { return };
+            if ms + m.len as usize != at {
+                return;
+            }
+            let run = m.len + match next { Some((c, off, r)) if c == m.chunk && off == m.chunk_off + m.len => r, _ => 0 };
+            if run == m.run {
+                return;
+            }
+            let m = st.maps.get_mut(&ms).unwrap();
+            m.run = run;
+            for &(r, _, _) in &m.recs {
+                self.lookup.set_run(r, run);
+            }
+            next = Some((m.chunk, m.chunk_off, run));
+            st.stats.run_updates += 1;
+            at = ms;
+        }
     }
 }

@@ -701,4 +701,47 @@ mod tests {
         m.destroy_pool(pool).expect("destroy_pool");
         assert_eq!(m.budget(Kind::GttCached).held, 0);
     }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_coalesced_per_page_lazy_views_commit_and_unview_cleanly() {
+        use crate::{Config, Kind, Memory, KIB, MIB};
+
+        let m = Memory::new(Config::default()).expect("umem::Memory::new");
+        let pool = m.create_pool(Kind::GttCached, 4 * MIB, 4 * MIB).expect("create_pool");
+        let base = crate::reserve(None, 16 * 64 * KIB).expect("reserve 1 MiB");
+
+        // Map 16 contiguous 64 KiB pages one by one (matching xmem #110's per-page map_view).
+        for i in 0..16u64 {
+            let off = i * 64 * KIB;
+            m.pool_view(pool, off, 64 * KIB, base + off as usize).expect("per-page pool_view");
+        }
+        assert_eq!(m.lock_state().maps.len(), 1, "contiguous per-page views must coalesce into 1 st.maps entry");
+        assert_eq!(m.stats().run_updates, 0, "coalescing must eliminate quadratic set_runs_before rewrites");
+        assert_eq!(
+            m.locate_span(base, 16 * 64 * KIB).unwrap().remaining,
+            16 * 64 * KIB,
+            "lookup run covers all 16 coalesced pages"
+        );
+
+        // Lazy commit & CPU writes across all 16 Win32 views must succeed (for_each_view_subrange).
+        for i in 0..16usize {
+            let p = (base + i * (64 * KIB as usize)) as *mut u64;
+            unsafe { p.write_volatile(0xFACE_0000 + i as u64) };
+        }
+        assert_eq!(m.budget(Kind::GttCached).held, 4 * MIB);
+
+        // Unviewing a middle 64 KiB page splits the coalesced mapping cleanly without disturbing neighbors.
+        m.unview(base + 5 * (64 * KIB as usize), 64 * KIB).expect("unview middle page");
+        assert_eq!(m.lock_state().maps.len(), 2);
+        assert!(m.locate(base + 5 * (64 * KIB as usize)).is_none());
+        assert_eq!(unsafe { ((base + 4 * (64 * KIB as usize)) as *const u64).read_volatile() }, 0xFACE_0004);
+        assert_eq!(unsafe { ((base + 6 * (64 * KIB as usize)) as *const u64).read_volatile() }, 0xFACE_0006);
+
+        m.unview(base, 5 * 64 * KIB).expect("unview left");
+        m.unview(base + 6 * (64 * KIB as usize), 10 * 64 * KIB).expect("unview right");
+        assert!(m.lock_state().maps.is_empty());
+        assert_eq!(m.lock_state().chunks.values().map(|c| c.title_views).sum::<u32>(), 0);
+        m.destroy_pool(pool).expect("destroy_pool");
+    }
 }

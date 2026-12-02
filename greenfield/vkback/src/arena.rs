@@ -4,13 +4,25 @@
 use ash::vk;
 use std::collections::BTreeMap;
 
-/// Size of one block; images larger than a quarter of it get memory of their own. 256 MiB;
-/// `VKB_ARENA_BLOCK_MB` sets it (stress toggle, owner devlost-3: small blocks make many fresh
-/// allocations mid-world, the moment the 2026-11-27 device losses followed (devlost-3.md); removed
-/// once six stressed runs of the fresh-block rule ran clean and it merged).
+/// Default block size for `vram_budget`: 256 MiB on >=12 GiB cards, 128 MiB on <12 GiB cards
+/// (`VKB_ARENA_BLOCK_MB` overrides when set >= 4). Smaller blocks on 8 GB GPUs reduce stranded free
+/// space inside partially used blocks and let empty blocks return cleanly to WDDM.
+pub fn default_block_for_vram(vram_budget: u64) -> u64 {
+    if let Ok(v) = crate::envc!("VKB_ARENA_BLOCK_MB")
+        && let Some(mb) = v.parse::<u64>().ok().filter(|&m| m >= 4)
+    {
+        return mb << 20;
+    }
+    if vram_budget > 0 && vram_budget < (12 << 30) {
+        128 << 20
+    } else {
+        256 << 20
+    }
+}
+
 pub fn block() -> u64 {
     static B: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    *B.get_or_init(|| crate::envc!("VKB_ARENA_BLOCK_MB").ok().and_then(|v| v.parse::<u64>().ok()).filter(|&m| m >= 4).unwrap_or(256) << 20)
+    *B.get_or_init(|| default_block_for_vram(0))
 }
 
 struct Block {
@@ -57,8 +69,8 @@ fn size_sub(sizes: &mut Option<&mut BTreeMap<u64, u32>>, len: u64) {
     }
 }
 
-#[derive(Default)]
 pub struct Arena {
+    block_size: u64,
     blocks: Vec<Block>,
     /// Images made while batches submitted before them may still run: image -> the renderer serial
     /// when made (`made`, `VulkanBackend::hold_new`).
@@ -69,6 +81,12 @@ pub struct Arena {
     maker: Option<Maker>,
     /// Memory types of blocks asked of the maker and not taken yet.
     pending: Vec<u32>,
+}
+
+impl Default for Arena {
+    fn default() -> Self {
+        Self::with_vram_budget(0)
+    }
 }
 
 /// Blocks made ahead on thread `vkback-arena` (boat30-2, 2026-11-29): a 256 MiB vkAllocateMemory took
@@ -88,7 +106,7 @@ struct Maker {
 }
 
 impl Maker {
-    fn start(dev: &ash::Device) -> Option<Maker> {
+    fn start(dev: &ash::Device, block_size: u64) -> Option<Maker> {
         let (ask, asked) = std::sync::mpsc::channel::<u32>();
         let (done, made) = std::sync::mpsc::channel();
         let dev = dev.clone();
@@ -97,7 +115,7 @@ impl Maker {
             .spawn(move || {
                 for ty in asked {
                     let _tag = umem::memreport::tag("vkback arena block");
-                    let m = unsafe { dev.allocate_memory(&vk::MemoryAllocateInfo::default().allocation_size(block()).memory_type_index(ty), None) }.ok();
+                    let m = unsafe { dev.allocate_memory(&vk::MemoryAllocateInfo::default().allocation_size(block_size).memory_type_index(ty), None) }.ok();
                     if done.send((ty, m)).is_err() {
                         if let Some(m) = m {
                             unsafe { dev.free_memory(m, None) };
@@ -112,6 +130,18 @@ impl Maker {
 }
 
 impl Arena {
+    /// Creates an arena sizing its blocks from the device's VRAM budget (128 MiB on <12 GiB cards).
+    pub fn with_vram_budget(vram_budget: u64) -> Self {
+        Self {
+            block_size: default_block_for_vram(vram_budget),
+            blocks: Vec::new(),
+            fresh: Default::default(),
+            later: Vec::new(),
+            maker: None,
+            pending: Vec::new(),
+        }
+    }
+
     /// Image `image` was made with the renderer at `serial`: batches up to it may still run.
     pub fn made(&mut self, image: vk::Image, serial: u64) {
         self.fresh.insert(image, serial);
@@ -124,19 +154,37 @@ impl Arena {
 
     /// Blocks held and bytes free in them (diagnostics).
     pub fn usage(&self) -> (usize, u64) {
-        (self.blocks.len(), self.blocks.iter().map(|b| b.free.values().sum::<u64>()).sum())
+        let live = self.blocks.iter().filter(|b| b.memory != vk::DeviceMemory::null());
+        (live.clone().count(), live.map(|b| b.free.values().sum::<u64>()).sum())
     }
 
     /// The free bytes of the blocks whose memory type `keep` takes.
     pub fn free_where(&self, keep: impl Fn(u32) -> bool) -> u64 {
-        self.blocks.iter().filter(|b| keep(b.ty)).map(|b| b.free.values().sum::<u64>()).sum()
+        self.blocks
+            .iter()
+            .filter(|b| b.memory != vk::DeviceMemory::null() && keep(b.ty))
+            .map(|b| b.free.values().sum::<u64>())
+            .sum()
     }
 
     /// Blocks with nothing in them, and the largest free range of any block (diagnostics: what
     /// freeing empty blocks would give back, and how fragmented the free bytes are).
     pub fn empty_and_largest(&self) -> (usize, u64) {
-        let empty = self.blocks.iter().filter(|b| b.free.get(&0) == Some(&block())).count();
-        (empty, self.blocks.iter().flat_map(|b| b.free.values().copied()).max().unwrap_or(0))
+        let bs = self.block_size;
+        let empty = self
+            .blocks
+            .iter()
+            .filter(|b| b.memory != vk::DeviceMemory::null() && b.free.get(&0) == Some(&bs))
+            .count();
+        (
+            empty,
+            self.blocks
+                .iter()
+                .filter(|b| b.memory != vk::DeviceMemory::null())
+                .flat_map(|b| b.free.values().copied())
+                .max()
+                .unwrap_or(0),
+        )
     }
 }
 
@@ -217,13 +265,14 @@ impl Arena {
     /// keep a descriptor's resource alive and resident for the work that reads it, and there the
     /// heap memory exists before any descriptor names it.
     pub fn alloc(&mut self, dev: &ash::Device, ty: u32, req: vk::MemoryRequirements, done: u64, next: u64) -> Got {
-        if req.size > block() / 4 {
+        let bs = self.block_size;
+        if req.size > bs / 4 {
             return Got::Own;
         }
         let mut got = None;
         // (A block whose largest free range is shorter than the image is passed: the first fit would
         // scan all its ranges for nothing.)
-        for (i, b) in self.blocks.iter_mut().enumerate().filter(|(_, b)| b.ty == ty && b.ready <= done) {
+        for (i, b) in self.blocks.iter_mut().enumerate().filter(|(_, b)| b.memory != vk::DeviceMemory::null() && b.ty == ty && b.ready <= done) {
             if b.largest() < req.size {
                 continue;
             }
@@ -232,7 +281,7 @@ impl Arena {
                 break;
             }
         }
-        let spare = self.blocks.iter().filter(|b| b.ty == ty && b.ready > done).map(|b| b.ready).min();
+        let spare = self.blocks.iter().filter(|b| b.memory != vk::DeviceMemory::null() && b.ty == ty && b.ready > done).map(|b| b.ready).min();
         let Some((m, off, piece)) = got else {
             if let Some(r) = spare {
                 return Got::Wait(r);
@@ -244,10 +293,10 @@ impl Arena {
             return if self.new_block(dev, ty, next) { Got::Wait(next) } else { Got::Own };
         };
         // The next block, asked of the maker while this one still has room.
-        let room: u64 = self.blocks.iter().filter(|b| b.ty == ty && b.ready <= done).map(Block::largest).max().unwrap_or(0);
-        if spare.is_none() && room < block() / 2 && !self.pending.contains(&ty) {
+        let room: u64 = self.blocks.iter().filter(|b| b.memory != vk::DeviceMemory::null() && b.ty == ty && b.ready <= done).map(Block::largest).max().unwrap_or(0);
+        if spare.is_none() && room < bs / 2 && !self.pending.contains(&ty) {
             if self.maker.is_none() {
-                self.maker = Maker::start(dev);
+                self.maker = Maker::start(dev, bs);
             }
             match &self.maker {
                 Some(mk) if mk.ask.send(ty).is_ok() => self.pending.push(ty),
@@ -296,21 +345,61 @@ impl Arena {
 
     fn push_block(&mut self, memory: vk::DeviceMemory, ty: u32, ready: u64) {
         let mut free = BTreeMap::new();
-        free.insert(0, block());
-        self.blocks.push(Block { memory, ty, ready, free, sizes: BTreeMap::from([(block(), 1)]) });
+        free.insert(0, self.block_size);
+        let blk = Block { memory, ty, ready, free, sizes: BTreeMap::from([(self.block_size, 1)]) };
+        if let Some(slot) = self.blocks.iter_mut().find(|b| b.memory == vk::DeviceMemory::null()) {
+            *slot = blk;
+        } else {
+            self.blocks.push(blk);
+        }
     }
 
     fn new_block(&mut self, dev: &ash::Device, ty: u32, ready: u64) -> bool {
         let _tag = umem::memreport::tag("vkback arena block");
-        let Ok(memory) = (unsafe { dev.allocate_memory(&vk::MemoryAllocateInfo::default().allocation_size(block()).memory_type_index(ty), None) }) else {
+        let Ok(memory) = (unsafe { dev.allocate_memory(&vk::MemoryAllocateInfo::default().allocation_size(self.block_size).memory_type_index(ty), None) }) else {
             return false;
         };
         self.push_block(memory, ty, ready);
         true
     }
 
+    /// Takes empty, GPU-ready blocks matching `match_ty` (retaining at most 1 per type when
+    /// `keep_one` is true), leaving null placeholders in `self.blocks` so existing `Piece` indices
+    /// remain valid.
+    pub(crate) fn take_empty_memories(&mut self, done: u64, match_ty: impl Fn(u32) -> bool, keep_one: bool) -> Vec<vk::DeviceMemory> {
+        let bs = self.block_size;
+        let mut kept: Vec<u32> = Vec::new();
+        let mut freed = Vec::new();
+        for b in &mut self.blocks {
+            if b.memory == vk::DeviceMemory::null() || !match_ty(b.ty) || b.ready > done || b.free.get(&0) != Some(&bs) {
+                continue;
+            }
+            if keep_one && !kept.contains(&b.ty) {
+                kept.push(b.ty);
+                continue;
+            }
+            freed.push(b.memory);
+            b.memory = vk::DeviceMemory::null();
+            b.free.clear();
+            b.sizes.clear();
+        }
+        freed
+    }
+
+    /// Frees empty GPU-ready arena blocks matching `match_ty` back to the Vulkan driver / WDDM.
+    pub fn reclaim_empty(&mut self, dev: &ash::Device, done: u64, match_ty: impl Fn(u32) -> bool, keep_one: bool) -> u64 {
+        let memories = self.take_empty_memories(done, match_ty, keep_one);
+        let freed = memories.len() as u64 * self.block_size;
+        for m in memories {
+            unsafe { dev.free_memory(m, None) };
+        }
+        freed
+    }
+
     pub fn free(&mut self, p: Piece) {
-        if let Some(b) = self.blocks.get_mut(p.0) {
+        if let Some(b) = self.blocks.get_mut(p.0)
+            && b.memory != vk::DeviceMemory::null()
+        {
             give_counted(&mut b.free, &mut Some(&mut b.sizes), p.1, p.2);
         }
     }
@@ -330,12 +419,14 @@ impl Arena {
         }
         self.pending.clear();
         for b in self.blocks.drain(..) {
-            unsafe { dev.free_memory(b.memory, None) };
+            if b.memory != vk::DeviceMemory::null() {
+                unsafe { dev.free_memory(b.memory, None) };
+            }
         }
     }
 
     pub fn blocks(&self) -> usize {
-        self.blocks.len()
+        self.blocks.iter().filter(|b| b.memory != vk::DeviceMemory::null()).count()
     }
 }
 
@@ -598,5 +689,45 @@ mod tests {
         assert_eq!(r.alloc(256, 4), None);
         r.retire(2);
         assert_eq!(r.alloc(256, 4), Some(512));
+    }
+
+    #[test]
+    fn default_block_scales_for_8gb_vram() {
+        const GIB: u64 = 1 << 30;
+        const MIB: u64 = 1 << 20;
+        if crate::envc!("VKB_ARENA_BLOCK_MB").is_err() {
+            assert_eq!(default_block_for_vram(0), 256 * MIB);
+            assert_eq!(default_block_for_vram(8 * GIB), 128 * MIB);
+            assert_eq!(default_block_for_vram(16 * GIB), 256 * MIB);
+        }
+    }
+
+    #[test]
+    fn empty_block_slot_reuse_preserves_piece_indices() {
+        use vk::Handle;
+        let mut a = Arena::with_vram_budget(8 << 30);
+        let bs = a.block_size;
+        a.push_block(vk::DeviceMemory::from_raw(1), 0, 1);
+        a.push_block(vk::DeviceMemory::from_raw(2), 0, 1);
+        assert_eq!(a.blocks(), 2);
+
+        // Pin one piece in block 0 so only block 1 is empty.
+        let b0 = &mut a.blocks[0];
+        let off = take_counted(&mut b0.free, &mut Some(&mut b0.sizes), 4096, 4096).unwrap();
+        let live_piece = (0usize, off, 4096u64);
+
+        let freed = a.take_empty_memories(1, |_| true, false);
+        assert_eq!(freed.len(), 1);
+        assert_eq!(freed[0].as_raw(), 2);
+        assert_eq!(a.blocks(), 1);
+
+        // New block reuses slot 1 without shifting block 0's Piece index.
+        a.push_block(vk::DeviceMemory::from_raw(3), 0, 2);
+        assert_eq!(a.blocks(), 2);
+        assert_eq!(a.blocks.len(), 2);
+        assert_eq!(a.blocks[1].memory.as_raw(), 3);
+        a.free(live_piece);
+        assert_eq!(a.empty_and_largest().0, 2);
+        assert_eq!(a.usage().1, 2 * bs);
     }
 }

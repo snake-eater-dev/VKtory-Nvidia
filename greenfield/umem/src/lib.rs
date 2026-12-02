@@ -29,7 +29,7 @@ pub use os::reserve;
 
 use ash::vk;
 use freelist::FreeList;
-use lookup::{Lookup, RecordData, ADDR_LIMIT, PAGE};
+use lookup::{Lookup, ADDR_LIMIT, PAGE};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::sync::{Arc, Condvar, Mutex};
@@ -1107,53 +1107,6 @@ impl Memory {
         Ok(w)
     }
 
-    /// Enter a mapping into the lookup (and queue its bind).
-    fn insert_mapping(&self, st: &mut State, start: usize, len: u64, block: u64, chunk: u32, chunk_off: u64, bind: bool, cpu: bool) -> Result<()> {
-        let _t = crate::span!("book insert_mapping");
-        let mut recs = Vec::new();
-        let host_only = st.in_host(start, len);
-        // The run goes on into the mapping that follows if it is the chunk's next bytes (a run is always committed
-        // memory in one chunk: `memory_of`; `locate_span` looks further only for a view longer than it).
-        let run = len + st.maps.get(&(start + len as usize)).filter(|n| n.chunk == chunk && n.chunk_off == chunk_off + len).map_or(0, |n| n.run);
-        if !host_only {
-            let (mut s, e) = (start as u64, start as u64 + len);
-            while s < e {
-                let idx = s >> WIN_SHIFT;
-                let hi = e.min((idx + 1) << WIN_SHIFT);
-                let w = self.window(st, idx)?;
-                // (A mapping across a window boundary gives its second record the mapping's run, an
-                // overestimate by the first record's length; `locate_span` cuts at the window's end.)
-                let c = &st.chunks[&chunk];
-                let off = chunk_off + (s - start as u64);
-                let mem_raw = vk::Handle::as_raw(c.memory);
-                let backing_da = evict::chunk_backing_id(chunk) + off;
-                let _l = crate::span!("book lookup insert");
-                let rec = self.lookup.insert(RecordData { start: s, len: hi - s, buffer: vk::Handle::as_raw(w.buffer),
-                    buffer_offset: s - (idx << WIN_SHIFT), device_base: w.da, run, backing: backing_da,
-                    memory: mem_raw, memory_off: off, memory_size: c.size, kind: c.kind.index() as u64 }).map_err(Error::Invalid)?;
-                recs.push((rec, s, hi - s));
-                s = hi;
-            }
-        }
-        crate::timeline::mapped(start as u64, len);
-        if bind && !host_only {
-            let mem = st.chunks[&chunk].memory;
-            if mem != vk::DeviceMemory::null() {
-                let _q = crate::span!("book queue_bind");
-                self.queue_bind(st, start, len, mem, chunk_off)?;
-            }
-        }
-        st.maps.insert(start, Mapping { len, block, recs, chunk, chunk_off, run, cpu });
-        if !host_only {
-            st.chunks.get_mut(&chunk).unwrap().title_views += 1;
-        }
-        st.stats.maps_entered += 1;
-        self.set_runs_before(st, start);
-        st.blocks.get_mut(&block).unwrap().mappings.insert(start);
-        self.check_reach(st, start, len);
-        Ok(())
-    }
-
     /// Remove every mapping part inside [s, e) from the bookkeeping. Returns
     /// the removed pieces, each with whether it is mapped for the CPU (those are replaced by
     /// reservations in the kernel; a GPU-only piece has nothing mapped to replace).
@@ -1202,37 +1155,6 @@ impl Memory {
         // The mappings before `s` ran into what is gone.
         self.set_runs_before(st, s);
         Ok(removed)
-    }
-
-    /// Brings the `run` of the mappings that end at `at` (and of those that run into them) up to
-    /// date after the mappings from `at` on changed. Walks back while the runs change: a pool
-    /// filled 64 KiB view by view in rising order rewrites every earlier view of its chunk each
-    /// time (quadratic in views per chunk; counted in `Stats::run_updates`).
-    fn set_runs_before(&self, st: &mut State, at: usize) {
-        let _t = crate::span!("book set_runs_before");
-        // Per chunk. Runs across chunks made this walk go back over whole title regions:
-        // 154M rewrites for 487k mappings in vk53. `locate_span` looks across chunks only for a view longer than
-        // its run (`locate_span`).
-        let mut next = st.maps.get(&at).map(|m| (m.chunk, m.chunk_off, m.run));
-        let mut at = at;
-        loop {
-            let Some((&ms, m)) = st.maps.range(..at).next_back() else { return };
-            if ms + m.len as usize != at {
-                return;
-            }
-            let run = m.len + match next { Some((c, off, r)) if c == m.chunk && off == m.chunk_off + m.len => r, _ => 0 };
-            if run == m.run {
-                return;
-            }
-            let m = st.maps.get_mut(&ms).unwrap();
-            m.run = run;
-            for &(r, _, _) in &m.recs {
-                self.lookup.set_run(r, run);
-            }
-            next = Some((m.chunk, m.chunk_off, run));
-            st.stats.run_updates += 1;
-            at = ms;
-        }
     }
 
     fn check_range(addr: usize, len: u64) -> Result<()> {

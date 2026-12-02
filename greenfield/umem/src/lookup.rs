@@ -230,12 +230,55 @@ impl Lookup {
         self.rec(i).memory.store(memory, Release);
     }
 
+    /// Extends an existing single-record mapping `i` in place by `[add_start, add_start + add_len)`,
+    /// updating `len` and `run` monotonically (`seq` stays even, so concurrent readers never see
+    /// transient `busy` holes) and publishing radix leaves for the new tail.
+    pub fn extend(&self, i: u32, add_start: u64, add_len: u64, new_len: u64, new_run: u64) -> Result<(), &'static str> {
+        if add_start % PAGE != 0 || add_len % PAGE != 0 || add_len == 0 { return Err("unaligned"); }
+        if add_start + add_len > ADDR_LIMIT { return Err("address too high"); }
+        let mut w = crate::lockwait::lock(&self.writer).unwrap();
+        let r = self.rec(i);
+        // Write `run` and `len` with Release before publishing new radix leaves so any reader that
+        // sees a new leaf also sees `len >= new_len` and `run >= new_run`.
+        r.run.store(new_run, Release);
+        r.len.store(new_len, Release);
+        for (a, l) in pieces(add_start, add_start + add_len) {
+            unsafe { self.set_slot(&mut w, a, l, ((i as u64) << 1) | 1) };
+        }
+        Ok(())
+    }
+
+    unsafe fn clear_node(&self, node: *mut Node, level: u32, base: u64, s: u64, e: u64) {
+        let span = 1u64 << shift(level);
+        let first_k = ((s.max(base) - base) >> shift(level)) as usize;
+        let end_in = e.min(base.saturating_add((FANOUT as u64) * span));
+        if end_in <= s.max(base) {
+            return;
+        }
+        let last_k = ((end_in - 1 - base) >> shift(level)) as usize;
+        for k in first_k..=last_k {
+            let slot = &(*node)[k];
+            let v = slot.load(Relaxed);
+            if v == 0 {
+                continue;
+            }
+            if v & 1 == 1 {
+                slot.store(0, Release);
+            } else if level > 0 {
+                let slot_s = base + (k as u64) * span;
+                let slot_e = slot_s + span;
+                self.clear_node(v as *mut Node, level - 1, slot_s, s.max(slot_s), e.min(slot_e));
+            }
+        }
+    }
+
     /// Remove a mapping entered with `insert` (same range as given there).
     pub fn remove(&self, i: u32, start: u64, len: u64) {
         let mut w = crate::lockwait::lock(&self.writer).unwrap();
-        for (a, l) in pieces(start, start + len) {
-            unsafe { self.set_slot(&mut w, a, l, 0) };
+        if len > 0 {
+            unsafe { self.clear_node(self.root, 3, 0, start, start + len) };
         }
+        let _ = &mut w;
         // Mark the record dead (odd seq stays odd until reuse -> readers fail).
         let r = self.rec(i);
         let s = r.seq.load(Relaxed);
@@ -376,5 +419,31 @@ mod tests {
         }
         stop.store(true, Relaxed);
         for h in hs { h.join().unwrap(); }
+    }
+
+    #[test]
+    fn extend_coalesced_range_and_remove_clears_all_levels() {
+        let l = Lookup::new();
+        let step = 64 * 1024u64;
+        // Cross a 2 MiB boundary (0x20_0000) page by page with 64 KiB steps.
+        let s = 0x1f_0000u64;
+        let i = l.insert(rd(s, step, 0)).unwrap();
+        for k in 1..64u64 {
+            let add_start = s + k * step;
+            let new_len = (k + 1) * step;
+            l.extend(i, add_start, step, new_len, new_len).unwrap();
+        }
+        let total = 64 * step;
+        for off in (0..total).step_by(4096) {
+            let d = l.get(s + off).expect("coalesced page present");
+            assert_eq!(d.start, s);
+            assert_eq!(d.len, total);
+            assert_eq!(d.run, total);
+        }
+        assert_eq!(l.busy_answers(), 0);
+        l.remove(i, s, total);
+        for off in (0..total).step_by(4096) {
+            assert!(l.get(s + off).is_none(), "page at +{off:#x} must be cleared");
+        }
     }
 }

@@ -593,20 +593,41 @@ impl Memory {
         self.buried_bytes.fetch_add(size, Ordering::Relaxed);
     }
 
+    /// Prepares a forced sparse flush under the state lock and returns `(after, reader_after)` for
+    /// graveyard ordering.
+    pub(crate) fn prepare_forced_and_stamp(&self, st: &mut State) -> (u64, u64) {
+        self.prepare(st, true);
+        let o = self.order();
+        (o.taken.load(Ordering::Acquire), o.reader_reserved.load(Ordering::Acquire))
+    }
+
     /// Frees an evicted or demoted chunk's Vulkan buffer and device memory once its sparse unbind
     /// and earlier reader work complete, while leaving any host backing alive (`chunk_id`).
     pub(crate) unsafe fn bury_gpu_only(&self, st: &mut State, chunk_id: Option<u32>, buffer: vk::Buffer, memory: vk::DeviceMemory, size: u64, device_local: bool) -> (u64, u64) {
-        self.prepare(st, true);
-        let o = self.order();
-        let after = o.taken.load(Ordering::Acquire);
-        let reader_after = o.reader_reserved.load(Ordering::Acquire);
+        let (after, reader_after) = self.prepare_forced_and_stamp(st);
+        unsafe { self.bury_gpu_only_at(st, chunk_id, buffer, memory, size, device_local, after, reader_after) };
+        (after, reader_after)
+    }
+
+    /// Queues an evicted or demoted chunk's Vulkan buffer and device memory in the graveyard
+    /// against an already-prepared sparse batch `(after, reader_after)`.
+    pub(crate) unsafe fn bury_gpu_only_at(
+        &self,
+        st: &mut State,
+        chunk_id: Option<u32>,
+        buffer: vk::Buffer,
+        memory: vk::DeviceMemory,
+        size: u64,
+        device_local: bool,
+        after: u64,
+        reader_after: u64,
+    ) {
         st.graveyard.push(Dead { after, reader_after, backing: None, buffer, memory, size, chunk_id, device_local });
         if device_local {
             self.vram.buried_bytes.fetch_add(size, Ordering::Relaxed);
         } else {
             self.buried_bytes.fetch_add(size, Ordering::Relaxed);
         }
-        (after, reader_after)
     }
 
     /// Waits up to `timeout_ns` for sparse batch `after` and reader serial `reader_after` to complete,

@@ -185,11 +185,39 @@ impl Memory {
 
     /// Dematerializes chunk `chunk_id` on the GPU while keeping its OS backing and CPU views intact.
     /// Returns `Some((size, after, reader_after))` when evicted, or `None` if ineligible.
-    #[cfg(windows)]
+    #[cfg(all(windows, test))]
     pub(crate) fn evict_chunk_locked(&self, st: &mut State, chunk_id: u32) -> Result<Option<(u64, u64, u64)>> {
-        let (kind, size, old_buf, old_mem) = {
+        let (cnt, bytes, after, reader_after) = self.evict_chunks_locked(st, &[(1, 0, chunk_id)], 1, u64::MAX, u8::MAX)?;
+        Ok((cnt > 0).then_some((bytes, after, reader_after)))
+    }
+
+    /// Dematerializes up to `max_chunks` / `target_bytes` eligible candidates (`tier <= max_tier`)
+    /// using a single scan of `st.maps` and a single prepared `vkQueueBindSparse` batch.
+    #[cfg(windows)]
+    pub(crate) fn evict_chunks_locked(
+        &self,
+        st: &mut State,
+        cands: &[(u8, u64, u32)],
+        max_chunks: u64,
+        target_bytes: u64,
+        max_tier: u8,
+    ) -> Result<(u64, u64, u64, u64)> {
+        let mut victims: Vec<(u32, Kind, u64, vk::Buffer, vk::DeviceMemory)> = Vec::new();
+        let mut victim_set = std::collections::HashSet::new();
+        let mut total_bytes = 0u64;
+
+        for &(tier, _, chunk_id) in cands {
+            if tier > max_tier {
+                break;
+            }
+            if victims.len() as u64 >= max_chunks || total_bytes >= target_bytes {
+                break;
+            }
+            if victim_set.contains(&chunk_id) {
+                continue;
+            }
             let Some(c) = st.chunks.get(&chunk_id) else {
-                return Ok(None);
+                continue;
             };
             if c.memory == vk::DeviceMemory::null()
                 || c.pinned
@@ -199,17 +227,25 @@ impl Memory {
                 || st.busy_chunks.contains_key(&chunk_id)
                 || (self.touch.get(chunk_id) & TOUCH_PINNED) != 0
             {
-                return Ok(None);
+                continue;
             }
-            (c.kind, c.size, c.buffer, c.memory)
-        };
+            victim_set.insert(chunk_id);
+            total_bytes += c.size;
+            victims.push((chunk_id, c.kind, c.size, c.buffer, c.memory));
+        }
+        if victims.is_empty() {
+            return Ok((0, 0, 0, 0));
+        }
 
-        self.unbind_stale(st, chunk_id, 0, u64::MAX);
+        for &(cid, _, _, _, _) in &victims {
+            self.unbind_stale(st, cid, 0, u64::MAX);
+        }
 
+        // Single pass over `st.maps` for all victim chunks rather than one full scan per chunk.
         let to_unbind: Vec<(usize, u64, Vec<u32>)> = st
             .maps
             .iter()
-            .filter(|(&ms, m)| m.chunk == chunk_id && !st.in_host(ms, m.len))
+            .filter(|(&ms, m)| victim_set.contains(&m.chunk) && !st.in_host(ms, m.len))
             .map(|(&ms, m)| (ms, m.len, m.recs.iter().map(|&(r, _, _)| r).collect()))
             .collect();
 
@@ -222,19 +258,25 @@ impl Memory {
             }
         }
 
-        {
-            let c = st.chunks.get_mut(&chunk_id).unwrap();
+        let evicted_chunks = victims.len() as u64;
+        for &(cid, kind, size, _, _) in &victims {
+            let c = st.chunks.get_mut(&cid).unwrap();
             c.memory = vk::DeviceMemory::null();
             c.buffer = vk::Buffer::null();
             c.device_address = 0;
+            st.cpu_only.insert(cid);
+            self.held[kind.index()].fetch_sub(size, Relaxed);
+            st.stats.chunks_evicted += 1;
         }
-        st.cpu_only.insert(chunk_id);
-        self.held[kind.index()].fetch_sub(size, Relaxed);
-        st.stats.chunks_evicted += 1;
-        // SAFETY: chunk is un-pinned, has no live sparse bindings once `after` passes, and retains
-        // `c.backing` until `destroy_chunk` or `reap_all`.
-        let (after, reader_after) = unsafe { self.bury_gpu_only(st, Some(chunk_id), old_buf, old_mem, size, false) };
-        Ok(Some((size, after, reader_after)))
+
+        // One sparse flush batch for the entire eviction group so GPU unbinds do not serialize.
+        let (after, reader_after) = self.prepare_forced_and_stamp(st);
+        for (cid, _, size, old_buf, old_mem) in victims {
+            // SAFETY: each chunk is un-pinned, has no live sparse bindings once `after` passes, and
+            // retains `c.backing` until `destroy_chunk` or `reap_all`.
+            unsafe { self.bury_gpu_only_at(st, Some(cid), old_buf, old_mem, size, false, after, reader_after) };
+        }
+        Ok((evicted_chunks, total_bytes, after, reader_after))
     }
 
     #[cfg(windows)]
@@ -303,46 +345,50 @@ impl Memory {
         if !evict_enabled() {
             return;
         }
-        let g = self.budget(Kind::GttCached);
+        let mut g = self.budget(Kind::GttCached);
         if g.heap_budget == 0 {
             return;
         }
+        // Reap any completed graveyard entries before judging pressure so finished evictions are
+        // reflected before choosing new victims.
+        if self.buried_bytes.load(Relaxed) > 0 {
+            let freed = {
+                let mut st = crate::lockwait::lock(&self.state).unwrap();
+                self.reap(&mut st)
+            };
+            if freed > 0 {
+                g = self.budget(Kind::GttCached);
+            }
+        }
         let eff = g.heap_usage.saturating_sub(self.buried_bytes.load(Relaxed));
-        let soft = g.heap_budget * 60 / 100;
+        let soft = g.heap_budget * 65 / 100;
         if eff <= soft {
             return;
         }
-        let low = g.heap_budget * 70 / 100;
-        let high = g.heap_budget * 82 / 100;
+        let tier2 = g.heap_budget * 78 / 100;
+        let low = tier2;
+        let high = g.heap_budget * 86 / 100;
         let crit = g.heap_budget * 92 / 100;
 
-        let (allow_t3, allow_t4, min_t2, min_t3, target_bytes) = if eff >= crit {
-            (true, true, 500, 2000, eff.saturating_sub(low).min(256 * crate::MIB))
+        let (allow_t3, allow_t4, max_tier, min_t2, min_t3, max_chunks, target_bytes) = if eff >= crit {
+            (true, true, 6u8, 500, 3_000, 32u64, eff.saturating_sub(low).min(128 * crate::MIB))
         } else if eff >= high {
-            (true, false, 1000, 4000, eff.saturating_sub(low).min(256 * crate::MIB))
+            (true, false, 4u8, 2_000, 15_000, 16u64, eff.saturating_sub(low).min(64 * crate::MIB))
+        } else if eff >= tier2 {
+            (false, false, 2u8, 5_000, u64::MAX, 16u64, eff.saturating_sub(soft).min(64 * crate::MIB))
         } else {
-            // Between 60% and 82%: proactively reclaim unviewed / host-only chunks (Tier 1) only.
-            (false, false, u64::MAX, u64::MAX, eff.saturating_sub(soft).min(128 * crate::MIB))
+            // Between 65% and 78%: proactively reclaim unviewed / host-only chunks (Tier 1) only.
+            (false, false, 1u8, u64::MAX, u64::MAX, 16u64, eff.saturating_sub(soft).min(64 * crate::MIB))
         };
 
-        let mut evicted_chunks = 0u64;
-        let mut evicted_bytes = 0u64;
-        {
+        let (evicted_chunks, evicted_bytes) = {
             let mut st = crate::lockwait::lock(&self.state).unwrap();
             let cands = self.collect_evict_candidates(&st, now, None, allow_t3, allow_t4, min_t2, min_t3);
-            for (tier, _, cid) in cands {
-                if !allow_t3 && tier > 1 {
-                    break;
-                }
-                if evicted_chunks >= 64 || evicted_bytes >= target_bytes {
-                    break;
-                }
-                if let Ok(Some((sz, _, _))) = self.evict_chunk_locked(&mut st, cid) {
-                    evicted_chunks += 1;
-                    evicted_bytes += sz;
-                }
+            match self.evict_chunks_locked(&mut st, &cands, max_chunks, target_bytes, max_tier) {
+                Ok((cnt, bytes, _, _)) => (cnt, bytes),
+                Err(_) => (0, 0),
             }
-        }
+        };
         if evicted_chunks > 0 {
             self.send(true);
             let n = EVICT_LOG_COUNT.fetch_add(evicted_chunks, Relaxed) + evicted_chunks;
@@ -373,19 +419,10 @@ impl Memory {
             }
             let target = (want_bytes * 8).max(32 * crate::MIB).min(128 * crate::MIB);
             let cands = self.collect_evict_candidates(&st, now, exclude, true, true, 0, 250);
-            let (mut cnt, mut bytes, mut ma, mut mra) = (0u64, 0u64, 0u64, 0u64);
-            for (_, _, cid) in cands {
-                if cnt >= 64 || bytes >= target {
-                    break;
-                }
-                if let Ok(Some((sz, a, ra))) = self.evict_chunk_locked(&mut st, cid) {
-                    cnt += 1;
-                    bytes += sz;
-                    ma = ma.max(a);
-                    mra = mra.max(ra);
-                }
+            match self.evict_chunks_locked(&mut st, &cands, 64, target, 6) {
+                Ok((cnt, _, ma, mra)) => (freed1, cnt, ma, mra),
+                Err(_) => (freed1, 0, 0, 0),
             }
-            (freed1, cnt, ma, mra)
         };
         if evicted_chunks == 0 {
             return freed1 > 0;
@@ -565,5 +602,47 @@ mod tests {
         assert_eq!(m.buried(), 0);
         m.set_reader_timeline(vk::Semaphore::null());
         unsafe { m.device().destroy_semaphore(reader, None) };
+    }
+
+    #[test]
+    fn windows_batch_evict_uses_single_sparse_flush() {
+        let m = Memory::new(Config::default()).expect("umem::Memory::new");
+        let pool = m.create_pool(Kind::GttCached, 16 * MIB, 4 * MIB).expect("create_pool");
+        let base = crate::reserve(None, 16 * MIB).expect("reserve 16 MiB");
+        m.pool_view(pool, 0, 16 * MIB, base).expect("lazy pool_view");
+        for i in 0..4usize {
+            let a = base + i * (4 * MIB as usize);
+            unsafe { (a as *mut u64).write_volatile(0xABCD_0000 + i as u64) };
+        }
+        assert!(m.wait_binds(5_000_000_000));
+        let flushes_before = m.stats().bind_flushes;
+
+        let cands: Vec<(u8, u64, u32)> = (0..4usize)
+            .map(|i| {
+                let cid = chunk_from_backing(m.backing_of(base + i * (4 * MIB as usize)).unwrap().0).unwrap();
+                (2u8, i as u64, cid)
+            })
+            .collect();
+
+        let (cnt, bytes, after, reader_after) = {
+            let mut st = m.lock_state();
+            m.evict_chunks_locked(&mut st, &cands, 64, u64::MAX, 6).expect("batch evict")
+        };
+        assert_eq!(cnt, 4);
+        assert_eq!(bytes, 16 * MIB);
+        assert_eq!(m.stats().chunks_evicted, 4);
+        assert_eq!(m.stats().bind_flushes, flushes_before + 1, "all 4 chunk unbinds must share 1 sparse flush");
+        assert_eq!(m.budget(Kind::GttCached).held, 0);
+
+        m.send(true);
+        assert!(m.wait_for_reap_safe(after, reader_after, 5_000_000_000));
+        let freed = {
+            let mut st = m.lock_state();
+            m.reap(&mut st)
+        };
+        assert_eq!(freed, 16 * MIB);
+
+        m.unview(base, 16 * MIB).expect("unview");
+        m.destroy_pool(pool).expect("destroy_pool");
     }
 }

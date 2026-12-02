@@ -63,7 +63,7 @@ impl VulkanBackend {
         let tm = self.tm.as_ref()?;
         let line = |budget: u64, vram: bool| {
             let free = if vram {
-                if budget >= (12 << 30) { (budget / 4).max(4 << 30) } else { (budget / 5).max(768 << 20) }
+                if budget >= (12 << 30) { (budget / 4).max(4 << 30) } else { (budget / 4).max(1024 << 20) }
             } else {
                 if budget >= (12 << 30) { (budget / 10).max(2 << 30) } else { (budget / 10).max(512 << 20) }
             };
@@ -93,7 +93,7 @@ impl VulkanBackend {
         // (srclife.rs), and their free space cannot take a texture made in VRAM, nor the card's a spilled one.
         let vram_free = self.arena.free_where(|ty| self.device_local(ty));
         let gtt_free = self.arena.free_where(|ty| !self.device_local(ty));
-        let ov = past_line(v.heap_usage, kept, vram_free, line(v.heap_budget, true));
+        let ov = vram_over_line(v.heap_usage, kept, vram_free, v.heap_budget, line(v.heap_budget, true));
         let og = if g.heap_budget == 0 { i64::MIN / 2 } else { past_line(g.heap_usage, 0, gtt_free, line(g.heap_budget, false)) };
         Some((ov, og, v.heap_budget))
     }
@@ -136,16 +136,29 @@ impl VulkanBackend {
     /// a copy names them (`ensure_image`). `VKB_TEXTURE_SWEEP=0`: none go.
     pub(crate) fn let_go_idle(&mut self) {
         static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if *OFF.get_or_init(|| crate::envc!("VKB_TEXTURE_SWEEP").is_ok_and(|v| v == "0")) || self.unnamed.is_empty() {
-            return;
-        }
+        let sweep_off = *OFF.get_or_init(|| crate::envc!("VKB_TEXTURE_SWEEP").is_ok_and(|v| v == "0"));
         let Some((ov, og, budget)) = self.over_line() else { return };
         let pct = (budget / 100) as i64;
         // Each line lets go textures of its own memory: one in VRAM gives nothing back to GTT. With both lines in
         // one `max`, a full GTT (title memory) let go VRAM textures the card had room for, and they were made
         // again at their next use (the churn of a session: 381,786 let go, 1,175,026 refills refused).
         let t0 = crate::tick::Tick::now();
-        let swept = self.let_go_from(ov, pct, false) | self.let_go_from(og, pct, true) | self.back_to_vram(ov, pct);
+        let swept = if !sweep_off && !self.unnamed.is_empty() {
+            self.let_go_from(ov, pct, false) | self.let_go_from(og, pct, true) | self.back_to_vram(ov, pct)
+        } else {
+            false
+        };
+        let done = unsafe { self.d.dev.get_semaphore_counter_value(self.timeline) }.unwrap_or(0);
+        let mem = &self.d.mem;
+        let reclaimed = self.arena.reclaim_empty(
+            &self.d.dev,
+            done,
+            |ty| mem.memory_types.get(ty as usize).is_some_and(|t| t.property_flags.contains(vk::MemoryPropertyFlags::DEVICE_LOCAL)),
+            ov < 0,
+        ) > 0;
+        if reclaimed {
+            self.room_at.0 = std::time::Instant::now() - std::time::Duration::from_secs(1);
+        }
         if !swept {
             return;
         }
@@ -325,6 +338,18 @@ pub(crate) fn past_line(usage: u64, kept: u64, free: u64, line: u64) -> i64 {
     (usage + kept).saturating_sub(free) as i64 - line as i64
 }
 
+/// VRAM line check with an 88% real-WDDM usage ceiling on `< 12 GiB` GPUs so stranded free space
+/// inside arena blocks cannot mask real WDDM VRAM pressure and stall `vkBindImageMemory`.
+pub(crate) fn vram_over_line(usage: u64, kept: u64, vram_free: u64, budget: u64, line: u64) -> i64 {
+    let base = past_line(usage, kept, vram_free, line);
+    if budget > 0 && budget < (12 << 30) {
+        let wddm_ceiling = (budget * 88 / 100) as i64;
+        base.max(usage as i64 - wddm_ceiling)
+    } else {
+        base
+    }
+}
+
 /// umem's GTT budget, with `heap_budget` cut at `VKB_GTT_BUDGET_GB` when set. The driver's GTT budget follows the
 /// PC's free memory: it moved from 14.6 to 15.9 GB between runs on 2026-11-27 (streaming.md), which moved the GTT
 /// line and switched the let-go sweep off, so A/B arms measured different texture churn. Owner: the streaming
@@ -358,7 +383,7 @@ pub(crate) fn vram_budget(tm: &crate::tmem::TitleMemory) -> umem::Budget {
 
 #[cfg(test)]
 mod tests {
-    use super::{cap_vram_budget, past_line};
+    use super::{cap_vram_budget, past_line, vram_over_line};
 
     const GB: u64 = 1 << 30;
 
@@ -389,5 +414,19 @@ mod tests {
         assert_eq!(cap_vram_budget(8192 * MIB, Some(6144)), 6144 * MIB);
         assert_eq!(cap_vram_budget(8192 * MIB, Some(12_288)), 8192 * MIB);
         assert_eq!(cap_vram_budget(8192 * MIB, Some(512)), 2048 * MIB);
+    }
+
+    #[test]
+    fn vram_line_and_wddm_ceiling_protect_8gb_gpus() {
+        const MIB: u64 = 1 << 20;
+        let budget = 7250 * MIB;
+        let line = (budget * 75) / 100;
+        // Stranded arena free space keeps `past_line` negative, yet 88% WDDM usage (~6380 MiB) triggers overflow.
+        let usage = 6956 * MIB;
+        let free = 812 * MIB;
+        assert!(past_line(usage, 0, free, line) > 0);
+        assert!(past_line(6000 * MIB, 0, 900 * MIB, line) < 0);
+        assert!(vram_over_line(6000 * MIB, 0, 900 * MIB, line * 100 / 75, line) < 0);
+        assert!(vram_over_line(6600 * MIB, 0, 1500 * MIB, budget, line) > 0);
     }
 }

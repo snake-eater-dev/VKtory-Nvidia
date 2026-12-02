@@ -753,7 +753,7 @@ impl VulkanBackend {
                 graveyard: vec![],
                 retired: vec![],
                 attach_cache: HashMap::new(),
-                arena: Default::default(),
+                arena: arena::Arena::with_vram_budget(tm.as_ref().map_or(0, |t| residency::vram_budget(t).heap_budget)),
                 arena_of: HashMap::new(),
                 fill_ring: None,
                 fill_zeros: None,
