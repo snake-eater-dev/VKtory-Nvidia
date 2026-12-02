@@ -226,13 +226,35 @@ extern "system" fn create_queue(
     )
 }
 
-/// The title asks for 32 MiB and stops if this fails.
+/// The title asks for 32 MiB and stops if this fails. Give PC worker threads
+/// enough staging headroom (default 256 MiB via `VICTORY_DSTORAGE_STAGING_MB`)
+/// so multi-MB chunks don't starve remaining workers.
 extern "system" fn set_staging_buffer_size(_: Factory, size: u32) -> HRESULT {
-    tracing::info!(size, "dstorage: staging buffer size");
+    static FLOOR_MB: OnceLock<u64> = OnceLock::new();
+    let floor = *FLOOR_MB.get_or_init(|| {
+        std::env::var("VICTORY_DSTORAGE_STAGING_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(256)
+    }) << 20;
+    tracing::info!(size, floor, "dstorage: staging buffer size");
     if let Some(scheduler) = scheduler() {
-        scheduler.lock().staging = u64::from(size);
+        scheduler.lock().staging = u64::from(size).max(floor);
     }
     S_OK
+}
+
+/// `VICTORY_DSTORAGE_STAGING_NEXT=1` (off by default): a head read that
+/// does not fit in staging lets the next lane by weight whose head fits
+/// start instead of holding every worker back, and a request gives its
+/// staging back once its source is read, not when it is done.
+fn staging_next() -> bool {
+    static NEXT: OnceLock<bool> = OnceLock::new();
+    *NEXT.get_or_init(|| {
+        let on = std::env::var("VICTORY_DSTORAGE_STAGING_NEXT").is_ok_and(|v| v.trim() == "1");
+        tracing::info!(on, "dstorage: other lanes past a full staging (VICTORY_DSTORAGE_STAGING_NEXT)");
+        on
+    })
 }
 
 fn text(name: *const c_char) -> String {
@@ -485,7 +507,10 @@ extern "system" fn status_result(this: Array, index: u32) -> HRESULT {
 /// The title polls this (entry 0, a `Sleep(1)` loop) and never
 /// reads the result itself.
 extern "system" fn is_complete(this: Array, index: u32) -> bool {
-    let done = status_result(this, index) != E_PENDING;
+    let mut done = status_result(this, index) != E_PENDING;
+    if !done && poll_wait() > 0 {
+        done = wait_written(this, index, poll_wait());
+    }
     if done && stream_log::on() {
         // SAFETY: as above.
         let written = &unsafe { &*this }.state.written;
@@ -494,6 +519,48 @@ extern "system" fn is_complete(this: Array, index: u32) -> bool {
         }
     }
     done
+}
+
+/// `VICTORY_DSTORAGE_POLL_WAIT_US=<n>` (0 by default, off; at most 2000):
+/// a poll of a pending entry waits up to n us for it to be written, so a
+/// batch that lands just after the poll is seen now and not a `Sleep(1)`
+/// later, when the title asks again.
+fn poll_wait() -> u64 {
+    static WAIT: OnceLock<u64> = OnceLock::new();
+    *WAIT.get_or_init(|| {
+        let us = std::env::var("VICTORY_DSTORAGE_POLL_WAIT_US")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(0)
+            .min(2000);
+        tracing::info!(us, "dstorage: a pending status poll waits (VICTORY_DSTORAGE_POLL_WAIT_US)");
+        us
+    })
+}
+
+/// Woken at each status entry written, while [`poll_wait`] is on.
+static WRITTEN: (Mutex<()>, Condvar) = (Mutex::new(()), Condvar::new());
+
+fn wake_pollers() {
+    // Taken first, so a poll between its check and its wait is not missed.
+    drop(WRITTEN.0.lock());
+    WRITTEN.1.notify_all();
+}
+
+/// Waits up to `us` microseconds for entry `index` to be written; whether it was.
+fn wait_written(this: Array, index: u32, us: u64) -> bool {
+    let until = std::time::Instant::now() + std::time::Duration::from_micros(us);
+    let mut guard = WRITTEN.0.lock().unwrap_or_else(|e| e.into_inner());
+    loop {
+        if status_result(this, index) != E_PENDING {
+            return true;
+        }
+        let left = until.saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() {
+            return false;
+        }
+        guard = WRITTEN.1.wait_timeout(guard, left).unwrap_or_else(|e| e.into_inner()).0;
+    }
 }
 
 static STATUS_VTABLE: Methods<5> = Methods([
@@ -542,6 +609,8 @@ struct Lanes {
     /// Bytes of staging held by running requests, and the limit.
     staged: u64,
     staging: u64,
+    /// [`staging_next`].
+    next: bool,
     /// A start waited for staging space since the last finish.
     starved: bool,
     /// Weighted round robin: each class's virtual time (bytes × cost), and
@@ -611,6 +680,7 @@ fn scheduler() -> Option<&'static Scheduler> {
                     next_seq: 0,
                     staged: 0,
                     staging: STAGING,
+                    next: staging_next(),
                     starved: false,
                     clock: [0; 3],
                     now: 0,
@@ -626,16 +696,33 @@ fn scheduler() -> Option<&'static Scheduler> {
         })
         .as_ref()?;
     STARTED.call_once(|| {
-        let workers = std::thread::available_parallelism().map_or(4, |n| n.get());
+        let number = |name: &str| std::env::var(name).ok().and_then(|v| v.trim().parse::<i32>().ok());
+        let workers = match number("VICTORY_DSTORAGE_WORKERS") {
+            Some(n) if n > 0 => n as usize,
+            _ => std::thread::available_parallelism().map_or(4, |n| n.get()),
+        };
+        let priority = number("VICTORY_DSTORAGE_PRIORITY").map_or(-1, |p| p.clamp(-2, 2));
         let started = (0..workers)
             .filter(|i| {
                 std::thread::Builder::new()
                     .name(format!("dstorage {i}"))
-                    .spawn(|| work(scheduler))
+                    .spawn(move || {
+                        #[cfg(windows)]
+                        if priority != 0 {
+                            use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority};
+                            // SAFETY: this thread's own priority.
+                            unsafe { SetThreadPriority(GetCurrentThread(), priority) };
+                        }
+                        work(scheduler)
+                    })
                     .is_ok()
             })
             .count();
-        tracing::info!(workers = started, "dstorage: workers");
+        tracing::info!(
+            workers = started,
+            priority,
+            "dstorage: workers (VICTORY_DSTORAGE_WORKERS, VICTORY_DSTORAGE_PRIORITY)"
+        );
     });
     Some(scheduler)
 }
@@ -699,7 +786,7 @@ use stream_log::{Stage, timed};
 fn work(scheduler: &'static Scheduler) {
     let mut lanes = scheduler.lock();
     loop {
-        let Some(job) = lanes.start() else {
+        let Some(mut job) = lanes.start() else {
             lanes = scheduler.work.wait(lanes).unwrap_or_else(|e| e.into_inner());
             continue;
         };
@@ -708,7 +795,23 @@ fn work(scheduler: &'static Scheduler) {
         let waits_before = if stream_log::on() { victory_gpu::lock_waits() } else { [0; 2] };
         let traced = Traced::start(&job);
         let reading = victory_gpu::timeline::span("streaming: a request");
-        let result = execute(&job.request);
+        // With `staging_next`, the staging goes back once the source is
+        // read; the rest of the request still runs on this worker.
+        let (staging, mut released) = (job.staging, false);
+        let result = execute_with(&job.request, || {
+            if staging > 0 && staging_next() {
+                let mut lanes = scheduler.lock();
+                lanes.staged -= staging;
+                stream_log::STAGED.store(lanes.staged, Ordering::Relaxed);
+                if std::mem::take(&mut lanes.starved) {
+                    scheduler.work.notify_all();
+                }
+                released = true;
+            }
+        });
+        if released {
+            job.staging = 0;
+        }
         reading.end();
         walls_request(&job.request, &result, started);
         if let Some(traced) = traced {
@@ -772,11 +875,20 @@ impl Lanes {
     fn start(&mut self) -> Option<Job> {
         let busy = || self.lanes.iter().filter(|(_, l)| !l.reads.is_empty());
         let (_, class) = busy().map(|(_, l)| (self.clock[l.class], l.class)).min()?;
-        let (_, _, id) = busy()
+        let (_, _, mut id) = busy()
             .filter(|(_, l)| l.class == class)
             .filter_map(|(&id, l)| Some((l.clock, l.reads.front()?.0, id)))
             .min()?;
+        if self.next
+            && !self.fits(id)
+            && let Some(other) = self.fitting()
+        {
+            // The head left behind is tried again at the next finish.
+            self.starved = true;
+            id = other;
+        }
         let lane = self.lanes.get_mut(&id)?;
+        let class = lane.class;
         let &(seq, Read { request, note }) = lane.reads.front()?;
         let staging = staging_bytes(&request);
         if self.staged > 0 && self.staged + staging > self.staging {
@@ -805,6 +917,24 @@ impl Lanes {
             running,
             waiting,
         })
+    }
+
+    /// Whether a lane's head read has room in staging.
+    fn fits(&self, id: u64) -> bool {
+        let Some((_, read)) = self.lanes.get(&id).and_then(|l| l.reads.front()) else {
+            return false;
+        };
+        self.staged == 0 || self.staged + staging_bytes(&read.request) <= self.staging
+    }
+
+    /// The lane `start` would pick among those whose head fits.
+    fn fitting(&self) -> Option<u64> {
+        self.lanes
+            .iter()
+            .filter_map(|(&id, l)| Some(((self.clock[l.class], l.class, l.clock, l.reads.front()?.0), id)))
+            .filter(|&(_, id)| self.fits(id))
+            .min()
+            .map(|(_, id)| id)
     }
 
     fn finish(&mut self, job: &Job, result: Result<(), HRESULT>) {
@@ -900,6 +1030,9 @@ impl Lane {
             status
                 .entry()
                 .store(first.unwrap_or(S_OK), Ordering::Release);
+            if poll_wait() > 0 {
+                wake_pollers();
+            }
         }
     }
 }
@@ -1319,6 +1452,12 @@ extern "system" fn close(this: QueueRef) {
 
 /// Reads, inflates and/or unpacks, and writes one request.
 fn execute(request: &Request) -> Result<(), HRESULT> {
+    execute_with(request, || {})
+}
+
+/// Reads, inflates and/or unpacks, and writes one request, calling
+/// `source_read` once any file source bytes are in hand.
+fn execute_with(request: &Request, source_read: impl FnOnce()) -> Result<(), HRESULT> {
     let options = request.options;
     let fail = |hr: HRESULT, why: &str| {
         tracing::warn!(
@@ -1354,6 +1493,7 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
     let mut scratch = Scratch::take();
     let result = (|| {
         let source = read_source(request, &mut scratch.source).map_err(|hr| fail(hr, "reading the source"))?;
+        source_read();
         // The console's order: zlib first, then BCPack.
         let source = if bc != 0 && options & ZLIB != 0 {
             let packed = Scratch::sized(&mut scratch.packed, request.intermediate_size as usize);
@@ -1513,27 +1653,123 @@ struct Scratch {
     plain: Vec<u8>,
 }
 
+/// Whether workers keep scratch buffers between requests
+/// (`VICTORY_DSTORAGE_BUFFERS`, on unless `0`).
+fn buffers_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_DSTORAGE_BUFFERS").is_none_or(|v| v != "0"))
+}
+
+/// The bytes all workers together keep in spare buffers
+/// (`VICTORY_DSTORAGE_BUFFER_BUDGET`: megabytes, 256 unless set; `0`: no bound).
+fn spare_budget() -> u64 {
+    static MB: OnceLock<u64> = OnceLock::new();
+    *MB.get_or_init(|| {
+        let mb = std::env::var("VICTORY_DSTORAGE_BUFFER_BUDGET")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(256);
+        tracing::info!(
+            mb,
+            "dstorage: spare buffers kept by the workers, all together, at most (VICTORY_DSTORAGE_BUFFER_BUDGET; 0: no bound)"
+        );
+        mb
+    }) << 20
+}
+
+static KEPT: AtomicU64 = AtomicU64::new(0);
+static LET_GO: AtomicU64 = AtomicU64::new(0);
+
+fn within(kept: u64, more: u64, budget: u64) -> bool {
+    budget == 0 || kept.saturating_add(more) <= budget
+}
+
+fn scratch_keep(kept: &AtomicU64, capacity: u64, budget: u64) -> bool {
+    let mut now = kept.load(Ordering::Relaxed);
+    loop {
+        if !within(now, capacity, budget) {
+            return false;
+        }
+        match kept.compare_exchange_weak(now, now + capacity, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => return true,
+            Err(seen) => now = seen,
+        }
+    }
+}
+
+fn scratch_left(kept: &AtomicU64, capacity: u64) {
+    kept.fetch_sub(capacity, Ordering::Relaxed);
+}
+
+struct KeptScratch(std::cell::Cell<Option<Box<Scratch>>>);
+
+impl KeptScratch {
+    const fn empty() -> Self {
+        Self(std::cell::Cell::new(None))
+    }
+}
+
+impl Drop for KeptScratch {
+    fn drop(&mut self) {
+        if let Some(s) = self.0.get_mut().take() {
+            scratch_left(&KEPT, s.kept_bytes());
+        }
+    }
+}
+
 thread_local! {
     /// This worker's [`Scratch`] between requests.
-    static SCRATCH_KEPT: std::cell::Cell<Option<Box<Scratch>>> = const { std::cell::Cell::new(None) };
+    static SCRATCH_KEPT: KeptScratch = const { KeptScratch::empty() };
 }
 
 impl Scratch {
     /// The largest buffer kept after a request.
     const KEEP: usize = 8 << 20;
 
+    fn kept_bytes(&self) -> u64 {
+        (self.source.capacity() + self.packed.capacity() + self.plain.capacity()) as u64
+    }
+
     /// This worker's buffers.
     fn take() -> Box<Scratch> {
-        SCRATCH_KEPT.with(|k| k.take()).unwrap_or_default()
+        if !buffers_on() {
+            return Box::default();
+        }
+        SCRATCH_KEPT
+            .with(|k| {
+                let kept = k.0.take()?;
+                scratch_left(&KEPT, kept.kept_bytes());
+                Some(kept)
+            })
+            .unwrap_or_default()
     }
 
     fn give_back(mut self: Box<Scratch>) {
+        if !buffers_on() {
+            return;
+        }
         for buffer in [&mut self.source, &mut self.packed, &mut self.plain] {
             if buffer.capacity() > Scratch::KEEP {
                 *buffer = Vec::new();
             }
         }
-        SCRATCH_KEPT.with(|k| k.set(Some(self)));
+        let cap = self.kept_bytes();
+        let _ = SCRATCH_KEPT.try_with(|k| {
+            if scratch_keep(&KEPT, cap, spare_budget()) {
+                if let Some(prev) = k.0.replace(Some(self)) {
+                    scratch_left(&KEPT, prev.kept_bytes());
+                }
+            } else {
+                let n = LET_GO.fetch_add(1, Ordering::Relaxed) + 1;
+                if n == 1 || n.is_power_of_two() {
+                    tracing::info!(
+                        let_go = n,
+                        kept_mb = KEPT.load(Ordering::Relaxed) >> 20,
+                        "dstorage: a spare buffer was let go: the workers' spare buffers are at their budget (VICTORY_DSTORAGE_BUFFER_BUDGET)"
+                    );
+                }
+            }
+        });
     }
 
     /// `buffer`'s first `len` bytes, grown with zeros where it is shorter
@@ -2271,6 +2507,7 @@ mod tests {
             next_seq: 0,
             staged: 0,
             staging,
+            next: false,
             starved: false,
             clock: [0; 3],
             now: 0,

@@ -875,7 +875,7 @@ impl VulkanBackend {
                 batch: crate::envc!("VKB_SYNC_OPS").is_err(),
                 prev_pipe: 0,
                 probe: None,
-                skip_pipes: crate::envc!("VKB_SKIP_FILE").ok().and_then(|f| std::fs::read_to_string(f).ok()).map(|t| skiplist::parse(&t)).unwrap_or_default(),
+                skip_pipes: skiplist::initial(),
                 cur_seq: 0,
                 draws: 0,
                 gpu_clock: 0,

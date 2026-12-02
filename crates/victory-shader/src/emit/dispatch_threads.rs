@@ -82,6 +82,7 @@ impl<'a> Lower<'a> {
         // exchange and `s_barrier` only.)
         let leave = self.exchange.is_none()
             && self.halves.is_none()
+            && self.ticket.is_none()
             && !self.split_lds
             && !barrier
             && self.x.p.blocks[order[0]].preds.is_empty();

@@ -5,9 +5,39 @@
 
 use crate::{HashSet, VulkanBackend};
 
-/// The entries of a skip list: whitespace-separated, lower-case hex, `0x` and a `stage:` prefix dropped.
+/// The entries of a skip list: whitespace- or comma-separated, lower-case hex, `0x` and a `stage:` prefix dropped.
 pub(crate) fn parse(t: &str) -> HashSet<String> {
-    t.split_whitespace().map(|x| x.rsplit(':').next().unwrap_or(x).trim_start_matches("0x").to_ascii_lowercase()).collect()
+    t.split(|c: char| c.is_ascii_whitespace() || c == ',')
+        .filter(|x| !x.is_empty())
+        .map(|x| x.rsplit(':').next().unwrap_or(x).trim_start_matches("0x").trim_start_matches("0X").to_ascii_lowercase())
+        .collect()
+}
+
+/// Initial skip list merged from `VKB_SKIP_FILE` and `VICTORY_LEAVE_OUT`.
+pub(crate) fn initial() -> HashSet<String> {
+    let mut set = crate::envc!("VKB_SKIP_FILE")
+        .ok()
+        .and_then(|f| std::fs::read_to_string(f).ok())
+        .map(|t| parse(&t))
+        .unwrap_or_default();
+    if let Ok(v) = crate::envc!("VICTORY_LEAVE_OUT") {
+        set.extend(parse(&v));
+    }
+    set
+}
+
+#[cfg(test)]
+mod parse_tests {
+    use super::parse;
+
+    #[test]
+    fn parses_comma_and_whitespace_with_prefixes() {
+        let s = parse("02384a60fda6f2d0, cs:0x731a39171b568298\n  ABCDEF ");
+        assert!(s.contains("02384a60fda6f2d0"));
+        assert!(s.contains("731a39171b568298"));
+        assert!(s.contains("abcdef"));
+        assert_eq!(s.len(), 3);
+    }
 }
 
 impl VulkanBackend {
