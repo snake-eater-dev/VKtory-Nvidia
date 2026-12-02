@@ -41,9 +41,8 @@ impl VulkanBackend {
         }
         match self.make_image(&d, id, Some(k)) {
             Ok(i) => {
-                self.images.insert(id, i);
+                self.image_made(id, i);
                 self.lazy.remove(&id);
-                self.unnamed.insert(id, (std::time::Instant::now(), self.frame_no));
                 Ensured::Made
             }
             Err(e) => {
@@ -55,8 +54,8 @@ impl VulkanBackend {
 
     /// How far the card's memory and the PC's (GTT) stand from their lines, in bytes (negative:
     /// under), and the VRAM budget: the D3D12 path's `room`. In use counts the render-target
-    /// reserve (3 GiB less the render targets' bytes, `targets_room_kept`) and not the free space
-    /// in the image arena (its blocks stay allocated). The VRAM line leaves a quarter of the budget or 4 GiB free
+    /// reserve (3 GiB less the render targets' bytes, `targets_room_kept`) and, on both lines, not the
+    /// free space in the image arena's blocks of that heap (`past_line`). The VRAM line leaves a quarter of the budget or 4 GiB free
     /// (74 % of a 16 GB card), the GTT line a tenth or 2 GiB, whichever is more. GTT has a line too: with
     /// every kind forced to GTT (`UMEM_PLACE=gtt`, before placement by attribute) the title's memory was GTT (about 11.7 of the stock TTM limit's 16 GB) and
     /// command submission fails past it. `None`: no budget known.
@@ -90,10 +89,12 @@ impl VulkanBackend {
         };
         let reserve = if v.heap_budget >= (12 << 30) { 3u64 << 30 } else { v.heap_budget / 4 };
         let kept = reserve.saturating_sub(targets);
-        // (The free bytes of the card's blocks only: GTT blocks hold the textures spilled there, srclife.rs.)
-        let arena_free = self.arena.free_where(|ty| self.device_local(ty));
-        let ov = (v.heap_usage + kept).saturating_sub(arena_free) as i64 - line(v.heap_budget, true) as i64;
-        let og = if g.heap_budget == 0 { i64::MIN / 2 } else { g.heap_usage as i64 - line(g.heap_budget, false) as i64 };
+        // Each line takes the free bytes of its own heap's blocks: GTT blocks hold the textures spilled there
+        // (srclife.rs), and their free space cannot take a texture made in VRAM, nor the card's a spilled one.
+        let vram_free = self.arena.free_where(|ty| self.device_local(ty));
+        let gtt_free = self.arena.free_where(|ty| !self.device_local(ty));
+        let ov = past_line(v.heap_usage, kept, vram_free, line(v.heap_budget, true));
+        let og = if g.heap_budget == 0 { i64::MIN / 2 } else { past_line(g.heap_usage, 0, gtt_free, line(g.heap_budget, false)) };
         Some((ov, og, v.heap_budget))
     }
 
@@ -163,10 +164,9 @@ impl VulkanBackend {
     }
 
     /// Textures spilled to GTT come back to VRAM when the card has room again: with the card more than 7 % of
-    /// its budget under its line, idle GTT textures (5 s) are let go, at most 64 MB every 30th present (the idle
-    /// list is sorted each time) and never past 5 % under the line, and made again in VRAM at their next use
-    /// (`texture_place`). Before each line freed its
-    /// own memory, letting them go for the card's line did this by accident.
+    /// its budget under its line, idle GTT textures (5 s) are let go, at most 64 MB every 30th present
+    /// and never past 5 % under the line, and made again in VRAM at their next use (`texture_place`).
+    /// Before each line freed its own memory, letting them go for the card's line did this by accident.
     fn back_to_vram(&mut self, ov: i64, pct: i64) -> bool {
         if ov >= -7 * pct || self.life.gtt.is_empty() || !self.frame_no.is_multiple_of(30) {
             return false;
@@ -174,25 +174,40 @@ impl VulkanBackend {
         self.let_go((-ov - 5 * pct).min(64 << 20), 5000, true)
     }
 
+    /// Texture `id` has image `img` now: every image of a texture goes in here, so its idle entry is filed
+    /// under the memory it is in (`idle.rs`). Live only: nothing sweeps outside the live renderer.
+    pub(crate) fn image_made(&mut self, id: u64, img: crate::Img) {
+        self.images.insert(id, img);
+        if self.live {
+            self.unnamed_now(id);
+        }
+    }
+
+    /// `id` is unnamed from now on (no slot names it), filed under its image's memory (`idle.rs`).
+    pub(crate) fn unnamed_now(&mut self, id: u64) {
+        let gtt = self.images.get(&id).is_some_and(|i| self.life.gtt.contains_key(&i.image));
+        let mem = if gtt { crate::idle::Mem::Gtt } else { crate::idle::Mem::Vram };
+        self.unnamed.insert(id, std::time::Instant::now(), self.frame_no, mem);
+    }
+
     /// Lets go up to `to_free` bytes of textures in GTT (`gtt`) or VRAM that no slot names, idle `ms` and 4
-    /// frames, oldest first. Whether it ran.
-    fn let_go(&mut self, mut to_free: i64, ms: u128, gtt: bool) -> bool {
+    /// frames, oldest first. Whether it ran. Walks only the entries of that memory idle `ms` or longer, oldest
+    /// first, and stops once enough is freed (`idle.rs`): no scan and sort of every unnamed texture.
+    fn let_go(&mut self, mut to_free: i64, ms: u64, gtt: bool) -> bool {
         let frame = self.frame_no;
-        let mut idle: Vec<(std::time::Instant, u64)> = self
-            .unnamed
-            .iter()
-            .filter(|&(_, &(at, f))| frame.saturating_sub(f) >= 4 && at.elapsed().as_millis() >= ms)
-            .map(|(&id, &(at, _))| (at, id))
-            .collect();
-        idle.sort_unstable();
-        for (_, id) in idle {
-            if to_free <= 0 {
-                break;
+        let mem = if gtt { crate::idle::Mem::Gtt } else { crate::idle::Mem::Vram };
+        let Some(cut) = std::time::Instant::now().checked_sub(std::time::Duration::from_millis(ms)) else { return true };
+        let mut after = None;
+        while to_free > 0 {
+            let Some((n, id, f)) = self.unnamed.next_idle(mem, after, cut) else { break };
+            after = Some(n);
+            if frame.saturating_sub(f) < 4 {
+                continue;
             }
             if self.images.get(&id).is_some_and(|i| self.life.gtt.contains_key(&i.image) != gtt) {
                 continue;
             }
-            self.unnamed.remove(&id);
+            self.unnamed.remove(id);
             if !self.evictable(id) || self.naming.contains_key(&id) {
                 continue;
             }
@@ -238,6 +253,7 @@ impl VulkanBackend {
         let retired_b: u64 = self.retired.iter().filter_map(|r| r.2.as_ref()).map(approx).sum();
         let (blocks, free) = self.arena.usage();
         let (empty, largest) = self.arena.empty_and_largest();
+        let gtt_free = self.arena.free_where(|ty| !self.device_local(ty));
         let heaps = self.tm.as_ref().map(|t| {
             let (v, g) = (residency::vram_budget(t), residency::gtt_budget(t));
             format!("; VRAM {}/{} MB, GTT {}/{} MB (use/budget)", v.heap_usage >> 20, v.heap_budget >> 20, g.heap_usage >> 20, g.heap_budget >> 20)
@@ -261,7 +277,7 @@ impl VulkanBackend {
             let parts: Vec<String> = by.iter().map(|(b, [w, r])| format!("{:#x}: written {} sampled {}", b << 28, w >> 20, r >> 20)).collect();
             format!("{report}; placed textures by address (MB): {}", parts.join(", "))
         };
-        format!("images own memory {own} (~{} MB), in the arena {ar} (~{} MB; GPU-written {ar_t} ~{} MB, texture copies {} ~{} MB); retired, not freed yet {retired} (~{} MB); kept for the slots showing them {} (~{} MB); depth twins {}; temporary buffers ~{} MB; arena blocks {blocks} ({} MB free, {empty} empty, largest free range {} MB){heaps}; CPU uploads {} ({} MB); copies of views not on 4 bytes: {} held ({} KB), {} made, {} written back{report}", own_b >> 20, ar_b >> 20, ar_t_b >> 20, ar - ar_t, (ar_b - ar_t_b) >> 20, retired_b >> 20, self.kept_shown.len(), kept_b >> 20, self.twins.len(), temps >> 20, free >> 20, largest >> 20, self.cpu_uploads.0, self.cpu_uploads.1 >> 20, self.exact.usage().0, self.exact.usage().1 >> 10, self.exact_copies, self.exact_backs)
+        format!("images own memory {own} (~{} MB), in the arena {ar} (~{} MB; GPU-written {ar_t} ~{} MB, texture copies {} ~{} MB); retired, not freed yet {retired} (~{} MB); kept for the slots showing them {} (~{} MB); depth twins {}; temporary buffers ~{} MB; arena blocks {blocks} ({} MB free, {} MB of it in GTT blocks, {empty} empty, largest free range {} MB){heaps}; CPU uploads {} ({} MB); copies of views not on 4 bytes: {} held ({} KB), {} made, {} written back{report}", own_b >> 20, ar_b >> 20, ar_t_b >> 20, ar - ar_t, (ar_b - ar_t_b) >> 20, retired_b >> 20, self.kept_shown.len(), kept_b >> 20, self.twins.len(), temps >> 20, free >> 20, gtt_free >> 20, largest >> 20, self.cpu_uploads.0, self.cpu_uploads.1 >> 20, self.exact.usage().0, self.exact.usage().1 >> 10, self.exact_copies, self.exact_backs)
     }
 
     /// Gives the command pool's free list back once a second (`retire`).
@@ -297,6 +313,18 @@ impl VulkanBackend {
     }
 }
 
+/// Bytes past a line (negative: under): a heap's `usage` plus `kept` (the VRAM line's render-target
+/// reserve), less `free`, the free bytes inside the image arena's blocks of that heap, against `line`.
+/// Those bytes are allocated but not in use: the next texture of that heap goes there before a new block
+/// is made (`arena::Arena::alloc`, first fit over the blocks of its memory type), and blocks are not freed
+/// while the game runs, so a line counting them as used stays passed after its textures went, and the
+/// let-go sweep cannot bring it back under. The D3D12 path takes the same off the card's use
+/// (resource.rs `evict_unused`: "free space in the heaps of textures takes the card's memory but is not
+/// in use", `placement::free_bytes`); it has no GTT line.
+pub(crate) fn past_line(usage: u64, kept: u64, free: u64, line: u64) -> i64 {
+    (usage + kept).saturating_sub(free) as i64 - line as i64
+}
+
 /// umem's GTT budget, with `heap_budget` cut at `VKB_GTT_BUDGET_GB` when set. The driver's GTT budget follows the
 /// PC's free memory: it moved from 14.6 to 15.9 GB between runs on 2026-11-27 (streaming.md), which moved the GTT
 /// line and switched the let-go sweep off, so A/B arms measured different texture churn. Owner: the streaming
@@ -330,7 +358,29 @@ pub(crate) fn vram_budget(tm: &crate::tmem::TitleMemory) -> umem::Budget {
 
 #[cfg(test)]
 mod tests {
-    use super::cap_vram_budget;
+    use super::{cap_vram_budget, past_line};
+
+    const GB: u64 = 1 << 30;
+
+    #[test]
+    fn free_arena_bytes_are_not_counted_as_used() {
+        assert_eq!(past_line(14 * GB, 0, 0, 13 * GB), GB as i64);
+        assert_eq!(past_line(14 * GB, 0, 3 * GB / 2, 13 * GB), -(GB as i64 / 2));
+        assert_eq!(past_line(10 * GB, 3 * GB, GB, 13 * GB), -(GB as i64));
+    }
+
+    #[test]
+    fn textures_let_go_bring_the_line_back_under() {
+        let (usage, line) = (14 * GB, 13 * GB);
+        let before = past_line(usage, 0, GB / 4, line);
+        let after = past_line(usage, 0, GB / 4 + 2 * GB, line);
+        assert!(before > 0 && after < 0, "{before} -> {after}");
+    }
+
+    #[test]
+    fn more_free_than_used_saturates() {
+        assert_eq!(past_line(GB, 0, 2 * GB, 13 * GB), -(13 * GB as i64));
+    }
 
     #[test]
     fn vram_cap_clamps_to_floor_and_reported_budget() {

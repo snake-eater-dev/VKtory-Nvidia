@@ -161,7 +161,7 @@ impl Dev {
             let has_deriv = has_ext(&instance, phys, umem::KHR_COMPUTE_SHADER_DERIVATIVES);
             let has_mem_prio = has_ext(&instance, phys, ash::ext::memory_priority::NAME);
             let has_pageable = has_mem_prio && has_ext(&instance, phys, ash::ext::pageable_device_local_memory::NAME);
-            let mut f2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut f11).push_next(&mut f12).push_next(&mut f13).push_next(&mut dbf).push_next(&mut rob2).push_next(&mut mesh);
+            let mut f2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut f11).push_next(&mut f12).push_next(&mut f13).push_next(&mut dbf).push_next(&mut rob2);
             if has_m5 {
                 f2 = f2.push_next(&mut m5f);
             }
@@ -178,6 +178,14 @@ impl Dev {
                 f2 = f2.push_next(&mut pageable);
             }
             instance.get_physical_device_features2(phys, &mut f2);
+            // RADV reports primitiveFragmentShadingRateMeshShader on, but enabling it without
+            // primitiveFragmentShadingRate is invalid (VUID-...meshShader-07033). No translated program
+            // writes a per-primitive shading rate, so the dependent bit is cleared rather than enabling
+            // the whole fragment-shading-rate family. Queried on its own and chained after the main
+            // query, so the main query cannot set the bit again.
+            instance.get_physical_device_features2(phys, &mut vk::PhysicalDeviceFeatures2::default().push_next(&mut mesh));
+            mesh.primitive_fragment_shading_rate_mesh_shader = vk::FALSE;
+            f2 = f2.push_next(&mut mesh);
             // Kept on: robustBufferAccess2 requires it (as umem's full_features device, which notes why).
             let prio = [1.0f32];
             let q = [vk::DeviceQueueCreateInfo::default().queue_family_index(family).queue_priorities(&prio)];

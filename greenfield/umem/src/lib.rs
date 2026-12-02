@@ -10,7 +10,7 @@ mod freelist;
 pub mod lookup;
 mod bindlog;
 /// The bind log (`UMEM_BINDLOG`) for the renderer's own lines on the same clock (`bindlog_line`).
-pub use bindlog::{line as bindlog_line, on as bindlog_on};
+pub use bindlog::{dropped as bindlog_dropped, line as bindlog_line, on as bindlog_on};
 pub mod memreport;
 pub mod lockwait;
 use std::sync::atomic::Ordering::Relaxed;
@@ -569,7 +569,7 @@ impl Memory {
                 let mut fault_f = vk::PhysicalDeviceFaultFeaturesEXT::default();
                 let mut exts = exts.clone();
                 let mut g2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut g11).push_next(&mut g12).push_next(&mut g13);
-                if has(ash::ext::mesh_shader::NAME) { exts.push(ash::ext::mesh_shader::NAME.as_ptr()); g2 = g2.push_next(&mut mesh); }
+                if has(ash::ext::mesh_shader::NAME) { exts.push(ash::ext::mesh_shader::NAME.as_ptr()); }
                 if has(ash::khr::fragment_shader_barycentric::NAME) { exts.push(ash::khr::fragment_shader_barycentric::NAME.as_ptr()); g2 = g2.push_next(&mut bary); }
                 if has(ash::khr::shader_quad_control::NAME) { exts.push(ash::khr::shader_quad_control::NAME.as_ptr()); g2 = g2.push_next(&mut quad); }
                 if has(ash::khr::shader_maximal_reconvergence::NAME) { exts.push(ash::khr::shader_maximal_reconvergence::NAME.as_ptr()); g2 = g2.push_next(&mut maxrec); }
@@ -627,6 +627,12 @@ impl Memory {
                 let mut report_f = vk::PhysicalDeviceDeviceMemoryReportFeaturesEXT::default();
                 if report { exts.push(ash::ext::device_memory_report::NAME.as_ptr()); g2 = g2.push_next(&mut report_f); }
                 instance.get_physical_device_features2(pdev, &mut g2);
+                // Clear primitiveFragmentShadingRateMeshShader without fragment shading rate (VUID-...-07033).
+                if has(ash::ext::mesh_shader::NAME) {
+                    instance.get_physical_device_features2(pdev, &mut vk::PhysicalDeviceFeatures2::default().push_next(&mut mesh));
+                    mesh.primitive_fragment_shading_rate_mesh_shader = vk::FALSE;
+                    g2 = g2.push_next(&mut mesh);
+                }
                 let mut report_ci = vk::DeviceDeviceMemoryReportCreateInfoEXT::default().pfn_user_callback(Some(memreport::callback));
                 let mut dci = vk::DeviceCreateInfo::default().queue_create_infos(&qci).enabled_extension_names(&exts).push_next(&mut g2);
                 if va_report { dci = dci.push_next(&mut vaf); }

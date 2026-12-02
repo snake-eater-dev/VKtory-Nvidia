@@ -58,6 +58,7 @@ mod slotwrite;
 mod skiplist;
 mod pixprobe;
 mod imgview;
+mod idle;
 mod residency;
 mod srclife;
 mod fill;
@@ -98,7 +99,7 @@ use frame::d3d::{ResourceDesc, TexLoc};
 use frame::hostbin::{self, HostIndex};
 use frame::indirect::IndirectKind;
 use frame::objects::{Kind, Object, PipelineInfo};
-use frame::views::{Resolved, View};
+use frame::views::{ResolvedRef, ViewRef};
 use shader::{Tools, Translated};
 use fx::{FxNew, HashMap, HashSet};
 use std::collections::BTreeMap;
@@ -322,7 +323,6 @@ pub struct VulkanBackend {
     views_of: HashMap<vk::Image, Vec<ViewKey>>,
     /// `over_line`'s sum of target bytes and when it was taken.
     target_bytes: std::cell::Cell<(Option<std::time::Instant>, u64)>,
-    nulls: HashMap<(u32, bool), (Img, vk::ImageView)>,
     pipelines: HashMap<u64, PipelineInfo>,
     built: HashMap<u64, Pipe>,
     heaps: HashMap<u64, Heap>,
@@ -364,7 +364,7 @@ pub struct VulkanBackend {
     /// slots name each image, the images no slot names (since when, which frame), the frame count.
     lazy: HashMap<u64, (ResourceDesc, frame::texture::TexKey)>,
     naming: HashMap<u64, u32>,
-    unnamed: HashMap<u64, (std::time::Instant, u64)>,
+    unnamed: idle::Unnamed,
     frame_no: u64,
     room_at: (std::time::Instant, bool),
     /// When the command pool was last trimmed (`trim_pool`).
@@ -765,7 +765,6 @@ impl VulkanBackend {
                 views: HashMap::new(),
                 views_of: HashMap::new(),
                 target_bytes: Default::default(),
-                nulls: HashMap::new(),
                 pipelines: HashMap::new(),
                 built: HashMap::new(),
                 heaps: HashMap::new(),
@@ -786,7 +785,7 @@ impl VulkanBackend {
                 slot_img: Vec::new(),
                 lazy: HashMap::new(),
                 naming: HashMap::new(),
-                unnamed: HashMap::new(),
+                unnamed: Default::default(),
                 frame_no: 0,
                 room_at: (std::time::Instant::now(), true),
                 pool_trimmed: std::time::Instant::now(),
@@ -1953,9 +1952,7 @@ impl VulkanBackend {
     fn used_now(&mut self, id: u64) {
         // Row 5 parity question: a partly filled texture used as a copy's source (data, not only sampled).
         self.life.partial_copied += u64::from(self.texw.is_partial(id));
-        if let Some(u) = self.unnamed.get_mut(&id) {
-            *u = (std::time::Instant::now(), self.frame_no);
-        }
+        self.unnamed.touch(id, std::time::Instant::now(), self.frame_no);
     }
 
     /// Debug (VKB_MSDEBUG): a mesh shader that also stores every SV_Position component into a host-visible buffer
@@ -3097,8 +3094,8 @@ impl VulkanBackend {
     fn copy_memory_range(&mut self, cb: vk::CommandBuffer, mut dst: u64, mut src: u64, mut len: u64) {
         let (dst0, src0, len0) = (dst, src, len);
         rtcheck::copy(dst, src, len);
-        crate::maporder::check(src, len);
-        crate::maporder::check(dst, len);
+        crate::maporder::check(src, len, crate::maporder::COPY_SRC);
+        crate::maporder::check(dst, len, crate::maporder::COPY_DST);
         let cb = self.pre_op(cb, "op: copy");
         while len > 0 {
             let (Some(d), Some(s)) = (self.tm.as_ref().and_then(|t| t.locate(dst)), self.tm.as_ref().and_then(|t| t.locate(src))) else {
@@ -3398,7 +3395,7 @@ impl Backend for VulkanBackend {
                     }
                     match self.make_image(&d, obj.id, Some(frame::texture::TexKey::Object(obj.id))) {
                         Ok(i) => {
-                            self.images.insert(obj.id, i);
+                            self.image_made(obj.id, i);
                             // Written by the GPU: what views placed at its address show (`alias_at`).
                             if d.flags & 7 != 0 {
                                 if let Some(a) = r.address.or(obj.addresses.first().copied()).or_else(|| r.heap.and_then(|(h, off)| self.cfg.heap_addrs.get(&h).map(|b| b + off))) {
@@ -3407,9 +3404,6 @@ impl Backend for VulkanBackend {
                                     }
                                     self.target_at(a, obj.id);
                                 }
-                            }
-                            if self.live {
-                                self.unnamed.insert(obj.id, (std::time::Instant::now(), self.frame_no));
                             }
                         }
                         Err(e) => self.note("image creation failed", || format!("{:#x}: {e}", obj.id)),
@@ -3482,7 +3476,7 @@ impl Backend for VulkanBackend {
         }
         self.naming.remove(&id);
         crate::slotwrite::destroyed(id, self.frame_no);
-        self.unnamed.remove(&id);
+        self.unnamed.remove(id);
         self.buffers.remove(&id);
         self.pipelines.remove(&id);
         // A pipeline being made for it is dropped when it comes (`collect_made`).
@@ -4006,7 +4000,7 @@ impl Backend for VulkanBackend {
         }
         // The issues per list are for vk-replay's report (`status`); live never reads them, and the
         // copy of every issue name per list was ~200 map copies a present (coordinator, perf-9).
-        let issues = if self.live { BTreeMap::new() } else { self.issues.iter().map(|(k, v)| (k.clone(), v.n)).collect() };
+        let issues = if self.live { BTreeMap::new() } else { self.issues.iter().map(|(k, v)| (k.to_owned(), v.n)).collect() };
         self.list_start = (self.dispatches, self.draws, self.indirects, issues);
         // Taped for the recording threads in live batches (tape.rs); per-op mode submits real ones itself.
         self.vk.list_taping.set(self.vk.taping(self.live && self.batch && !self.qstats && self.submitter.is_some()));
@@ -4040,7 +4034,7 @@ impl Backend for VulkanBackend {
             for (k, v) in self.issues.iter().filter(|_| !self.live) {
                 let d = v.n - is0.get(k).copied().unwrap_or(0);
                 if d > 0 {
-                    st.issues.insert(k.clone(), d);
+                    st.issues.insert(k.to_owned(), d);
                 }
             }
         }
@@ -4202,10 +4196,6 @@ impl Drop for VulkanBackend {
                 self.d.dev.destroy_image_view(v, None);
             }
             for (_, i) in self.images.drain() {
-                self.d.dev.destroy_image(i.image, None);
-                self.d.dev.free_memory(i.mem, None);
-            }
-            for (_, (i, _)) in self.nulls.drain() {
                 self.d.dev.destroy_image(i.image, None);
                 self.d.dev.free_memory(i.mem, None);
             }

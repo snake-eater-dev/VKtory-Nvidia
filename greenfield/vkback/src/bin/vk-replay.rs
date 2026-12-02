@@ -81,7 +81,7 @@ fn main() {
         for g in [(1, 1, 1), (1, 1, 1)] {
             println!("test dispatch {g:?}: {:?} ms", be.test_dispatch(idx, g));
         }
-        for (k, v) in &be.issues { println!("  issue {} {k}", v.n); }
+        for (k, v) in be.issues.iter() { println!("  issue {} {k}", v.n); }
         return;
     }
     // Event decoding alone (a backend that does nothing): the replay-only floor of record+submit.
@@ -219,7 +219,7 @@ fn main() {
     for st in &be.status {
         println!("  list {:#x}: {} dispatches, {} draws, {} indirect; issues {:?}", st.list, st.dispatches, st.draws, st.indirects, st.issues);
     }
-    for (k, i) in &be.issues {
+    for (k, i) in be.issues.iter() {
         println!("  issue {:>6}  {k}  e.g. {}", i.n, i.examples_line());
     }
     let dumps = if dumps == [0] { be.touched.clone() } else { dumps };
