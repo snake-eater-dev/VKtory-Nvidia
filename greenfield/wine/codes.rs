@@ -107,8 +107,17 @@ pub const OP_LIVE_FRAME: u32 = 31;
 /// Windows lazy umem materialization: a0 = address, a1 = length (0: single-address VEH fault check,
 /// ret 1 if handled / 0 if not ours; >0: materialize every lazy chunk in `[a0, a0 + a1)`, ret 0 ok).
 pub const OP_ENSURE: u32 = 32;
+/// vkback live (vkback-unix only): bidirectional sync for the in-process Vulkan settings UI / HUD.
+/// a0 = packed input flags: bits 0..15 pad VK, bit 16 wheel_valid, bits 17..32 i16 wheel delta,
+/// bit 33 is_series_s, bit 34 f8_auto_center_valid, bit 35 f8_auto_center_on,
+/// bit 36 pad_event_valid, bit 37 pad_event_has_key.
+/// a1 = PE action result toast code (0 = none), a2 = packed render resolution (w << 16 | h).
+/// o0 = bit 0 menu_open, bit 1 pad_toggle_pending, bit 2 auto_center_dirty, bit 3 auto_center_on,
+/// bits 8..15 pending_pe_action (1=restart, 2=close, 3=preload, 4=clear_shaders, 5=export, 6=import).
+/// o1 = mnk_bindings_gen (u64), o2 = live_fps_cap (0 = unchanged, u32::MAX = uncapped, else fps).
+pub const OP_LIVE_UI_SYNC: u32 = 33;
 /// Entries of vkback-unix's call table (every call above).
-pub const LIVE_OP_COUNT: usize = OP_ENSURE as usize + 1;
+pub const LIVE_OP_COUNT: usize = OP_LIVE_UI_SYNC as usize + 1;
 /// Entries of umem-unix's call table: OP_HELLO..=OP_LAST_ERROR; the OP_LIVE_* calls are vkback-unix's
 /// only. Both counts derive from the last call of their table, and each table's array type
 /// (`[Entry; N]`) makes a missing or extra entry a build error. (OP_COUNT 27 was hand-kept,

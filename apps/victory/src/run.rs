@@ -279,6 +279,12 @@ pub fn run(
     }
     // A title that relaunched itself: the old process must be gone first.
     victory_hle::modules::lifecycle::wait_for_previous();
+    if std::env::var_os("VICTORY_PRELOAD_SHADERS").is_some_and(|v| v == "1") {
+        // SAFETY: startup main thread before title execution.
+        unsafe { std::env::remove_var("VICTORY_PRELOAD_SHADERS") };
+        let scan_dir = if exe.is_dir() { exe } else { exe.parent().unwrap_or(Path::new(".")) };
+        crate::translate::precompile(vec![scan_dir.to_owned()], None, None)?;
+    }
     // At the CRT's exit, no thread may be left inside the unix library when the others end
     // (victory_gpu::unixgate).
     #[cfg(windows)]
@@ -375,6 +381,12 @@ pub fn run(
         .unwrap_or_default();
     let title = victory_hle::runtime::Title::from_manifest(&manifest);
     let storage = cfg.data_subdir(&format!("{:08X}/storage", title.id))?;
+    if let Some(data_dir) = storage.parent()
+        && let Some(msg) = victory_gpu::save_share::start(data_dir, title_dir)
+    {
+        println!("saves          {msg}");
+    }
+    victory_gpu::set_ui_action_handler(handle_ui_action);
     println!(
         "title          {:08X}, storage {} ({} MB)",
         title.id,
@@ -823,6 +835,74 @@ pub(crate) fn clear_shaders(cache_dir: &Path) -> Result<u64> {
         }
     }
     Ok(freed)
+}
+
+/// Clears PE shader caches, vkback SQLite shader-db files, and Vulkan `pipelines-*.bin` caches.
+pub(crate) fn clear_all_shader_caches(cache_dir: &Path) -> Result<u64> {
+    let mut freed = clear_shaders(cache_dir)?;
+    let local = std::env::var_os("LOCALAPPDATA").map(std::path::PathBuf::from);
+    if let Some(ref la) = local {
+        let vk_dir = la.join("victory").join("vkback");
+        if let Ok(rd) = std::fs::read_dir(&vk_dir) {
+            for e in rd.flatten() {
+                let p = e.path();
+                if p.extension().is_some_and(|x| x == "bin") && p.is_file() {
+                    freed += p.metadata().map(|m| m.len()).unwrap_or(0);
+                    let _ = std::fs::remove_file(&p);
+                }
+            }
+        }
+        let store_db = std::env::var_os("VKB_SHADER_STORE")
+            .filter(|v| !v.is_empty() && *v != "0")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| la.join("victory").join("shader-store"))
+            .join("db");
+        if store_db.is_dir() {
+            freed += dir_size(&store_db);
+            let _ = std::fs::remove_dir_all(&store_db);
+        }
+    }
+    if let Some(live_cache) = std::env::var_os("VKB_LIVE_CACHE").filter(|v| !v.is_empty()).map(std::path::PathBuf::from)
+        && live_cache.is_dir()
+    {
+        freed += dir_size(&live_cache);
+        let _ = std::fs::remove_dir_all(&live_cache);
+    }
+    Ok(freed)
+}
+
+#[cfg(windows)]
+fn handle_ui_action(code: u8) -> u8 {
+    match code {
+        1 => {
+            victory_hle::modules::lifecycle::end_title_and_relaunch("F1 settings restart", &[]);
+            0
+        }
+        2 => {
+            victory_hle::modules::lifecycle::end_title_and_close("F1 settings close");
+            0
+        }
+        3 => {
+            victory_hle::modules::lifecycle::end_title_and_relaunch("F1 preload shaders", &[("VICTORY_PRELOAD_SHADERS", "1")]);
+            6
+        }
+        4 => {
+            victory_hle::modules::lifecycle::end_title_and_relaunch("F1 clear shader cache", &[("VICTORY_CLEAR_SHADERS", "1")]);
+            5
+        }
+        5 => {
+            if victory_gpu::save_share::export_now().is_ok() { 1 } else { 2 }
+        }
+        6 => {
+            if victory_gpu::save_share::stage_latest_import().is_ok() {
+                victory_hle::modules::lifecycle::end_title_and_relaunch("F1 import save", &[]);
+                3
+            } else {
+                4
+            }
+        }
+        _ => 0,
+    }
 }
 
 #[cfg(any(windows, test))]

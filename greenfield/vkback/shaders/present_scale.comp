@@ -13,6 +13,7 @@ layout(push_constant) uniform P {
     ivec2 src_size;
     ivec2 dst_size;
     uint flags; // bit 0: decode sRGB after the fetch (UNORM holding sRGB-encoded values), bit 1: encode the result
+    float shadow_lift; // display-space dark lift [0.0..0.3], matching VICTORY_SHADOW_LIFT
 } p;
 
 vec3 decode(vec3 c) {
@@ -44,5 +45,9 @@ void main() {
     }
     vec4 r = sum / wsum;
     if ((p.flags & 2u) != 0u) r.rgb = encode(clamp(r.rgb, 0.0, 1.0));
+    if (p.shadow_lift > 0.0) {
+        float dark = clamp(1.0 - 2.0 * max(r.r, max(r.g, r.b)), 0.0, 1.0);
+        r.rgb = clamp(r.rgb + p.shadow_lift * dark * dark, 0.0, 1.0);
+    }
     imageStore(dst, o, r);
 }

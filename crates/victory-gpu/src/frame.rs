@@ -17,7 +17,7 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::object::{HRESULT, S_FALSE, S_OK, This};
@@ -62,6 +62,57 @@ struct Clock {
 
 static CLOCK: Mutex<Option<Clock>> = Mutex::new(None);
 static FRAME: AtomicU64 = AtomicU64::new(0);
+/// Live FPS cap override from the F1 menu: `0` = unset (use startup/env/title interval),
+/// `u32::MAX` = uncapped (`NONE`), else frame rate cap in Hz.
+static LIVE_FPS_CAP: AtomicU32 = AtomicU32::new(0);
+
+fn fps_to_interval(fps: u32) -> Option<Duration> {
+    match fps {
+        0 => None,
+        u32::MAX => Some(Duration::ZERO),
+        n => Some(Duration::from_nanos(1_000_000_000 / u64::from(n.clamp(1, 1000)))),
+    }
+}
+
+fn startup_menu_fps() -> Option<Duration> {
+    static MENU_FPS: std::sync::OnceLock<Option<Duration>> = std::sync::OnceLock::new();
+    *MENU_FPS.get_or_init(|| {
+        let raw = std::env::var("VICTORY_MENU_FPS").ok()?;
+        let s = raw.trim();
+        if s.is_empty() {
+            return None;
+        }
+        if s.eq_ignore_ascii_case("none") || s == "0" {
+            return Some(Duration::ZERO);
+        }
+        let fps: u32 = s.parse().ok()?;
+        fps_to_interval(fps)
+    })
+}
+
+fn configured_interval() -> Option<Duration> {
+    fps_to_interval(LIVE_FPS_CAP.load(Ordering::Relaxed))
+        .or_else(asked)
+        .or_else(interval_override)
+        .or_else(startup_menu_fps)
+}
+
+/// Applies a live FPS cap pushed from the Vulkan F1 menu (`u32::MAX` = uncapped / NONE).
+pub fn set_live_fps_cap(fps: u32) {
+    let prev = LIVE_FPS_CAP.swap(fps, Ordering::Relaxed);
+    if prev == fps {
+        return;
+    }
+    let Some(wanted) = fps_to_interval(fps) else { return };
+    let mut clock = clock();
+    if let Some(c) = clock.as_mut() {
+        if c.interval != wanted {
+            let first = LAST.iter().map(|t| t.load(Ordering::Relaxed)).max().unwrap_or(0);
+            *c = Clock { start: Instant::now(), interval: wanted, first };
+        }
+    }
+    tracing::info!(fps, interval = ?wanted, "frame rate cap updated live from F1 menu");
+}
 
 fn clock() -> std::sync::MutexGuard<'static, Option<Clock>> {
     CLOCK.lock().unwrap_or_else(|e| e.into_inner())
@@ -120,7 +171,10 @@ fn by_draws(few: u64, fast: Duration) -> Duration {
 /// At a present: the frame ran `draws` draws on the host. The clock ticks by
 /// what [`interval_from_draws`] says of it from now on.
 pub(crate) fn frame_drew(draws: u64) {
-    let (Some(least), Some(fast)) = (interval_from_draws(), asked().or_else(interval_override)) else {
+    if LIVE_FPS_CAP.load(Ordering::Relaxed) != 0 {
+        return;
+    }
+    let (Some(least), Some(fast)) = (interval_from_draws(), asked().or_else(interval_override).or_else(startup_menu_fps)) else {
         return;
     };
     // From the start as after many frames under the line: the opening.
@@ -157,8 +211,8 @@ pub(crate) extern "system" fn set_interval(
         us => Duration::from_micros(u64::from(us)),
     };
     // VICTORY_FRAME_INTERVAL_MS (with the title's own rate patched to match)
-    // first, then VICTORY_FRAME_INTERVAL_US (our clock alone).
-    let interval = asked().or_else(interval_override).unwrap_or(asked_by_title);
+    // first, then VICTORY_FRAME_INTERVAL_US (our clock alone), then VICTORY_MENU_FPS.
+    let interval = configured_interval().unwrap_or(asked_by_title);
     tracing::info!(?interval, title = ?asked_by_title, period, flags, "frame interval");
     // A new interval starts from now, after the last tick handed out.
     let first = LAST
@@ -205,9 +259,15 @@ fn next_tick(kind: u32) -> (u64, Duration) {
     let mut clock = clock();
     let c = clock.get_or_insert_with(|| Clock {
         start: Instant::now(),
-        interval: asked().or_else(interval_override).unwrap_or(SIXTIETH),
+        interval: configured_interval().unwrap_or(SIXTIETH),
         first: 0,
     });
+    if let Some(live) = fps_to_interval(LIVE_FPS_CAP.load(Ordering::Relaxed))
+        && c.interval != live
+    {
+        let first = LAST.iter().map(|t| t.load(Ordering::Relaxed)).max().unwrap_or(0);
+        *c = Clock { start: Instant::now(), interval: live, first };
+    }
     if c.interval.is_zero() {
         // No wait: every wait ends at once, on a tick of its own.
         let tick = last(kind).load(Ordering::Relaxed) + 1;

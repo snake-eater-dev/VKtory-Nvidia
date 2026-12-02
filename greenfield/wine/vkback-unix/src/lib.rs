@@ -366,7 +366,7 @@ extern "C" fn ensure(args: *mut c_void) -> i32 {
 pub static __wine_unix_call_funcs: [Entry; LIVE_OP_COUNT] = [
     hello, create_bo, map_fd, close_fd, init, commit, commit_attr, view, unview, decommit, protect,
     pool_create, pool_view, pool_release, pool_destroy, pool_kind, locate, stats,
-    budget, gpu_copy, gpu_fill, last_error, live_events, live_stats, live_done, live_guards, cpu_read_slow, live_window, live_remap, live_remaps, live_hotkey, live_frame, ensure,
+    budget, gpu_copy, gpu_fill, last_error, live_events, live_stats, live_done, live_guards, cpu_read_slow, live_window, live_remap, live_remaps, live_hotkey, live_frame, ensure, live_ui_sync,
 ];
 
 /// Native Windows dispatcher with the exact `victory_gpu::unixgate::Dispatcher` signature so
@@ -698,6 +698,50 @@ extern "C" fn live_hotkey(args: *mut c_void) -> i32 {
     0
 }
 
+/// Bidirectional UI sync (`OP_LIVE_UI_SYNC`) between `victory-gpu::menu_bridge` and `vkback::present`.
+extern "C" fn live_ui_sync(args: *mut c_void) -> i32 {
+    let c = unsafe { &mut *(args as *mut Call) };
+    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let f = c.a[0];
+        let pad_key = if (f & (1 << 36)) != 0 {
+            Some(if (f & (1 << 37)) != 0 { Some((f & 0xFFFF) as u16) } else { None })
+        } else {
+            None
+        };
+        let wheel_delta = if (f & (1 << 16)) != 0 { ((f >> 17) & 0xFFFF) as u16 as i16 } else { 0 };
+        let f8_auto_center = ((f & (1 << 34)) != 0).then_some((f & (1 << 35)) != 0);
+        let input = vkback::present::UiSyncIn {
+            pad_event: pad_key,
+            wheel_delta,
+            is_series_s: (f & (1 << 33)) != 0,
+            f8_auto_center,
+            pe_action_status: c.a[1] as u8,
+            render_res_hint: (((c.a[2] >> 16) & 0xFFFF) as u32, (c.a[2] & 0xFFFF) as u32),
+        };
+        let out = vkback::present::ui_sync(input);
+        let mut oflags = 0u64;
+        if out.menu_open {
+            oflags |= 1;
+        }
+        if out.pad_toggle_pending {
+            oflags |= 2;
+        }
+        if let Some(on) = out.auto_center {
+            oflags |= 4;
+            if on {
+                oflags |= 8;
+            }
+        }
+        oflags |= u64::from(out.pending_pe_action) << 8;
+        c.o[0] = oflags;
+        c.o[1] = out.mnk_bindings_gen;
+        c.o[2] = u64::from(out.live_fps_cap);
+        0i64
+    }));
+    c.ret = r.unwrap_or(-999);
+    0
+}
+
 /// The PE side's note of a title present (`OP_LIVE_FRAME`, vkback frec.rs): stored, never waits.
 extern "C" fn live_frame(args: *mut c_void) -> i32 {
     let c = unsafe { &mut *(args as *mut Call) };
@@ -842,7 +886,9 @@ fn watcher(dev: ash::Device, timeline: vk::Semaphore) {
             }
             f.submits.pop_front();
             let from = at.max(last_done);
-            GPU_BUSY_US.fetch_add(now.saturating_duration_since(from).as_micros() as u64, Relaxed);
+            let us = now.saturating_duration_since(from).as_micros() as u64;
+            GPU_BUSY_US.fetch_add(us, Relaxed);
+            vkback::present::add_gpu_busy_us(us);
             last_done = now;
         }
         f.done = f.done.max(reached);

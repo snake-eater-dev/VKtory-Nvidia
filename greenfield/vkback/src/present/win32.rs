@@ -19,6 +19,11 @@ pub struct Seen {
 }
 
 impl Win32 {
+    /// Raw Win32 `HWND` for cursor hit-testing and foreground checks in the in-process UI.
+    pub fn hwnd_raw(&self) -> HWND {
+        self.hwnd
+    }
+
     /// Validates `parent` as a live Win32 `HWND` and returns `(Win32, width, height)`.
     pub fn open(parent: u64) -> Result<(Win32, u32, u32), String> {
         if parent == 0 {

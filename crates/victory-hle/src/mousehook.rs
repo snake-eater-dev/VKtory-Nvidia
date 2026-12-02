@@ -183,19 +183,20 @@ pub fn vehicle_auto_center_disabled() -> bool {
 /// Re-reads `VICTORY_VEHICLE_AUTO_CENTER` into the fast atomic flag (called when
 /// the F1 settings menu changes live settings).
 pub fn sync_vehicle_auto_center_from_env() {
-    AUTO_CENTER_DISABLED.store(env_auto_center_disabled(), Ordering::Relaxed);
+    let disabled = victory_gpu::vehicle_auto_center_override()
+        .map_or_else(env_auto_center_disabled, |enabled| !enabled);
+    AUTO_CENTER_DISABLED.store(disabled, Ordering::Relaxed);
 }
 
 /// Toggles vehicle camera auto-center bypass (`F8` hotkey) and syncs the
-/// environment variable so the F1 menu stays consistent. Returns the new
-/// `disabled` state (`true` = auto-center bypassed).
+/// environment variable + F1 menu state. Returns the new `disabled` state (`true` = auto-center bypassed).
 pub fn toggle_vehicle_auto_center() -> bool {
     let prev = AUTO_CENTER_DISABLED
         .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |v| Some(!v))
         .unwrap_or_else(|v| v);
     let disabled = !prev;
     // SAFETY: Windows environment block is synchronized by std's lock;
-    // `menu.rs` and `sync_vehicle_auto_center_from_env` follow the same contract.
+    // `settings.rs` and `sync_vehicle_auto_center_from_env` follow the same contract.
     unsafe {
         if disabled {
             std::env::remove_var("VICTORY_VEHICLE_AUTO_CENTER");
@@ -203,6 +204,7 @@ pub fn toggle_vehicle_auto_center() -> bool {
             std::env::set_var("VICTORY_VEHICLE_AUTO_CENTER", "1");
         }
     }
+    victory_gpu::notify_f8_auto_center(!disabled);
     tracing::info!(
         auto_center_disabled = disabled,
         "vehicle camera auto-center toggled (F8)"

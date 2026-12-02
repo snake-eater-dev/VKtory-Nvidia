@@ -39,6 +39,7 @@ struct Push {
     src: [i32; 2],
     dst: [i32; 2],
     flags: u32,
+    shadow_lift: f32,
 }
 
 struct Inter {
@@ -196,8 +197,8 @@ impl Scale {
     }
 
     /// Records the dispatch (after the barrier that makes the source readable).
-    pub unsafe fn record(&self, cb: vk::CommandBuffer, src: (u32, u32), dst: (u32, u32), flags: u32) {
-        let p = Push { src: [src.0 as i32, src.1 as i32], dst: [dst.0 as i32, dst.1 as i32], flags };
+    pub unsafe fn record(&self, cb: vk::CommandBuffer, src: (u32, u32), dst: (u32, u32), flags: u32, shadow_lift: f32) {
+        let p = Push { src: [src.0 as i32, src.1 as i32], dst: [dst.0 as i32, dst.1 as i32], flags, shadow_lift };
         unsafe {
             self.dev.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, self.pipe);
             self.dev.cmd_bind_descriptor_sets(cb, vk::PipelineBindPoint::COMPUTE, self.layout, 0, &[self.set], &[]);

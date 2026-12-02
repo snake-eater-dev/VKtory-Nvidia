@@ -1287,6 +1287,27 @@ pub fn wait_for_previous() {
     }
 }
 
+/// Suspends the title cleanly and exits the process.
+pub fn end_title_and_close(why: &'static str) {
+    end_title(why, Box::new(|| {}));
+}
+
+/// Suspends the title cleanly, sets one-shot child env pairs if any, and relaunches `victory`.
+pub fn end_title_and_relaunch(why: &'static str, extra_env: &[(&'static str, &'static str)]) {
+    let extras: Vec<(&'static str, &'static str)> = extra_env.to_vec();
+    let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    end_title(
+        why,
+        Box::new(move || {
+            for (k, v) in extras {
+                // SAFETY: called once right before spawning the child during teardown.
+                unsafe { std::env::set_var(k, v) };
+            }
+            relaunch(args);
+        }),
+    );
+}
+
 fn end() {
     // A pad left rumbling would run on until it is switched off.
     crate::modules::gameinput::stop_rumble();

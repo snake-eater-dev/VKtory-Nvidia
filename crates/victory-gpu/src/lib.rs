@@ -30,8 +30,9 @@ pub mod port_descriptors;
 pub mod list;
 mod menu_bridge;
 pub use menu_bridge::{
-    MNK_BINDINGS_CHANGED, SETTINGS_MENU_OPEN, SettingsPadMode, push_settings_menu_wheel,
-    settings_pad_capture, settings_pad_key, settings_pad_mode, world_since,
+    MNK_BINDINGS_CHANGED, SETTINGS_MENU_OPEN, SettingsPadMode, notify_f8_auto_center,
+    push_settings_menu_wheel, set_ui_action_handler, settings_pad_capture, settings_pad_key,
+    settings_pad_mode, vehicle_auto_center_override, world_since,
 };
 pub mod unixgate;
 pub mod object;
@@ -72,6 +73,8 @@ pub mod resource;
 pub mod root;
 #[cfg(windows)]
 mod safecopy;
+pub mod save_share;
+pub mod settings_file;
 #[cfg(windows)]
 mod spread;
 #[cfg(windows)]

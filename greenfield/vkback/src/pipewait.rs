@@ -156,6 +156,10 @@ pub struct Hold {
     prewarm: Vec<u64>,
     /// Pipelines already queued/inspected for look-ahead prewarm since the last present.
     prewarm_seen: FxSet<u64>,
+    last_draws: u64,
+    last_dispatches: u64,
+    last_mem_sample: Option<Instant>,
+    cached_mem: (u64, u64, u64, u64),
 }
 
 impl Hold {
@@ -314,6 +318,41 @@ impl VulkanBackend {
         }
     }
 
+    fn sample_telemetry(&mut self, record_us: u64, src_w: u32, src_h: u32) -> crate::present::FrameTelemetry {
+        let (draws, dispatches) = if src_w > 0 {
+            let d = self.draws.saturating_sub(self.hold.last_draws);
+            let p = self.dispatches.saturating_sub(self.hold.last_dispatches);
+            self.hold.last_draws = self.draws;
+            self.hold.last_dispatches = self.dispatches;
+            (d, p)
+        } else {
+            (0, 0)
+        };
+        if self.hold.last_mem_sample.is_none_or(|t| t.elapsed() >= Duration::from_millis(500)) {
+            self.hold.last_mem_sample = Some(Instant::now());
+            if let Some(t) = self.tm.as_ref() {
+                let v = crate::residency::vram_budget(t);
+                let g = crate::residency::gtt_budget(t);
+                self.hold.cached_mem = (v.heap_usage, v.heap_budget, g.heap_usage, g.heap_budget);
+            }
+        }
+        let (vram_used, vram_budget, gtt_used, gtt_budget) = self.hold.cached_mem;
+        crate::present::FrameTelemetry {
+            present_no: self.present_no,
+            draws,
+            dispatches,
+            pipes_building: self.making.len() as u32,
+            draws_dropped: self.pipe_stats.1,
+            record_us,
+            vram_used,
+            vram_budget,
+            gtt_used,
+            gtt_budget,
+            src_w,
+            src_h,
+        }
+    }
+
     /// The renderer is waiting for pipelines (any wait: a draw's, an inline make): every worker
     /// works; the line goes on screen once the stall is long enough, again every [`OVERLAY_EVERY`].
     pub(crate) fn overlay_tick(&mut self) {
@@ -324,25 +363,35 @@ impl VulkanBackend {
         let began = *self.hold.stall_began.get_or_insert(now);
         self.workers_busy(true);
         self.maybe_save_pcache();
-        if !self.hold.on || (now - began < OVERLAY_AFTER && !self.lingering(now)) || self.hold.last_line.is_some_and(|t| now - t < OVERLAY_EVERY) {
+        let menu_on = crate::present::settings::menu_open();
+        if (!self.hold.on && !menu_on)
+            || (!menu_on && now - began < OVERLAY_AFTER && !self.lingering(now))
+            || self.hold.last_line.is_some_and(|t| now - t < OVERLAY_EVERY)
+        {
             return;
         }
         self.hold.last_line = Some(now);
-        let (text, done, total) = self.line_counts();
+        let (text, done, total) = if self.hold.on { self.line_counts() } else { (String::new(), 0, 0) };
+        let tel = self.sample_telemetry(0, 0, 0);
         let mut win = std::mem::take(&mut self.hold.window);
+        win.set_telemetry(tel);
         // Presenter messages from here are rare (window changes); they go to stderr with the rest
         // of the backend's.
         if win.show(&self.d, &|f| self.queue_call(f), crate::present::Source::Overlay { text: &text, done, total }, &mut |s| eprintln!("{s}")) {
-            self.hold.stats.2 += 1;
+            if self.hold.on {
+                self.hold.stats.2 += 1;
+            }
         }
         self.hold.window = win;
     }
 
     /// Shows the title's frame `src` in the game window: whether it was shown.
-    pub fn show_title(&mut self, src: ash::vk::Image, w: u32, h: u32, fmt: ash::vk::Format, log: &mut dyn FnMut(&str)) -> bool {
+    pub fn show_title(&mut self, src: ash::vk::Image, w: u32, h: u32, fmt: ash::vk::Format, record_us: u64, log: &mut dyn FnMut(&str)) -> bool {
         let text = (self.hold.on && self.lingering(Instant::now())).then(|| self.line_counts());
         let line = text.as_ref().map(|(t, done, total)| (t.as_str(), *done, *total));
+        let tel = self.sample_telemetry(record_us, w, h);
         let mut win = std::mem::take(&mut self.hold.window);
+        win.set_telemetry(tel);
         let shown = win.show(&self.d, &|f| self.queue_call(f), crate::present::Source::Title { src, w, h, fmt, line }, log);
         self.hold.window = win;
         shown

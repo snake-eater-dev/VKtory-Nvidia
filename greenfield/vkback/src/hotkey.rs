@@ -23,22 +23,35 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Action {
     Mark,
+    Menu,
+    Advisor,
+    Panel,
 }
-const ACTIONS: usize = 1;
+const ACTIONS: usize = 4;
 
 /// Key (Windows virtual-key code) -> action, with the key's name for the log.
-pub const BINDINGS: &[(u32, Action, &str)] = &[(0x78, Action::Mark, "F9")];
+pub const BINDINGS: &[(u32, Action, &str)] = &[
+    (0x70, Action::Menu, "F1"),
+    (0x71, Action::Advisor, "F2"),
+    (0x72, Action::Panel, "F3"),
+    (0x78, Action::Mark, "F9"),
+];
 
 /// Requests per action not taken yet, and keys that came with no binding.
-static PENDING: [AtomicU32; ACTIONS] = [AtomicU32::new(0)];
+static PENDING: [AtomicU32; ACTIONS] = [const { AtomicU32::new(0) }; ACTIONS];
 static UNBOUND: AtomicU64 = AtomicU64::new(0);
 
 /// A key went down (PE side, `OP_LIVE_HOTKEY`). Any thread; never waits.
 pub fn key(vk: u32) {
     match BINDINGS.iter().find(|b| b.0 == vk) {
-        Some(&(_, a, _)) => {
-            PENDING[a as usize].fetch_add(1, Relaxed);
-        }
+        Some(&(_, a, _)) => match a {
+            Action::Menu => crate::present::settings::toggle_menu(),
+            Action::Advisor => crate::present::settings::toggle_advisor(),
+            Action::Panel => crate::present::settings::toggle_panel(),
+            Action::Mark => {
+                PENDING[a as usize].fetch_add(1, Relaxed);
+            }
+        },
         None => {
             UNBOUND.fetch_add(1, Relaxed);
         }

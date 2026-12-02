@@ -14,14 +14,22 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Condvar, Mutex};
 
 mod blend;
+pub mod canvas;
+pub mod hud;
 mod line;
+pub mod menu;
+pub mod menu_items;
 mod overlay;
 mod scale;
+pub mod settings;
 pub(crate) mod shot;
 #[cfg(windows)]
 mod win32;
 #[cfg(unix)]
 mod xcb;
+
+pub use hud::FrameTelemetry;
+pub use settings::{UiSyncIn, UiSyncOut, add_gpu_busy_us, ui_sync};
 
 /// What a present shows: the title's frame (with the compile line over it for a moment after a
 /// wait, `line`), or the last one shown with the compile line over it (`pipewait`).
@@ -50,9 +58,15 @@ pub struct Window {
     last_error: Option<std::time::Instant>,
     /// A mark (hotkey.rs) whose screenshot the presenter has not taken yet: (mark number, title present).
     mark: Option<(u32, u64)>,
+    telemetry: FrameTelemetry,
 }
 
 impl Window {
+    /// Updates the Vulkan telemetry snapshot rendered on the FPS pill, F2 advisor, and F3 panel.
+    pub fn set_telemetry(&mut self, t: FrameTelemetry) {
+        self.telemetry = t;
+    }
+
     /// Mark `n` (hotkey.rs) at title present `present`: the next title frame shown is copied out in its
     /// own submission and written by the `vkback-mark` thread (never waited for here).
     pub fn mark_next(&mut self, n: u32, present: u64) {
@@ -94,7 +108,8 @@ impl Window {
             p.mark_req = Some(m);
         }
         let skipped = p.skipped;
-        match p.show(d, run, what, log) {
+        let tel = self.telemetry;
+        match p.show(d, run, what, &tel, log) {
             Ok(()) => p.skipped == skipped,
             Err(Gone) => {
                 log(&format!("vkback live: the game window {want:#x} is gone; frames are not shown until the PE side names another"));
@@ -202,6 +217,9 @@ struct Presenter {
     mark_req: Option<(u32, u64)>,
     ring: Vec<Arc<shot::ReadBuf>>,
     pending: Option<shot::Taken>,
+    present_mode_active: u8,
+    hud: hud::HudState,
+    menu: menu::MenuState,
 }
 
 /// A request file (`<shot>.rdc`) asks for N frames in a row when it holds the number
@@ -295,6 +313,9 @@ impl Presenter {
                 mark_req: None,
                 ring: vec![],
                 pending: None,
+                present_mode_active: settings::live_present_mode() as u8,
+                hud: hud::HudState::default(),
+                menu: menu::MenuState::new(d),
             };
             // From here on Drop frees what was made.
             #[cfg(unix)]
@@ -353,8 +374,31 @@ impl Presenter {
                 .copied()
                 .ok_or("no surface format")?;
             let modes = self.surface_fn.get_physical_device_surface_present_modes(d.phys, self.surface).unwrap_or_default();
-            // Never let the window pace the title's work.
-            let mode = [vk::PresentModeKHR::IMMEDIATE, vk::PresentModeKHR::MAILBOX].into_iter().find(|m| modes.contains(m)).unwrap_or(vk::PresentModeKHR::FIFO);
+            let want_pm = settings::live_present_mode();
+            let mode = match want_pm {
+                settings::PresentModeChoice::Auto => [vk::PresentModeKHR::IMMEDIATE, vk::PresentModeKHR::MAILBOX]
+                    .into_iter()
+                    .find(|m| modes.contains(m))
+                    .unwrap_or(vk::PresentModeKHR::FIFO),
+                settings::PresentModeChoice::Immediate => {
+                    if modes.contains(&vk::PresentModeKHR::IMMEDIATE) {
+                        vk::PresentModeKHR::IMMEDIATE
+                    } else if modes.contains(&vk::PresentModeKHR::MAILBOX) {
+                        vk::PresentModeKHR::MAILBOX
+                    } else {
+                        vk::PresentModeKHR::FIFO
+                    }
+                }
+                settings::PresentModeChoice::Mailbox => {
+                    if modes.contains(&vk::PresentModeKHR::MAILBOX) {
+                        vk::PresentModeKHR::MAILBOX
+                    } else {
+                        vk::PresentModeKHR::FIFO
+                    }
+                }
+                settings::PresentModeChoice::Fifo => vk::PresentModeKHR::FIFO,
+            };
+            self.present_mode_active = want_pm as u8;
             let old = self.swapchain;
             let mut usage = vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::COLOR_ATTACHMENT;
             if caps.supported_usage_flags.contains(vk::ImageUsageFlags::TRANSFER_SRC) {
@@ -389,13 +433,11 @@ impl Presenter {
             self.format = f.format;
             self.color_space = f.color_space;
             self.size_ring(d);
-            // The device is idle (above): no present uses the old draw's views.
+            // Always build the overlay blend pipeline so F1/F2/F3/FPS HUD works even with VKB_SHADER_OVERLAY=0.
             self.blend = None;
-            if self.keep {
-                match blend::Blend::new(&d.dev, &self.images, f.format) {
-                    Ok(b) => self.blend = Some(b),
-                    Err(e) => eprintln!("vkback live: overlay blend draw not made ({e}); the held frame is shown without the line"),
-                }
+            match blend::Blend::new(&d.dev, &self.images, f.format) {
+                Ok(b) => self.blend = Some(b),
+                Err(e) => eprintln!("vkback live: overlay blend draw not made ({e}); HUD & menu disabled"),
             }
         }
         Ok(())
@@ -474,7 +516,7 @@ impl Presenter {
 
     /// Records the picture into swapchain image `dst` (left in TRANSFER_DST_OPTIMAL): the title's
     /// frame letterboxed (and into the held copy), or the held copy with the compile line over it.
-    unsafe fn compose(&mut self, d: &Dev, cb: vk::CommandBuffer, idx: usize, dst: vk::Image, what: &Source) -> Result<(), String> {
+    unsafe fn compose(&mut self, d: &Dev, cb: vk::CommandBuffer, idx: usize, dst: vk::Image, what: &Source, tel: &FrameTelemetry) -> Result<(), String> {
         let range = color_range();
         let to_dst = vk::ImageMemoryBarrier::default()
             .src_access_mask(vk::AccessFlags::empty())
@@ -503,7 +545,8 @@ impl Presenter {
                     // filter: a plain copy), an enlargement (bilinear is right for that), a source
                     // the filter cannot read go through the blit.
                     let shrink = (bw as u32) < w || (bh as u32) < h;
-                    let flags = if shrink { scale::flags_for(d, fmt) } else { None };
+                    let lift = settings::live_shadow_lift();
+                    let flags = if shrink || lift > 0.0 { scale::flags_for(d, fmt) } else { None };
                     let filter = match (self.scale.as_mut(), flags) {
                         (Some(sc), Some(_)) => match sc.prepare(d, cb, src, fmt, bw as u32, bh as u32) {
                             Ok(()) => true,
@@ -558,7 +601,7 @@ impl Presenter {
                         }
                     }
                     if filter {
-                        self.scale.as_ref().unwrap().record(cb, (w, h), (bw as u32, bh as u32), flags.unwrap());
+                        self.scale.as_ref().unwrap().record(cb, (w, h), (bw as u32, bh as u32), flags.unwrap(), lift);
                         // The filter's write -> the copies' read, and the clears -> the copies.
                         let b = vk::MemoryBarrier::default()
                             .src_access_mask(vk::AccessFlags::SHADER_WRITE | vk::AccessFlags::TRANSFER_WRITE)
@@ -595,6 +638,14 @@ impl Presenter {
                     }
                     self.draw_line(d, cb, idx, dst, text, done, total)?;
                 }
+            }
+            if let Some(bl) = self.blend.as_ref() {
+                #[cfg(windows)]
+                let hwnd_opt = Some(self.win.hwnd_raw() as usize);
+                #[cfg(not(windows))]
+                let hwnd_opt = None;
+                self.hud.record_layers(d, cb, idx, dst, self.extent, bl, tel);
+                self.menu.update_and_draw(d, cb, idx, dst, self.extent, bl, hwnd_opt);
             }
         }
         Ok(())
@@ -646,6 +697,11 @@ impl Presenter {
                 self.recreate(d)?;
                 log(&format!("vkback live: the game window is now {w}x{h}; swapchain made again"));
             }
+        }
+        let want_pm = settings::live_present_mode() as u8;
+        if want_pm != self.present_mode_active {
+            self.recreate(d)?;
+            log(&format!("vkback live: swapchain present mode switched live to {}", settings::live_present_mode().as_str()));
         }
         Ok(())
     }
@@ -729,7 +785,7 @@ impl Presenter {
         Some(shot::Taken { buf, w: ew, h: eh, bgra, outs, src, req: req.then(|| base.with_extension("req")), shown: self.presented + 1, cost_us: 0.0 })
     }
 
-    fn show(&mut self, d: &Dev, run: &dyn Fn(Box<dyn FnOnce() + Send>), what: Source, log: &mut dyn FnMut(&str)) -> Result<(), ShowError> {
+    fn show(&mut self, d: &Dev, run: &dyn Fn(Box<dyn FnOnce() + Send>), what: Source, tel: &FrameTelemetry, log: &mut dyn FnMut(&str)) -> Result<(), ShowError> {
         // The title frame's source (for a source dump); none for the overlay.
         let (src, w, h, fmt) = match what {
             Source::Title { src, w, h, fmt, .. } => (src, w, h, fmt),
@@ -824,7 +880,7 @@ impl Presenter {
             d.dev.reset_command_buffer(cb, vk::CommandBufferResetFlags::empty()).map_err(|e| e.to_string())?;
             d.dev.begin_command_buffer(cb, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)).map_err(|e| e.to_string())?;
             let range = color_range();
-            self.compose(d, cb, idx as usize, dst, &what)?;
+            self.compose(d, cb, idx as usize, dst, &what, tel)?;
             // Screenshots (shot.rs): this frame's copies ride in its own submission; timed for the shot's line.
             let t_shot = std::time::Instant::now();
             let mut taken = self.take_shot(d, (src, w, h, fmt), log);
@@ -908,6 +964,8 @@ impl Drop for Presenter {
             if let Some(t) = self.pending.take() {
                 shot::done(t);
             }
+            self.hud.free(&self.dev);
+            self.menu.free(&self.dev);
             self.ring.clear();
             self.blend = None;
             self.scale = None;

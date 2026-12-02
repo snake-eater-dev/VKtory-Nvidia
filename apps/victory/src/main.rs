@@ -152,6 +152,18 @@ enum Console {
 
 fn main() -> Result<()> {
     victory_core::logging::init("info");
+    #[cfg(windows)]
+    victory_hle::modules::lifecycle::wait_for_previous();
+    victory_gpu::settings_file::load_startup_env();
+    if std::env::var_os("VICTORY_CLEAR_SHADERS").is_some_and(|v| v == "1") {
+        // SAFETY: startup main thread before spawning workers.
+        unsafe { std::env::remove_var("VICTORY_CLEAR_SHADERS") };
+        if let Ok(cfg) = victory_core::Config::load()
+            && let Ok(freed) = run::clear_all_shader_caches(&cfg.cache_dir)
+        {
+            println!("cleared shader & pipeline caches ({:.1} MB freed)", freed as f64 / 1e6);
+        }
+    }
     // The audio recorder `run` starts for `VICTORY_AUDIO_CAPTURE`.
     #[cfg(all(windows, feature = "diagnostics"))]
     if victory_hle::modules::audio::capture::child() {
@@ -196,17 +208,24 @@ fn main() -> Result<()> {
             unimplemented,
             strict,
             execute,
-            console,
+            mut console,
             title_args,
         } => {
+            let cli_console = std::env::args_os().any(|a| {
+                let s = a.to_string_lossy();
+                s == "--console" || s.starts_with("--console=")
+            });
+            if !cli_console && victory_gpu::settings_file::saved_console().as_deref() == Some("series-s") {
+                console = Console::SeriesS;
+            }
             victory_hle::runtime::set_title_args(title_args);
             run::run(&exe, unimplemented, strict, execute, console)
         }
         Command::Config => show_config(),
         Command::ClearShaders => {
             let cfg = victory_core::Config::load()?;
-            let freed = run::clear_shaders(&cfg.cache_dir)?;
-            println!("cleared shader cache ({:.1} MB freed)", freed as f64 / 1e6);
+            let freed = run::clear_all_shader_caches(&cfg.cache_dir)?;
+            println!("cleared shader & pipeline caches ({:.1} MB freed)", freed as f64 / 1e6);
             Ok(())
         }
         #[cfg(windows)]

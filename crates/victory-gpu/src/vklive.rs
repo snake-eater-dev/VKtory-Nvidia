@@ -16,7 +16,10 @@ use std::sync::{Mutex, OnceLock};
 pub(crate) mod codes {
     include!("../../../greenfield/wine/codes.rs");
 }
-use codes::{Call, DONE_STAMP_GPU, DONE_STAMP_SYSTEM, OP_LIVE_DONE, OP_LIVE_EVENTS, OP_LIVE_GUARDS, OP_LIVE_STATS, OP_LIVE_WINDOW};
+use codes::{
+    Call, DONE_STAMP_GPU, DONE_STAMP_SYSTEM, OP_LIVE_DONE, OP_LIVE_EVENTS, OP_LIVE_GUARDS,
+    OP_LIVE_STATS, OP_LIVE_UI_SYNC, OP_LIVE_WINDOW,
+};
 /// Event kind (`vicrec::event::WRITTEN`): title memory written, (address, length) u64 pairs.
 const WRITTEN: u8 = 9;
 /// Buffered events go to the unix side at each queue call and whenever this much has gathered.
@@ -199,6 +202,7 @@ pub(crate) fn frame_note(frame: u64) {
     let mut call = Call { a: [frame, wall, crate::FRAME_SYNC_US.swap(0, Relaxed), io[0], io[1] >> 10, fresh], ..Default::default() };
     // SAFETY: as in `send`.
     unsafe { crate::unixgate::dispatch(c.dispatch, c.funcs, codes::OP_LIVE_FRAME, (&raw mut call).cast()) };
+    sync_ui_fast();
 }
 
 /// Once a second, alongside the frame-rate line: the spread of frame-to-frame
@@ -536,6 +540,21 @@ pub(crate) fn hotkey(vk: u8) {
     // SAFETY: as in `send`.
     let st = unsafe { crate::unixgate::dispatch(c.dispatch, c.funcs, codes::OP_LIVE_HOTKEY, (&raw mut call).cast()) };
     tracing::info!(vk = format_args!("{vk:#x}"), status = st, "vkback live: hotkey sent");
+    if matches!(vk, 0x70..=0x72) {
+        sync_ui_fast();
+    }
+}
+
+/// Non-blocking UI bridge sync (`OP_LIVE_UI_SYNC`) between PE `menu_bridge` and vkback.
+pub(crate) fn sync_ui_fast() {
+    let Some(Some(c)) = CLIENT.get() else { return };
+    let args = crate::menu_bridge::take_ui_sync_args();
+    let mut call = Call { a: [args[0], args[1], args[2], 0, 0, 0], ..Default::default() };
+    // SAFETY: `call` lives on this stack for the duration of the synchronous dispatch.
+    let st = unsafe { crate::unixgate::dispatch(c.dispatch, c.funcs, OP_LIVE_UI_SYNC, (&raw mut call).cast()) };
+    if st == 0 && call.ret == 0 {
+        crate::menu_bridge::apply_ui_sync_outputs(&call.o);
+    }
 }
 
 /// Whether the unix side is there (vkback live runs the title's GPU work).

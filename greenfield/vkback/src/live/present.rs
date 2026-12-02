@@ -221,7 +221,7 @@ impl Live {
             return;
         }
         let t0 = crate::tick::Tick::now();
-        if self.be.show_title(img, w, h, fmt, &mut *self.log) {
+        if self.be.show_title(img, w, h, fmt, self.busy_us, &mut *self.log) {
             self.stats.shown += 1;
         }
         self.be.pf("present: window show (acquire, record the blit)", t0);
