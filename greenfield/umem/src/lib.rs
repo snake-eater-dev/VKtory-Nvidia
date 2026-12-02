@@ -16,12 +16,14 @@ pub mod lockwait;
 use std::sync::atomic::Ordering::Relaxed;
 mod binds;
 mod chunks;
+mod evict;
 pub mod switches;
 mod lazy;
 mod mapping;
 mod os;
 pub mod loud;
 pub mod timeline;
+mod vram;
 
 pub use os::reserve;
 
@@ -226,6 +228,10 @@ pub struct Stats {
     pub stale_strays: u64,
     pub chunks_created: u64,
     pub chunks_freed: u64,
+    pub chunks_evicted: u64,
+    pub chunks_reimported: u64,
+    pub vram_chunks: u64,
+    pub vram_demotions: u64,
     /// Mappings entered into the lookup, and the `run`s of earlier mappings rewritten for them
     /// (`set_runs_before`): what the lock-free `span_of` costs the writers.
     pub maps_entered: u64,
@@ -258,6 +264,10 @@ struct Chunk {
     device_address: u64,
     free: FreeList,
     dedicated: bool,
+    pinned: bool,
+    from_pool: bool,
+    device_local: bool,
+    title_views: u32,
 }
 
 struct ExtentState { block_off: u64, len: u64, chunk: u32, chunk_off: u64 }
@@ -326,6 +336,10 @@ struct State {
     busy_chunks: HashMap<u32, u32>,
     /// Lazy chunks currently being committed and imported into Vulkan (`lazy.rs`).
     materializing: std::collections::HashSet<u32>,
+    /// Lazy chunks whose import the driver refused for lack of GPU memory: CPU views committed, no GPU memory yet (`lazy.rs`).
+    cpu_only: std::collections::HashSet<u32>,
+    /// Until when (lazy.rs `now_ms`) no lazy import is tried, after the driver refused one for lack of memory.
+    import_retry_at: u64,
     /// `UMEM_LAZY_UNBIND`: title ranges unviewed but left bound on the GPU (start -> end, chunk,
     /// chunk offset of start). A bind of the range replaces its entry; the ones naming a chunk range
     /// are unbound before that range is freed (`unbind_stale`).
@@ -369,7 +383,7 @@ impl State {
         State { next_block: 0, next_chunk: 0, blocks: HashMap::new(), maps: BTreeMap::new(), chunks: HashMap::new(),
             pools: HashMap::new(), windows: HashMap::new(), pending: Vec::new(), pending_ranges: BTreeMap::new(), graveyard: Vec::new(),
             by_kind: Default::default(), stats: Stats::default(),
-            busy: BTreeMap::new(), busy_chunks: HashMap::new(), materializing: std::collections::HashSet::new(), stale: BTreeMap::new(), stale_age: std::collections::VecDeque::new(), stale_count: 0, lazy_now: false, host: BTreeMap::new() }
+            busy: BTreeMap::new(), busy_chunks: HashMap::new(), materializing: std::collections::HashSet::new(), cpu_only: std::collections::HashSet::new(), import_retry_at: 0, stale: BTreeMap::new(), stale_age: std::collections::VecDeque::new(), stale_count: 0, lazy_now: false, host: BTreeMap::new() }
     }
 }
 
@@ -408,6 +422,10 @@ pub struct Memory {
     /// for the title's mapping thread, which holds it through mmap/munmap; streaming.md).
     held: [std::sync::atomic::AtomicU64; 3],
     used: [std::sync::atomic::AtomicU64; 3],
+    touch: evict::TouchTable,
+    buried_bytes: std::sync::atomic::AtomicU64,
+    last_reclaim_ms: std::sync::atomic::AtomicU64,
+    vram: vram::VramState,
 }
 
 /// CPU reads of VRAM or write-combined GTT by our own code, per caller: bytes since the last
@@ -517,21 +535,18 @@ impl Memory {
             // Timeline semaphores: sparse binds are ordered on the GPU (`binds`).
             let mut f12 = vk::PhysicalDeviceVulkan12Features::default().buffer_device_address(true)
                 .buffer_device_address_capture_replay(capture_replay).timeline_semaphore(true);
-            let prio = [1.0f32];
+            let prios = [1.0f32, 0.5f32];
             // Binds go through their own queue (a transfer/compute family if there is one),
             // so they never need the caller's queue; fall back to graphics if it supports sparse binding.
             let bind_qf = qfs.iter().position(|q| q.queue_flags.contains(vk::QueueFlags::SPARSE_BINDING)
                 && !q.queue_flags.contains(vk::QueueFlags::GRAPHICS)).map(|i| i as u32)
                 .or_else(|| qfs[qf as usize].queue_flags.contains(vk::QueueFlags::SPARSE_BINDING).then_some(qf));
-            let mut qci = vec![vk::DeviceQueueCreateInfo::default().queue_family_index(qf).queue_priorities(&prio)];
-            if let Some(b) = bind_qf {
-                if b != qf {
-                    qci.push(vk::DeviceQueueCreateInfo::default().queue_family_index(b).queue_priorities(&prio));
-                }
-            }
+            let copy_q = vram::select_copy_queue(&qfs, qf, bind_qf);
+            let qci = vram::build_queue_infos(qf, bind_qf, copy_q, &prios);
             let feats = vk::PhysicalDeviceFeatures::default()
                 .sparse_binding(sparse_ok).sparse_residency_buffer(sparse_ok);
             let mut has_device_fault = false;
+            let mut has_priority = false;
             let device = if cfg.full_features {
                 let mut g11 = vk::PhysicalDeviceVulkan11Features::default();
                 let mut g12 = vk::PhysicalDeviceVulkan12Features::default();
@@ -549,6 +564,7 @@ impl Memory {
                 let mut border = vk::PhysicalDeviceCustomBorderColorFeaturesEXT::default();
                 let mut image64 = vk::PhysicalDeviceShaderImageAtomicInt64FeaturesEXT::default();
                 let mut deriv = vk::PhysicalDeviceComputeShaderDerivativesFeaturesNV::default();
+                let mut mem_prio = vk::PhysicalDeviceMemoryPriorityFeaturesEXT::default();
                 let mut pageable = vk::PhysicalDevicePageableDeviceLocalMemoryFeaturesEXT::default();
                 let mut fault_f = vk::PhysicalDeviceFaultFeaturesEXT::default();
                 let mut exts = exts.clone();
@@ -589,7 +605,7 @@ impl Memory {
                 if has(ash::ext::memory_priority::NAME) && has(ash::ext::pageable_device_local_memory::NAME) {
                     exts.push(ash::ext::memory_priority::NAME.as_ptr());
                     exts.push(ash::ext::pageable_device_local_memory::NAME.as_ptr());
-                    g2 = g2.push_next(&mut pageable);
+                    g2 = g2.push_next(&mut mem_prio).push_next(&mut pageable);
                 }
                 // Fault info on VK_ERROR_DEVICE_LOST (GPU virtual address, fault type, vendor fault codes).
                 if has(ash::ext::device_fault::NAME) {
@@ -615,7 +631,9 @@ impl Memory {
                 let mut dci = vk::DeviceCreateInfo::default().queue_create_infos(&qci).enabled_extension_names(&exts).push_next(&mut g2);
                 if va_report { dci = dci.push_next(&mut vaf); }
                 if report { dci = dci.push_next(&mut report_ci); }
-                instance.create_device(pdev, &dci, None)?
+                let dev = instance.create_device(pdev, &dci, None)?;
+                has_priority = mem_prio.memory_priority == vk::TRUE;
+                dev
             } else {
                 let mut dci = vk::DeviceCreateInfo::default()
                     .enabled_features(&feats).queue_create_infos(&qci).enabled_extension_names(&exts).push_next(&mut f12);
@@ -711,6 +729,7 @@ impl Memory {
                 req.alignment.max(PAGE)
             };
             let max_bo = cfg.max_bo.min(p11.max_memory_allocation_size) / sparse_align * sparse_align;
+            let vram = vram::VramState::new(&device, &mp, vram_device_heap, copy_q, has_priority);
             Ok(Memory {
                 cfg, _entry: entry, instance, pdev, device,
                 #[cfg(unix)] fdx,
@@ -720,6 +739,8 @@ impl Memory {
                 sparse_align, vram_device_heap, sparse_queue, order, device_bias: 0.into(),
                 types, heaps, max_bo, lookup: Lookup::new(), state: Mutex::new(State::new()), idle: Condvar::new(),
                 held: Default::default(), used: Default::default(),
+                touch: evict::TouchTable::new(), buried_bytes: 0.into(), last_reclaim_ms: 0.into(),
+                vram,
             })
         }
     }
@@ -886,6 +907,8 @@ impl Memory {
         if self.heaps[0] == self.vram_device_heap {
             b.held = self.held[0].load(Relaxed);
             b.used = self.used[0].load(Relaxed);
+        } else {
+            b.held = self.vram.held.load(Relaxed);
         }
         b
     }
@@ -945,6 +968,7 @@ impl Memory {
     /// writes only (and only in sampled ranges), never reads through a stale binding.
     fn check_sample(&self, st: &mut State, s: usize, v: &Stale, before: u64) {
         let Some(c) = st.chunks.get(&v.chunk) else { return };
+        if c.device_local { return; }
         let len = v.end - s;
         let mut buf = vec![0u8; len];
         if unsafe { c.backing.read_at(v.chunk_off, &mut buf) }.is_err() {
@@ -1096,7 +1120,7 @@ impl Memory {
                 let c = &st.chunks[&chunk];
                 let off = chunk_off + (s - start as u64);
                 let mem_raw = vk::Handle::as_raw(c.memory);
-                let backing_da = if mem_raw == 0 { 0 } else { c.device_address + off };
+                let backing_da = evict::chunk_backing_id(chunk) + off;
                 let _l = crate::span!("book lookup insert");
                 let rec = self.lookup.insert(RecordData { start: s, len: hi - s, buffer: vk::Handle::as_raw(w.buffer),
                     buffer_offset: s - (idx << WIN_SHIFT), device_base: w.da, run, backing: backing_da,
@@ -1114,6 +1138,9 @@ impl Memory {
             }
         }
         st.maps.insert(start, Mapping { len, block, recs, chunk, chunk_off, run, cpu });
+        if !host_only {
+            st.chunks.get_mut(&chunk).unwrap().title_views += 1;
+        }
         st.stats.maps_entered += 1;
         self.set_runs_before(st, start);
         st.blocks.get_mut(&block).unwrap().mappings.insert(start);
@@ -1134,6 +1161,11 @@ impl Memory {
             { let _l = crate::span!("book lookup remove"); for &(r, rs, rl) in &m.recs { self.lookup.remove(r, rs, rl); } }
             st.blocks.get_mut(&m.block).unwrap().mappings.remove(&ms);
             let me = ms + m.len as usize;
+            if !st.in_host(ms, m.len) {
+                if let Some(c) = st.chunks.get_mut(&m.chunk) {
+                    c.title_views = c.title_views.saturating_sub(1);
+                }
+            }
             removed.push((ms.max(s), (me.min(e) - ms.max(s)) as u64, m.cpu));
             crate::timeline::unmapped(ms.max(s) as u64, (me.min(e) - ms.max(s)) as u64);
             if unbind && st.chunks.get(&m.chunk).is_some_and(|c| c.memory != vk::DeviceMemory::null()) {
@@ -1279,6 +1311,21 @@ impl Memory {
             d = self.lookup.get(cpu as u64)?;
             if d.memory == 0 { return None; }
         }
+        if let Some(cid) = evict::chunk_from_backing(d.backing) {
+            let t = self.touch.get(cid);
+            if (t & evict::TOUCH_VRAM) != 0 && !self.migrate_vram_to_host(cid, true).ok().unwrap_or(false) {
+                return None;
+            }
+            if (t & evict::TOUCH_PINNED) == 0 {
+                if !self.pin_chunk(cid).ok().unwrap_or(false) {
+                    return None;
+                }
+                d = self.lookup.get(cpu as u64)?;
+                if d.memory == 0 { return None; }
+            } else {
+                self.touch.record(cid, evict::TOUCH_PINNED | evict::TOUCH_BUF);
+            }
+        }
         let delta = cpu as u64 - d.start;
         let off = d.memory_off + delta;
         if off >= d.memory_size {
@@ -1311,22 +1358,40 @@ impl Memory {
         Some(d.run - (cpu as u64 - d.start))
     }
 
+    /// Whether `cpu` is currently mapped in `umem`'s lookup table (does not materialize lazy chunks).
+    #[inline]
+    pub fn is_mapped(&self, cpu: usize) -> bool {
+        self.lookup.get(cpu as u64).is_some()
+    }
+
     /// `locate`, with `remaining` reaching as far as `span_of` when `len` goes past the first mapping:
     /// one lookup for both.
     #[inline]
     pub fn locate_span(&self, cpu: usize, len: u64) -> Option<GpuLocation> {
+        self.locate_span_with(cpu, len, evict::TOUCH_BUF)
+    }
+
+    /// Like [`Self::locate_span`], recording the chunk use as a one-shot copy source (`TOUCH_COPY`).
+    #[inline]
+    pub fn locate_span_oneshot(&self, cpu: usize, len: u64) -> Option<GpuLocation> {
+        self.locate_span_with(cpu, len, evict::TOUCH_COPY)
+    }
+
+    #[inline]
+    fn locate_span_with(&self, cpu: usize, len: u64, flag: u64) -> Option<GpuLocation> {
         let mut d = self.lookup.get(cpu as u64)?;
         if d.memory == 0 {
             let _ = self.ensure_materialized_at(cpu);
             d = self.lookup.get(cpu as u64)?;
             if d.memory == 0 { return None; }
         }
+        self.touch.record_from_backing(d.backing, flag);
         let delta = cpu as u64 - d.start;
         let offset = d.buffer_offset + delta;
         let mut remaining = d.len - delta;
         if len > remaining {
             let run = d.run - delta;
-            remaining = remaining.max(if len > run { self.committed_from(cpu, len) } else { run });
+            remaining = remaining.max(if len > run { self.committed_from(cpu, len, flag) } else { run });
         }
         Some(GpuLocation { buffer: <vk::Buffer as vk::Handle>::from_raw(d.buffer), offset, device_address: d.device_base + offset, remaining })
     }
@@ -1341,7 +1406,7 @@ impl Memory {
     /// under the state lock before: 5.4 % of the renderer thread in the world (perf5 f1, whole-buffer views over
     /// pools), and the lock is the one title threads map under. A record read while its mapping is replaced reads as
     /// a hole, as `locate` and `span_of` do.
-    fn committed_from(&self, cpu: usize, len: u64) -> u64 {
+    fn committed_from(&self, cpu: usize, len: u64, flag: u64) -> u64 {
         let cpu = cpu as u64;
         let win = WIN_SIZE - (cpu & (WIN_SIZE - 1));
         let want = len.min(win);
@@ -1354,6 +1419,7 @@ impl Memory {
                     if materialize && n.memory == 0 {
                         let _ = self.ensure_materialized_at(end as usize);
                     }
+                    self.touch.record_from_backing(n.backing, flag);
                     end = n.start + n.run;
                 }
                 _ => break,
@@ -1362,21 +1428,12 @@ impl Memory {
         (end - cpu).min(win)
     }
 
-    /// Where the bytes at `cpu` live: (backing address, bytes left in the mapping). The backing address is the
-    /// device address of the page in its buffer object (chunk), so two views of the same pages (a texture's own view
-    /// and the pool window DirectStorage writes through) give the same value. `locate`'s device address
-    /// does not: it is the view's place in the window (bias + title address), one per view.
-    /// Lock-free, from the lookup's record (as `locate`). It took the state lock before, which title threads map under:
-    /// 539 ms per 5 s of the renderer thread, mostly off the CPU, while textures stream in (streaming.md, b2), since
-    /// `title_written` asks per 64 KiB page. Bytes left: to the end of the record (a mapping's part in one window),
-    /// at most the mapping's; a record read while its mapping is replaced reads as not mapped.
+    /// Where the bytes at `cpu` live: (backing address, bytes left in the mapping). The backing address is a
+    /// stable chunk identifier + offset, so two views of the same pages (a texture's own view and the pool
+    /// window DirectStorage writes through) give the same value across evictions and re-imports without
+    /// triggering Vulkan allocation.
     pub fn backing_of(&self, cpu: usize) -> Option<(u64, u64)> {
-        let mut d = self.lookup.get(cpu as u64)?;
-        if d.memory == 0 {
-            let _ = self.ensure_materialized_at(cpu);
-            d = self.lookup.get(cpu as u64)?;
-            if d.memory == 0 { return None; }
-        }
+        let d = self.lookup.get(cpu as u64)?;
         let delta = cpu as u64 - d.start;
         Some((d.backing + delta, d.len - delta))
     }
@@ -1384,12 +1441,24 @@ impl Memory {
     /// Like `gpu_address_of`, plus how many bytes remain in the mapping.
     #[inline]
     pub fn locate(&self, cpu: usize) -> Option<GpuLocation> {
+        self.locate_with(cpu, evict::TOUCH_BUF)
+    }
+
+    /// Like [`Self::locate`], recording the chunk use as a one-shot copy source (`TOUCH_COPY`).
+    #[inline]
+    pub fn locate_oneshot(&self, cpu: usize) -> Option<GpuLocation> {
+        self.locate_with(cpu, evict::TOUCH_COPY)
+    }
+
+    #[inline]
+    fn locate_with(&self, cpu: usize, flag: u64) -> Option<GpuLocation> {
         let mut d = self.lookup.get(cpu as u64)?;
         if d.memory == 0 {
             let _ = self.ensure_materialized_at(cpu);
             d = self.lookup.get(cpu as u64)?;
             if d.memory == 0 { return None; }
         }
+        self.touch.record_from_backing(d.backing, flag);
         let delta = cpu as u64 - d.start;
         let offset = d.buffer_offset + delta;
         Some(GpuLocation { buffer: <vk::Buffer as vk::Handle>::from_raw(d.buffer), offset,
@@ -1412,6 +1481,7 @@ impl Drop for Memory {
             self.reap_all(&mut st);
             for (_, w) in st.windows.drain() { self.device.destroy_buffer(w.buffer, None); }
             self.order.destroy(&self.device);
+            self.vram.destroy(&self.device);
             drop(st);
             self.device.destroy_device(None);
             bindlog::detach(&self.instance);

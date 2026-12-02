@@ -337,7 +337,7 @@ impl VulkanBackend {
             let mut at = 0u64;
             let mut gap = None;
             while at < tiled_bytes {
-                let Some(l) = tm.locate(address + at).filter(|l| l.remaining != 0 && l.device_address % 4 == 0) else {
+                let Some(l) = tm.locate_oneshot(address + at).filter(|l| l.remaining != 0 && l.device_address % 4 == 0) else {
                     if !partial {
                         gap = Some(at);
                         break;
@@ -509,12 +509,12 @@ impl VulkanBackend {
             let Some(tm) = self.tm.as_ref() else { return Ok(Prepared::Never) };
             for [t, l, n] in bytes_runs {
                 // A byte run in a part not mapped (a partial fill): zeros from the zero buffer.
-                if gaps > 0 && tm.locate(address + t).is_none() && tm.locate(address + t + n - 1).is_none() {
+                if gaps > 0 && !tm.m.is_mapped((address + t) as usize) && !tm.m.is_mapped((address + t + n - 1) as usize) {
                     let Some(z) = self.fill_zeros.as_ref() else { return Ok(Prepared::Never) };
                     byte_copies.push((z.buf, vk::BufferCopy { src_offset: 0, dst_offset: lin_off + l, size: n }));
                     continue;
                 }
-                let Some(g) = tm.locate_span(address + t, n).filter(|g| g.remaining >= n) else {
+                let Some(g) = tm.locate_span_oneshot(address + t, n).filter(|g| g.remaining >= n) else {
                     self.note("texture byte run not in one umem buffer (no GPU fill)", || format!("{address:#x}+{t:#x} len {n} fmt {} {}x{}", info.format, info.width, info.height));
                     // Where its mappings lie can change with the title's next commit.
                     return Ok(Prepared::NotNow(self.tm.as_ref().map_or(vec![], |t| t.backing_held(address, tiled_bytes))));

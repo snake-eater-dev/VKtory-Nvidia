@@ -325,8 +325,9 @@ impl Memory {
             if !cpu && old.iter().any(|r| r.2) {
                 crate::loud::fail("umem: GPU-only view over a CPU-mapped range (its CPU mapping stays)", || format!("{dst:#x}+{len:#x}"));
             }
+            // A chunk kept CPU-only (GPU memory full, lazy.rs `cpu_only_fallback`) has its CPU views committed too.
             #[cfg(windows)]
-            if cpu && lazy && st.chunks[&chunk].memory != ash::vk::DeviceMemory::null() {
+            if cpu && lazy && (st.chunks[&chunk].memory != ash::vk::DeviceMemory::null() || st.cpu_only.contains(&chunk)) {
                 if let Err(e) = unsafe { os::commit_view(dst, len) } {
                     res = Err(e);
                 }
@@ -435,7 +436,12 @@ impl Memory {
     pub fn protect(&self, addr: usize, len: u64, prot: Prot) -> Result<()> {
         Self::check_range(addr, len)?;
         if prot != Prot::None {
-            self.ensure_materialized_range(addr, len)?;
+            match self.ensure_materialized_range(addr, len) {
+                // GPU memory full: the refused chunks' CPU views were committed instead (lazy.rs
+                // `cpu_only_fallback`), so their protection can still change.
+                Err(Error::OutOfMemory(_)) => {}
+                other => { other?; }
+            }
         }
         let (s, e) = (addr, addr + len as usize);
         let st = self.lock_state();
@@ -443,7 +449,7 @@ impl Memory {
         let held = crate::span!("held protect");
         // (A GPU-only view has no CPU mapping to protect: an mprotect there would change the caller's reservation.)
         let parts: Vec<(usize, usize)> = st.maps.range(..e).rev().take_while(|(&ms, m)| ms + m.len as usize > s)
-            .filter(|(_, m)| m.cpu && !(prot == Prot::None && st.chunks[&m.chunk].memory == ash::vk::DeviceMemory::null()))
+            .filter(|(_, m)| m.cpu && !(prot == Prot::None && st.chunks[&m.chunk].memory == ash::vk::DeviceMemory::null() && !st.cpu_only.contains(&m.chunk)))
             .map(|(&ms, m)| (ms.max(s), (ms + m.len as usize).min(e))).collect();
         let claim = st.claim(vec![(s, e)], vec![]);
         drop(held);
@@ -466,9 +472,9 @@ impl Memory {
     /// the few reads where reading the address itself failed (vkback selfread.rs `peek_small`, GPU wait
     /// values the GPU writes into GPU-only pages). Err if any byte is not in one of umem's mappings.
     pub fn read_backing(&self, at: usize, out: &mut [u8]) -> Result<()> {
-        let st = self.lock_state();
         let mut done = 0;
         while done < out.len() {
+            let st = self.lock_state();
             let a = at + done;
             let Some((&ms, m)) = st.maps.range(..=a).next_back().filter(|(&ms, m)| a < ms + m.len as usize) else {
                 return Err(Error::Invalid("read_backing: address not in a umem mapping"));
@@ -476,7 +482,15 @@ impl Memory {
             let n = (out.len() - done).min(ms + m.len as usize - a);
             let off = m.chunk_off + (a - ms) as u64;
             let c = &st.chunks[&m.chunk];
-            if c.memory == ash::vk::DeviceMemory::null() {
+            #[cfg(windows)]
+            if c.device_local {
+                let cid = m.chunk;
+                drop(st);
+                self.read_vram_chunk_range(cid, off, &mut out[done..done + n])?;
+                done += n;
+                continue;
+            }
+            if c.memory == ash::vk::DeviceMemory::null() && !st.cpu_only.contains(&m.chunk) {
                 // Untouched lazy chunk: all pages are zero.
                 out[done..done + n].fill(0);
             } else {
@@ -538,8 +552,8 @@ impl Memory {
     fn pool_view_with(&self, pool: Pool, offset: u64, len: u64, at: usize, want: Option<Kind>, cpu: bool) -> Result<()> {
         let _send = self.send_after(); // binds this prepared go out after the lock (binds.rs `send`)
         Self::check_range(at, len)?;
-        // Chunks made outside the lock for this view: (pool chunk index, objects, kind got).
-        let mut made: Vec<(usize, crate::RawChunk, Kind)> = Vec::new();
+        // Chunks made outside the lock for this view: (pool chunk index, objects, kind got, device_local).
+        let mut made: Vec<(usize, crate::RawChunk, Kind, bool)> = Vec::new();
         let result = loop {
             let st = self.lock_state();
             let mut st = self.wait_for(st, |st| {
@@ -562,7 +576,8 @@ impl Memory {
             if offset % PAGE != 0 || offset.checked_add(len).map_or(true, |e| e > size) {
                 break Err(Error::Invalid("pool view outside pool / unaligned offset"));
             }
-            let lazy_ok = cfg!(windows) && cpu && !st.in_host(at, len);
+            let host = st.in_host(at, len);
+            let lazy_ok = cfg!(windows) && cpu;
             if lazy_ok {
                 crate::lazy::register(self);
             }
@@ -575,30 +590,74 @@ impl Memory {
                 drop(st);
                 let res = if lazy_ok {
                     #[cfg(windows)]
-                    { unsafe { self.make_pool_chunks_lazy(&missing, kind, cs) } }
+                    { unsafe { self.make_pool_chunks_lazy(&missing, kind, cs) }.map(|v| v.into_iter().map(|(i, r, k)| (i, r, k, false)).collect()) }
                     #[cfg(not(windows))]
-                    { unsafe { self.make_pool_chunks(&missing, kind, cs) } }
+                    { unsafe { self.make_pool_chunks(&missing, kind, cs, false) } }
                 } else {
-                    unsafe { self.make_pool_chunks(&missing, kind, cs) }
+                    unsafe { self.make_pool_chunks(&missing, kind, cs, !cpu) }
                 };
                 match res {
                     Ok(mut m) => { made.append(&mut m); continue; }
                     Err(e) => break Err(e),
                 }
             }
-            for (idx, raw, got) in std::mem::take(&mut made) {
+            for (idx, raw, got, is_vram) in std::mem::take(&mut made) {
                 if st.pools[&pool.0].backing[idx].is_some() {
                     // Backed by another caller while this one allocated: never named, freed as is.
                     unsafe { self.free_raw_chunk(raw) };
                     continue;
                 }
-                let c = self.enter_chunk(&mut st, got, cs, true, raw);
-                if got != kind {
-                    st.stats.spills += 1;
-                }
-                st.chunks.get_mut(&c).unwrap().free.alloc(cs, PAGE).unwrap();
-                self.used[got.index()].fetch_add(cs, Relaxed);
+                let c = if is_vram {
+                    #[cfg(windows)]
+                    { self.enter_vram_chunk(&mut st, got, cs, raw) }
+                    #[cfg(not(windows))]
+                    { unreachable!() }
+                } else {
+                    let c = self.enter_chunk(&mut st, got, cs, true, raw);
+                    if got != kind {
+                        st.stats.spills += 1;
+                    }
+                    let ch = st.chunks.get_mut(&c).unwrap();
+                    ch.from_pool = true;
+                    ch.free.alloc(cs, PAGE).unwrap();
+                    self.used[got.index()].fetch_add(cs, Relaxed);
+                    c
+                };
                 st.pools.get_mut(&pool.0).unwrap().backing[idx] = Some((c, got));
+            }
+            #[cfg(windows)]
+            if cpu {
+                let to_migrate: Vec<(u32, bool)> = (first..=last)
+                    .filter_map(|i| st.pools[&pool.0].backing[i].map(|(c, _)| c))
+                    .filter(|c| st.chunks[c].device_local)
+                    .map(|c| (c, !host || st.chunks[&c].title_views > 0))
+                    .collect();
+                if !to_migrate.is_empty() {
+                    drop(held);
+                    drop(st);
+                    let mut err = Ok(());
+                    for (cid, import_gtt) in to_migrate {
+                        if let Err(e) = self.migrate_vram_to_host(cid, import_gtt) {
+                            err = Err(e);
+                            break;
+                        }
+                    }
+                    if let Err(e) = err { break Err(e); }
+                    continue;
+                }
+            }
+            #[cfg(windows)]
+            if lazy_ok && host {
+                let to_cpu: Vec<u32> = (first..=last)
+                    .filter_map(|i| st.pools[&pool.0].backing[i].map(|(c, _)| c))
+                    .filter(|c| st.chunks[c].memory == ash::vk::DeviceMemory::null() && !st.cpu_only.contains(c))
+                    .collect();
+                if !to_cpu.is_empty() {
+                    drop(held);
+                    drop(st);
+                    self.ensure_cpu_only_chunks(&to_cpu)?;
+                    continue;
+                }
             }
             if !lazy_ok {
                 let to_mat: Vec<u32> = (first..=last)
@@ -631,7 +690,7 @@ impl Memory {
             break self.map_pieces(block, &pieces, claim, true, cpu);
         };
         // Chunks left over from a failed attempt: never booked.
-        for (_, raw, _) in made {
+        for (_, raw, _, _) in made {
             unsafe { self.free_raw_chunk(raw) };
         }
         result
@@ -657,16 +716,36 @@ impl Memory {
 
     /// Makes the pool chunks `missing` (indices) of `size` bytes in `kind`, without the state lock:
     /// a VRAM pool spills to GTT write-combined when VRAM is full. On failure the ones made are freed.
-    unsafe fn make_pool_chunks(&self, missing: &[usize], kind: Kind, size: u64) -> Result<Vec<(usize, crate::RawChunk, Kind)>> {
+    unsafe fn make_pool_chunks(&self, missing: &[usize], kind: Kind, size: u64, gpu_only: bool) -> Result<Vec<(usize, crate::RawChunk, Kind, bool)>> {
         let mut made = Vec::with_capacity(missing.len());
         for &idx in missing {
+            #[cfg(windows)]
+            if gpu_only {
+                let pending_vram = made.iter().filter(|m: &&(usize, crate::RawChunk, Kind, bool)| m.3).count() as u64 * size;
+                if self.can_use_device_vram(size + pending_vram) {
+                    if let Ok(raw) = self.make_vram_chunk(size) {
+                        made.push((idx, raw, kind, true));
+                        continue;
+                    }
+                }
+            }
+            #[cfg(not(windows))]
+            let _ = gpu_only;
             // `can_grow` reads `held`, which counts a chunk once it is entered, so the chunks this call
             // made already count here. (Callers allocating at the same time can still pass
             // `vram_limit` by the chunks in flight, one view's worth each; the driver's heap budget,
             // the other test, counts the memory at once.)
-            let pending = made.iter().filter(|m: &&(usize, crate::RawChunk, Kind)| m.2 == kind).count() as u64 * size;
+            let pending = made.iter().filter(|m: &&(usize, crate::RawChunk, Kind, bool)| !m.3 && m.2 == kind).count() as u64 * size;
+            let try_kind = |k: Kind| -> Result<crate::RawChunk> {
+                match self.make_chunk(k, size) {
+                    Ok(r) => Ok(r),
+                    #[cfg(windows)]
+                    Err(Error::OutOfMemory(_)) if self.reclaim_for_oom(None, size) => self.make_chunk(k, size),
+                    Err(e) => Err(e),
+                }
+            };
             let got = if self.can_grow(kind, size + pending) {
-                self.make_chunk(kind, size).map(|r| (r, kind))
+                try_kind(kind).map(|r| (r, kind))
             } else {
                 Err(Error::OutOfMemory(kind))
             };
@@ -674,14 +753,14 @@ impl Memory {
                 Err(Error::OutOfMemory(_)) if kind == Kind::Vram && self.has_kind(Kind::GttWriteCombined) => {
                     self.log(&format!("VRAM full ({} MiB held), spilling pool chunk {idx} ({} MiB) to GTT write-combined",
                         self.held[0].load(Relaxed) >> 20, size >> 20));
-                    self.make_chunk(Kind::GttWriteCombined, size).map(|r| (r, Kind::GttWriteCombined))
+                    try_kind(Kind::GttWriteCombined).map(|r| (r, Kind::GttWriteCombined))
                 }
                 other => other,
             };
             match got {
-                Ok((raw, k)) => made.push((idx, raw, k)),
+                Ok((raw, k)) => made.push((idx, raw, k, false)),
                 Err(e) => {
-                    for (_, raw, _) in made {
+                    for (_, raw, _, _) in made {
                         self.free_raw_chunk(raw);
                     }
                     return Err(e);

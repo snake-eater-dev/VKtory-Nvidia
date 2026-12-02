@@ -133,7 +133,8 @@ impl Memory {
         bindlog::line(format_args!("chunk new {id} mem={:#x} buf={:#x} da={da:#x} size={size:#x} {kind:?}",
             vk::Handle::as_raw(memory), vk::Handle::as_raw(buffer)));
         st.chunks.insert(id, Chunk { kind, memory, buffer, backing, size, device_address: da,
-            free: FreeList::new(size), dedicated });
+            free: FreeList::new(size), dedicated, pinned: false, from_pool: false, device_local: false, title_views: 0 });
+        self.touch.ensure(id);
         st.by_kind[kind.index()].push(id);
         if memory != vk::DeviceMemory::null() {
             self.held[kind.index()].fetch_add(size, Relaxed);
@@ -142,14 +143,46 @@ impl Memory {
         id
     }
 
+    /// Books a pure `DEVICE_LOCAL` VRAM pool chunk (0 bytes of host GTT/RAM).
+    #[cfg(windows)]
+    pub(crate) fn enter_vram_chunk(&self, st: &mut State, kind: Kind, size: u64, raw: RawChunk) -> u32 {
+        let RawChunk { memory, buffer, backing, device_address: da } = raw;
+        let id = st.next_chunk;
+        st.next_chunk += 1;
+        bindlog::line(format_args!("chunk new {id} mem={:#x} buf={:#x} da={da:#x} size={size:#x} VRAM-pool",
+            vk::Handle::as_raw(memory), vk::Handle::as_raw(buffer)));
+        let mut free = FreeList::new(size);
+        free.alloc(size, PAGE).unwrap();
+        st.chunks.insert(id, Chunk { kind, memory, buffer, backing, size, device_address: da,
+            free, dedicated: true, pinned: false, from_pool: true, device_local: true, title_views: 0 });
+        self.touch.ensure(id);
+        self.touch.record(id, crate::evict::TOUCH_VRAM);
+        st.by_kind[kind.index()].push(id);
+        self.used[kind.index()].fetch_add(size, Relaxed);
+        self.vram.held.fetch_add(size, Relaxed);
+        st.stats.chunks_created += 1;
+        st.stats.vram_chunks += 1;
+        id
+    }
+
     pub(super) unsafe fn destroy_chunk(&self, st: &mut State, id: u32) {
         self.unbind_stale(st, id, 0, u64::MAX);
         if let Some(c) = st.chunks.remove(&id) {
+            st.cpu_only.remove(&id);
             bindlog::line(format_args!("chunk dead {id} da={:#x} size={:#x}", c.device_address, c.size));
-            if c.memory == vk::DeviceMemory::null() {
-                c.backing.close();
+            if c.device_local {
+                self.bury_gpu_only(st, None, c.buffer, c.memory, c.size, true);
+                self.vram.held.fetch_sub(c.size, Relaxed);
+            } else if c.memory == vk::DeviceMemory::null() {
+                // If Vulkan memory from an earlier eviction is still in the graveyard awaiting GPU
+                // fences, attach `c.backing` so the OS mapping stays alive until `vkFreeMemory` runs.
+                if let Some(dead) = st.graveyard.iter_mut().rev().find(|d| d.chunk_id == Some(id) && d.backing.is_none()) {
+                    dead.backing = Some(c.backing);
+                } else {
+                    c.backing.close();
+                }
             } else {
-                self.bury(st, c.backing, c.buffer, c.memory);
+                self.bury(st, c.backing, c.buffer, c.memory, c.size);
                 self.held[c.kind.index()].fetch_sub(c.size, Relaxed);
             }
             st.by_kind[c.kind.index()].retain(|&x| x != id);

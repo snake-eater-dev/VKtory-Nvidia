@@ -1,0 +1,569 @@
+//! GPU memory eviction (dematerialization) for Windows lazy `umem` chunks.
+//!
+//! Each Windows lazy chunk separates its OS RAM/pagefile allocation (`SEC_RESERVE` section in
+//! `Chunk::backing`) from its Vulkan WDDM shared-GPU-memory import (`vk::DeviceMemory` +
+//! `vk::Buffer` + sparse title-window bindings). Evicting a chunk unbinds it from the title window,
+//! clears `lookup`'s Vulkan handle (`memory = 0`), marks the chunk `cpu_only`, decrements `held`,
+//! and buries only `(buffer, memory)` in the graveyard until earlier GPU work finishes. The CPU
+//! views stay valid and writable in RAM; a future GPU lookup (`locate`, `locate_span`, `memory_of`)
+//! re-imports the same `backing.host_ptr`.
+
+use crate::{Kind, Memory, Result, State};
+use ash::vk;
+use std::sync::atomic::{AtomicPtr, AtomicU64, Ordering::Relaxed};
+
+/// Shift used to pack `(chunk_id + 1, chunk_offset)` into `RecordData::backing`.
+/// Chunks are 4–64 MiB (< 64 GiB = `1 << 36`), so chunk offsets fit cleanly in the low 36 bits.
+pub(crate) const BACKING_CHUNK_SHIFT: u32 = 36;
+
+/// Stable backing identity for a chunk offset, independent of Vulkan `DeviceMemory` re-imports.
+#[inline]
+pub(crate) fn chunk_backing_id(chunk: u32) -> u64 {
+    (u64::from(chunk) + 1) << BACKING_CHUNK_SHIFT
+}
+
+/// Extracts `chunk_id` from a synthetic `backing_id`, if valid.
+#[inline]
+pub(crate) fn chunk_from_backing(backing: u64) -> Option<u32> {
+    let hi = backing >> BACKING_CHUNK_SHIFT;
+    (hi > 0).then(|| (hi - 1) as u32)
+}
+
+/// Touch flag: bound or read persistently (`locate`, `locate_span`, `memory_of`).
+pub(crate) const TOUCH_BUF: u64 = 1 << 63;
+/// Touch flag: used for a one-shot transfer/upload (`locate_oneshot`, `locate_span_oneshot`).
+pub(crate) const TOUCH_COPY: u64 = 1 << 62;
+/// Touch flag: pinned for an in-place `VkImage` (`memory_of`).
+pub(crate) const TOUCH_PINNED: u64 = 1 << 61;
+/// Touch flag: chunk currently lives on pure `DEVICE_LOCAL` VRAM (`vram.rs`).
+pub(crate) const TOUCH_VRAM: u64 = 1 << 60;
+/// Low 60 bits store `now_ms()` of the last GPU lookup or materialization.
+pub(crate) const TOUCH_TIME_MASK: u64 = (1 << 60) - 1;
+
+const SEG_BITS: u32 = 10;
+const SEG_SIZE: usize = 1 << SEG_BITS;
+const MAX_SEGS: usize = 64;
+
+/// Lock-free per-chunk touch timestamp and usage-class table (`1024`-entry segments).
+pub(crate) struct TouchTable {
+    segs: [AtomicPtr<[AtomicU64; SEG_SIZE]>; MAX_SEGS],
+}
+
+impl TouchTable {
+    pub(crate) const fn new() -> Self {
+        Self {
+            segs: [const { AtomicPtr::new(std::ptr::null_mut()) }; MAX_SEGS],
+        }
+    }
+
+    fn slot(&self, id: u32) -> Option<&AtomicU64> {
+        let idx = id as usize;
+        let s = idx >> SEG_BITS;
+        let ptr = self.segs.get(s)?.load(std::sync::atomic::Ordering::Acquire);
+        if ptr.is_null() {
+            return None;
+        }
+        // SAFETY: segments live for the lifetime of `TouchTable` (`&self` borrows `Memory`).
+        Some(unsafe { &(&*ptr)[idx & (SEG_SIZE - 1)] })
+    }
+
+    /// Ensures the segment for chunk `id` exists and seeds its timestamp if zero.
+    pub(crate) fn ensure(&self, id: u32) {
+        let idx = id as usize;
+        let s = idx >> SEG_BITS;
+        let Some(cell) = self.segs.get(s) else { return };
+        let mut ptr = cell.load(std::sync::atomic::Ordering::Acquire);
+        if ptr.is_null() {
+            let boxed = Box::new([const { AtomicU64::new(0) }; SEG_SIZE]);
+            let raw = Box::into_raw(boxed);
+            match cell.compare_exchange(
+                std::ptr::null_mut(),
+                raw,
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Acquire,
+            ) {
+                Ok(_) => ptr = raw,
+                Err(existing) => {
+                    // SAFETY: `raw` lost the race and was never published.
+                    unsafe { drop(Box::from_raw(raw)) };
+                    ptr = existing;
+                }
+            }
+        }
+        // SAFETY: `ptr` points to an initialized `[AtomicU64; SEG_SIZE]` kept until `Drop`.
+        let slot = unsafe { &(&*ptr)[idx & (SEG_SIZE - 1)] };
+        let now = now_ms() & TOUCH_TIME_MASK;
+        let _ = slot.compare_exchange(0, now, Relaxed, Relaxed);
+    }
+
+    /// Records usage `flag` (`0`, `TOUCH_BUF`, `TOUCH_COPY`, or `TOUCH_PINNED`) and refreshes `now_ms`.
+    #[inline]
+    pub(crate) fn record(&self, id: u32, flag: u64) {
+        let Some(slot) = self.slot(id) else { return };
+        let now = now_ms() & TOUCH_TIME_MASK;
+        let cur = slot.load(Relaxed);
+        if (cur & flag) == flag && now.saturating_sub(cur & TOUCH_TIME_MASK) < 16 {
+            return;
+        }
+        let _ = slot.fetch_update(Relaxed, Relaxed, |v| {
+            let ts = (v & TOUCH_TIME_MASK).max(now);
+            let next = (v & !TOUCH_TIME_MASK) | flag | ts;
+            (next != v).then_some(next)
+        });
+    }
+
+    /// Lock-free convenience wrapper that resolves `chunk_id` from `RecordData::backing`.
+    #[inline]
+    pub(crate) fn record_from_backing(&self, backing: u64, flag: u64) {
+        if let Some(id) = chunk_from_backing(backing) {
+            self.record(id, flag);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn get(&self, id: u32) -> u64 {
+        self.slot(id).map_or(0, |s| s.load(Relaxed))
+    }
+
+    #[inline]
+    pub(crate) fn clear_flag(&self, id: u32, flag: u64) {
+        if let Some(slot) = self.slot(id) {
+            slot.fetch_and(!flag, Relaxed);
+        }
+    }
+}
+
+impl Drop for TouchTable {
+    fn drop(&mut self) {
+        for s in &mut self.segs {
+            let p = *s.get_mut();
+            if !p.is_null() {
+                // SAFETY: each non-null pointer came from `Box::into_raw` in `ensure`.
+                unsafe { drop(Box::from_raw(p)) };
+                *s.get_mut() = std::ptr::null_mut();
+            }
+        }
+    }
+}
+
+/// Milliseconds since the first call (shared monotonic clock for `TouchTable` and retry backoff).
+pub(crate) fn now_ms() -> u64 {
+    static T0: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    T0.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64
+}
+
+#[cfg(windows)]
+fn evict_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("UMEM_EVICT").map_or(true, |v| v.trim() != "0"))
+}
+
+#[cfg(windows)]
+static EVICT_LOG_COUNT: AtomicU64 = AtomicU64::new(0);
+
+impl Memory {
+    /// Ensures chunk `chunk_id` is materialized and marks it pinned (`c.pinned = true`) so it
+    /// is never evicted while an in-place Vulkan image is bound to its `vk::DeviceMemory`.
+    pub(crate) fn pin_chunk(&self, chunk_id: u32) -> Result<bool> {
+        loop {
+            let mut st = self.lock_state();
+            let Some(c) = st.chunks.get_mut(&chunk_id) else {
+                return Ok(false);
+            };
+            if c.memory == vk::DeviceMemory::null() {
+                drop(st);
+                if !self.materialize_chunk(chunk_id)? {
+                    return Ok(false);
+                }
+                continue;
+            }
+            c.pinned = true;
+            self.touch.record(chunk_id, TOUCH_PINNED | TOUCH_BUF);
+            return Ok(true);
+        }
+    }
+
+    /// Dematerializes chunk `chunk_id` on the GPU while keeping its OS backing and CPU views intact.
+    /// Returns `Some((size, after, reader_after))` when evicted, or `None` if ineligible.
+    #[cfg(windows)]
+    pub(crate) fn evict_chunk_locked(&self, st: &mut State, chunk_id: u32) -> Result<Option<(u64, u64, u64)>> {
+        let (kind, size, old_buf, old_mem) = {
+            let Some(c) = st.chunks.get(&chunk_id) else {
+                return Ok(None);
+            };
+            if c.memory == vk::DeviceMemory::null()
+                || c.pinned
+                || c.device_local
+                || c.backing.section == 0
+                || st.materializing.contains(&chunk_id)
+                || st.busy_chunks.contains_key(&chunk_id)
+                || (self.touch.get(chunk_id) & TOUCH_PINNED) != 0
+            {
+                return Ok(None);
+            }
+            (c.kind, c.size, c.buffer, c.memory)
+        };
+
+        self.unbind_stale(st, chunk_id, 0, u64::MAX);
+
+        let to_unbind: Vec<(usize, u64, Vec<u32>)> = st
+            .maps
+            .iter()
+            .filter(|(&ms, m)| m.chunk == chunk_id && !st.in_host(ms, m.len))
+            .map(|(&ms, m)| (ms, m.len, m.recs.iter().map(|&(r, _, _)| r).collect()))
+            .collect();
+
+        for &(ms, len, _) in &to_unbind {
+            self.queue_bind(st, ms, len, vk::DeviceMemory::null(), 0)?;
+        }
+        for (_, _, recs) in to_unbind {
+            for r in recs {
+                self.lookup.set_memory(r, 0);
+            }
+        }
+
+        {
+            let c = st.chunks.get_mut(&chunk_id).unwrap();
+            c.memory = vk::DeviceMemory::null();
+            c.buffer = vk::Buffer::null();
+            c.device_address = 0;
+        }
+        st.cpu_only.insert(chunk_id);
+        self.held[kind.index()].fetch_sub(size, Relaxed);
+        st.stats.chunks_evicted += 1;
+        // SAFETY: chunk is un-pinned, has no live sparse bindings once `after` passes, and retains
+        // `c.backing` until `destroy_chunk` or `reap_all`.
+        let (after, reader_after) = unsafe { self.bury_gpu_only(st, Some(chunk_id), old_buf, old_mem, size, false) };
+        Ok(Some((size, after, reader_after)))
+    }
+
+    #[cfg(windows)]
+    fn collect_evict_candidates(
+        &self,
+        st: &State,
+        now: u64,
+        exclude: Option<u32>,
+        allow_tier3: bool,
+        allow_tier4: bool,
+        min_idle_t2: u64,
+        min_idle_t3: u64,
+    ) -> Vec<(u8, u64, u32)> {
+        let mut out = Vec::new();
+        for (&id, c) in &st.chunks {
+            if Some(id) == exclude
+                || c.memory == vk::DeviceMemory::null()
+                || c.pinned
+                || c.device_local
+                || c.backing.section == 0
+                || st.materializing.contains(&id)
+                || st.busy_chunks.contains_key(&id)
+            {
+                continue;
+            }
+            let t = self.touch.get(id);
+            if t & TOUCH_PINNED != 0 {
+                continue;
+            }
+            let last_ms = t & TOUCH_TIME_MASK;
+            let age = now.saturating_sub(last_ms);
+            let is_buf = t & TOUCH_BUF != 0;
+            let is_copy = t & TOUCH_COPY != 0;
+
+            let tier = if c.title_views == 0 {
+                Some(1u8)
+            } else if c.from_pool && is_copy && !is_buf && age >= min_idle_t2 {
+                Some(2u8)
+            } else if allow_tier3 && c.from_pool && age >= min_idle_t3 {
+                Some(if c.kind == Kind::GttCached { 3u8 } else { 4u8 })
+            } else if allow_tier4 && !c.from_pool && age >= min_idle_t3 {
+                Some(if c.kind == Kind::GttCached { 5u8 } else { 6u8 })
+            } else {
+                None
+            };
+            if let Some(tr) = tier {
+                out.push((tr, last_ms, id));
+            }
+        }
+        out.sort_unstable();
+        out
+    }
+
+    /// Periodic background eviction called on `umem-binds` whenever GTT usage exceeds watermarks.
+    #[cfg(windows)]
+    pub(crate) fn maybe_reclaim_background(&self) {
+        let now = now_ms();
+        let last = self.last_reclaim_ms.load(Relaxed);
+        if now.saturating_sub(last) < 200 {
+            return;
+        }
+        if self.last_reclaim_ms.compare_exchange(last, now, Relaxed, Relaxed).is_err() {
+            return;
+        }
+        self.maybe_reclaim_vram_background();
+        if !evict_enabled() {
+            return;
+        }
+        let g = self.budget(Kind::GttCached);
+        if g.heap_budget == 0 {
+            return;
+        }
+        let eff = g.heap_usage.saturating_sub(self.buried_bytes.load(Relaxed));
+        let soft = g.heap_budget * 60 / 100;
+        if eff <= soft {
+            return;
+        }
+        let low = g.heap_budget * 70 / 100;
+        let high = g.heap_budget * 82 / 100;
+        let crit = g.heap_budget * 92 / 100;
+
+        let (allow_t3, allow_t4, min_t2, min_t3, target_bytes) = if eff >= crit {
+            (true, true, 500, 2000, eff.saturating_sub(low).min(256 * crate::MIB))
+        } else if eff >= high {
+            (true, false, 1000, 4000, eff.saturating_sub(low).min(256 * crate::MIB))
+        } else {
+            // Between 60% and 82%: proactively reclaim unviewed / host-only chunks (Tier 1) only.
+            (false, false, u64::MAX, u64::MAX, eff.saturating_sub(soft).min(128 * crate::MIB))
+        };
+
+        let mut evicted_chunks = 0u64;
+        let mut evicted_bytes = 0u64;
+        {
+            let mut st = crate::lockwait::lock(&self.state).unwrap();
+            let cands = self.collect_evict_candidates(&st, now, None, allow_t3, allow_t4, min_t2, min_t3);
+            for (tier, _, cid) in cands {
+                if !allow_t3 && tier > 1 {
+                    break;
+                }
+                if evicted_chunks >= 64 || evicted_bytes >= target_bytes {
+                    break;
+                }
+                if let Ok(Some((sz, _, _))) = self.evict_chunk_locked(&mut st, cid) {
+                    evicted_chunks += 1;
+                    evicted_bytes += sz;
+                }
+            }
+        }
+        if evicted_chunks > 0 {
+            self.send(true);
+            let n = EVICT_LOG_COUNT.fetch_add(evicted_chunks, Relaxed) + evicted_chunks;
+            if n <= 8 || n % 64 < evicted_chunks {
+                self.log(&format!(
+                    "umem: background evict {evicted_chunks} chunks ({} MiB, GTT {}/{} MiB)",
+                    evicted_bytes >> 20,
+                    g.heap_usage >> 20,
+                    g.heap_budget >> 20,
+                ));
+            }
+        }
+    }
+
+    /// Synchronous reclaim called when Vulkan refuses a host import with `OutOfMemory`.
+    /// First reaps already-idle graveyard entries, then evicts cold chunks and waits safely.
+    #[cfg(windows)]
+    pub(crate) fn reclaim_for_oom(&self, exclude: Option<u32>, want_bytes: u64) -> bool {
+        if !evict_enabled() {
+            return false;
+        }
+        let now = now_ms();
+        let (freed1, evicted_chunks, max_after, max_reader_after) = {
+            let mut st = crate::lockwait::lock(&self.state).unwrap();
+            let freed1 = self.reap(&mut st);
+            if freed1 >= want_bytes {
+                return true;
+            }
+            let target = (want_bytes * 8).max(32 * crate::MIB).min(128 * crate::MIB);
+            let cands = self.collect_evict_candidates(&st, now, exclude, true, true, 0, 250);
+            let (mut cnt, mut bytes, mut ma, mut mra) = (0u64, 0u64, 0u64, 0u64);
+            for (_, _, cid) in cands {
+                if cnt >= 64 || bytes >= target {
+                    break;
+                }
+                if let Ok(Some((sz, a, ra))) = self.evict_chunk_locked(&mut st, cid) {
+                    cnt += 1;
+                    bytes += sz;
+                    ma = ma.max(a);
+                    mra = mra.max(ra);
+                }
+            }
+            (freed1, cnt, ma, mra)
+        };
+        if evicted_chunks == 0 {
+            return freed1 > 0;
+        }
+        self.send(true);
+        let _waited = self.wait_for_reap_safe(max_after, max_reader_after, 100_000_000);
+        let freed2 = {
+            let mut st = crate::lockwait::lock(&self.state).unwrap();
+            self.reap(&mut st)
+        };
+        freed1 + freed2 > 0
+    }
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+    use crate::{Config, Kind, Memory, MIB};
+    use ash::vk;
+
+    #[test]
+    fn windows_evict_unviewed_pool_chunk_frees_vulkan_and_preserves_data() {
+        let m = Memory::new(Config::default()).expect("umem::Memory::new");
+        let pool = m.create_pool(Kind::GttCached, 16 * MIB, 4 * MIB).expect("create_pool");
+        let base = crate::reserve(None, 4 * MIB).expect("reserve placeholder");
+        m.pool_view(pool, 0, 4 * MIB, base).expect("lazy pool_view");
+
+        let p = base as *mut u64;
+        unsafe { p.write_volatile(0xDEAD_BEEF_CAFE_0001) };
+        assert_eq!(m.budget(Kind::GttCached).held, 4 * MIB);
+
+        let cid = chunk_from_backing(m.backing_of(base).unwrap().0).expect("chunk id");
+        m.unview(base, 4 * MIB).expect("unview");
+        assert!(m.wait_binds(5_000_000_000));
+
+        let (views, evicted) = {
+            let mut st = m.lock_state();
+            let v = st.chunks[&cid].title_views;
+            (v, m.evict_chunk_locked(&mut st, cid).unwrap().expect("evict"))
+        };
+        assert_eq!(views, 0);
+        let (sz, after, reader_after) = evicted;
+        assert_eq!(sz, 4 * MIB);
+        assert_eq!(m.budget(Kind::GttCached).held, 0);
+        assert_eq!(m.stats().chunks_evicted, 1);
+        m.send(true);
+        assert!(m.wait_for_reap_safe(after, reader_after, 5_000_000_000));
+        let (freed, in_cpu_only) = {
+            let mut st = m.lock_state();
+            let f = m.reap(&mut st);
+            (f, st.cpu_only.contains(&cid))
+        };
+        assert_eq!(freed, 4 * MIB);
+        assert!(in_cpu_only);
+        assert_eq!(m.buried(), 0);
+
+        // Map a new title view over the same pool chunk: data must still be there, and locate re-imports it.
+        m.pool_view(pool, 0, 4 * MIB, base).expect("re-view");
+        assert_eq!(unsafe { p.read_volatile() }, 0xDEAD_BEEF_CAFE_0001);
+        assert_eq!(m.budget(Kind::GttCached).held, 0, "cpu re-view after eviction avoids eager import");
+        assert!(m.locate(base).is_some(), "GPU locate re-imports chunk");
+        assert_eq!(m.budget(Kind::GttCached).held, 4 * MIB);
+        assert_eq!(m.stats().chunks_reimported, 1);
+
+        m.unview(base, 4 * MIB).expect("unview final");
+        m.destroy_pool(pool).expect("destroy_pool");
+    }
+
+    #[test]
+    fn windows_evict_lru_tiers_prefer_unviewed_then_copy_then_buf_and_skip_pinned() {
+        let m = Memory::new(Config::default()).expect("umem::Memory::new");
+        let pool = m.create_pool(Kind::GttCached, 16 * MIB, 4 * MIB).expect("create_pool");
+        let base = crate::reserve(None, 16 * MIB).expect("reserve 16 MiB");
+        m.pool_view(pool, 0, 16 * MIB, base).expect("lazy pool_view");
+
+        let addrs = [base, base + 4 * MIB as usize, base + 8 * MIB as usize, base + 12 * MIB as usize];
+        for &a in &addrs {
+            unsafe { (a as *mut u32).write_volatile(0x11) };
+        }
+        assert_eq!(m.budget(Kind::GttCached).held, 16 * MIB);
+
+        let c_unviewed = chunk_from_backing(m.backing_of(addrs[0]).unwrap().0).unwrap();
+        let c_copy = chunk_from_backing(m.backing_of(addrs[1]).unwrap().0).unwrap();
+        let c_buf = chunk_from_backing(m.backing_of(addrs[2]).unwrap().0).unwrap();
+        let c_pin = chunk_from_backing(m.backing_of(addrs[3]).unwrap().0).unwrap();
+
+        m.unview(addrs[0], 4 * MIB).expect("unview chunk 0");
+        assert!(m.locate_oneshot(addrs[1]).is_some());
+        assert!(m.locate(addrs[2]).is_some());
+        assert!(m.memory_of(addrs[3]).is_some());
+
+        let cands = {
+            let st = m.lock_state();
+            m.collect_evict_candidates(&st, now_ms() + 10_000, None, true, true, 0, 0)
+        };
+        let ids: Vec<(u8, u32)> = cands.into_iter().map(|(t, _, id)| (t, id)).collect();
+        assert_eq!(ids, vec![(1, c_unviewed), (2, c_copy), (3, c_buf)]);
+        assert!(!ids.iter().any(|&(_, id)| id == c_pin), "pinned chunk must be skipped");
+
+        m.unview(addrs[1], 12 * MIB).expect("unview rest");
+        m.destroy_pool(pool).expect("destroy_pool");
+    }
+
+    #[test]
+    fn windows_host_range_pool_view_stays_cpu_only_and_zero_wddm() {
+        let m = Memory::new(Config::default()).expect("umem::Memory::new");
+        let pool = m.create_pool(Kind::GttCached, 8 * MIB, 4 * MIB).expect("create_pool");
+        let host_win = crate::reserve(None, 4 * MIB).expect("reserve host_range");
+        m.host_range(host_win, 4 * MIB);
+
+        let binds_before = m.stats().binds_queued;
+        m.pool_view(pool, 0, 4 * MIB, host_win).expect("pool_view in host_range");
+        assert_eq!(m.budget(Kind::GttCached).held, 0, "host_range must not consume WDDM shared memory");
+        assert_eq!(m.stats().binds_queued, binds_before, "host_range must not queue sparse binds");
+        assert!(!m.is_mapped(host_win), "host_range is excluded from title lookup");
+
+        unsafe { ((host_win + 64) as *mut u64).write_volatile(0xCAFE_1234_5678_9ABC) };
+        let title_win = crate::reserve(None, 4 * MIB).expect("reserve title view");
+        m.pool_view(pool, 0, 4 * MIB, title_win).expect("title pool_view");
+        assert_eq!(m.budget(Kind::GttCached).held, 0, "title view over cpu_only stays CPU-only until GPU locate");
+        assert!(m.locate(title_win).is_some(), "GPU locate imports chunk");
+        assert_eq!(m.budget(Kind::GttCached).held, 4 * MIB);
+        assert_eq!(unsafe { ((title_win + 64) as *const u64).read_volatile() }, 0xCAFE_1234_5678_9ABC);
+
+        m.unview(title_win, 4 * MIB).expect("unview title");
+        m.unview(host_win, 4 * MIB).expect("unview host");
+        m.destroy_pool(pool).expect("destroy_pool");
+    }
+
+    #[test]
+    fn windows_evict_then_destroy_while_buried_keeps_backing_alive() {
+        let m = Memory::new(Config::default()).expect("umem::Memory::new");
+        let mut ti = vk::SemaphoreTypeCreateInfo::default()
+            .semaphore_type(vk::SemaphoreType::TIMELINE)
+            .initial_value(0);
+        let reader = unsafe {
+            m.device().create_semaphore(&vk::SemaphoreCreateInfo::default().push_next(&mut ti), None)
+        }
+        .expect("timeline sem");
+        m.set_reader_timeline(reader);
+        m.reader_reserve(5);
+
+        let pool = m.create_pool(Kind::GttCached, 8 * MIB, 4 * MIB).expect("create_pool");
+        let base = crate::reserve(None, 4 * MIB).expect("reserve placeholder");
+        m.pool_view(pool, 0, 4 * MIB, base).expect("lazy pool_view");
+        unsafe { (base as *mut u32).write_volatile(0x4242) };
+        let cid = chunk_from_backing(m.backing_of(base).unwrap().0).unwrap();
+
+        let (_sz, after, _reader_after) = {
+            let mut st = m.lock_state();
+            m.evict_chunk_locked(&mut st, cid).unwrap().expect("evict while reader reserved")
+        };
+        m.send(true);
+        assert!(m.wait_for_reap_safe(after, 0, 5_000_000_000), "sparse unbind batch must complete");
+        assert!(m.buried() >= 1, "buried GPU memory waits on reader timeline 5");
+
+        // Destroying the pool while its evicted GPU memory is still in the graveyard must attach
+        // `c.backing` to the Dead entry rather than closing it before `vkFreeMemory`.
+        m.unview(base, 4 * MIB).expect("unview");
+        m.destroy_pool(pool).expect("destroy_pool");
+        assert_eq!(m.buried(), 1, "Dead entry stays in graveyard with attached OS backing");
+
+        // Safe wait returns false without deadlocking while reader_reserved (5) > reader_submitted (0).
+        assert!(!m.wait_for_reap_safe(after, 5, 1_000_000));
+
+        // Complete the reader timeline and reap: frees Vulkan memory then closes OS backing.
+        unsafe {
+            m.device()
+                .signal_semaphore(&vk::SemaphoreSignalInfo::default().semaphore(reader).value(5))
+                .expect("signal reader");
+        }
+        let freed = {
+            let mut st = m.lock_state();
+            m.reap(&mut st)
+        };
+        assert_eq!(freed, 4 * MIB);
+        assert_eq!(m.buried(), 0);
+        m.set_reader_timeline(vk::Semaphore::null());
+        unsafe { m.device().destroy_semaphore(reader, None) };
+    }
+}

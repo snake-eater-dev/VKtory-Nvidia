@@ -399,6 +399,11 @@ mod imp {
             Backing { section: 0, host_ptr, size, reserved: false }
         }
 
+        /// Empty backing handle for pure `DEVICE_LOCAL` VRAM chunks (no host RAM mapping).
+        pub(crate) const fn none() -> Self {
+            Backing { section: 0, host_ptr: 0, size: 0, reserved: false }
+        }
+
         pub(crate) unsafe fn close(self) {
             if self.section != 0 {
                 let addr = MEMORY_MAPPED_VIEW_ADDRESS { Value: self.host_ptr as *mut c_void };

@@ -131,7 +131,7 @@ impl VulkanBackend {
 
     /// Whether the first page of title memory at `address` is mapped (umem holds it).
     fn source_mapped(&self, address: u64) -> bool {
-        self.tm.as_ref().is_none_or(|t| t.locate(address).is_some())
+        self.tm.as_ref().is_none_or(|t| t.m.is_mapped(address as usize))
     }
 
     /// At each present: a part of the copies filled from title memory is looked at; a copy whose first page has

@@ -92,8 +92,11 @@ impl Memory {
             return crate::os::is_committed_rw(addr);
         }
         match self.ensure_materialized_at(addr) {
-            Ok(true) => true,
+            Ok(true) => crate::os::is_committed_rw(addr),
             Ok(false) => false,
+            // The driver refused the import (GPU memory full): `materialize_chunk` committed the chunk's CPU
+            // views instead (`cpu_only_fallback`, which logs), so the title's access goes on.
+            Err(Error::OutOfMemory(_)) => crate::os::is_committed_rw(addr),
             Err(e) => {
                 self.log(&format!("umem: lazy materialize failed at {addr:#x}: {e}"));
                 false
@@ -127,16 +130,22 @@ impl Memory {
 
     /// Ensures every lazy `umem` mapping overlapping `[start, start + len)` is materialized.
     /// Returns `Ok(true)` if at least one lazy chunk was materialized (or was already mapped & RW).
+    /// A chunk the driver refused (GPU memory full) does not stop the walk: the others are still
+    /// materialized, then `Err(OutOfMemory)` reports it (its CPU views are committed: `cpu_only_fallback`).
     pub fn ensure_materialized_range(&self, start: usize, len: u64) -> Result<bool> {
         let end = (start as u64).saturating_add(len.max(1));
         let mut at = start as u64;
         let mut touched = false;
+        let mut refused = None;
         while at < end {
             match self.lookup.get_or_gap(at) {
                 Ok(d) => {
                     if d.memory == 0 {
-                        if self.ensure_materialized_at(at as usize)? {
-                            touched = true;
+                        match self.ensure_materialized_at(at as usize) {
+                            Ok(true) => touched = true,
+                            Ok(false) => {}
+                            Err(Error::OutOfMemory(k)) => refused = Some(k),
+                            Err(e) => return Err(e),
                         }
                     }
                     at = d.start.saturating_add(d.len).max(at + 1);
@@ -149,7 +158,10 @@ impl Memory {
                 }
             }
         }
-        Ok(touched)
+        match refused {
+            Some(k) => Err(Error::OutOfMemory(k)),
+            None => Ok(touched),
+        }
     }
 
     /// Materializes every lazy chunk in `ids` (for GPU-only or `host_range` pool views).
@@ -165,7 +177,7 @@ impl Memory {
     #[cfg(windows)]
     pub(crate) fn materialize_chunk(&self, chunk_id: u32) -> Result<bool> {
         let _send = self.send_after();
-        let (kind, backing, size) = loop {
+        let (kind, backing, size, skipped) = loop {
             let mut st = self.lock_state();
             let Some(c) = st.chunks.get(&chunk_id) else {
                 return Ok(false);
@@ -177,7 +189,14 @@ impl Memory {
                 st = self.idle.wait(st).unwrap();
                 continue;
             }
-            let info = (c.kind, c.backing, c.size);
+            // The driver refused an import a moment ago (GPU memory full): no import this time. A chunk
+            // refused before answers at once (the GPU lookups that ask again would each pay for a failing
+            // vkAllocateMemory); a new one is still committed for the CPU below (`cpu_only_fallback`).
+            let skipped = crate::evict::now_ms() < st.import_retry_at;
+            if skipped && st.cpu_only.contains(&chunk_id) {
+                return Err(Error::OutOfMemory(c.kind));
+            }
+            let info = (c.kind, c.backing, c.size, skipped);
             st.materializing.insert(chunk_id);
             *st.busy_chunks.entry(chunk_id).or_insert(0) += 1;
             break info;
@@ -194,30 +213,52 @@ impl Memory {
             self.idle.notify_all();
         };
 
-        let imported = unsafe {
-            match backing.commit_host() {
-                Ok(()) => match self.import_host_backing(kind, backing) {
-                    Ok(raw) => Ok((raw, kind)),
-                    Err(Error::OutOfMemory(_)) if kind == Kind::Vram && self.has_kind(Kind::GttWriteCombined) => {
-                        self.import_host_backing(Kind::GttWriteCombined, backing)
-                            .map(|raw| (raw, Kind::GttWriteCombined))
-                    }
-                    Err(e) => Err(e),
-                },
+        let committed = unsafe { backing.commit_host() };
+        let host_ok = committed.is_ok();
+        let try_import = |kind: Kind| unsafe {
+            match self.import_host_backing(kind, backing) {
+                Ok(raw) => Ok((raw, kind)),
+                Err(Error::OutOfMemory(_)) if kind == Kind::Vram && self.has_kind(Kind::GttWriteCombined) => {
+                    self.import_host_backing(Kind::GttWriteCombined, backing)
+                        .map(|raw| (raw, Kind::GttWriteCombined))
+                }
                 Err(e) => Err(e),
             }
+        };
+        let imported = match committed {
+            Err(e) => Err(e),
+            Ok(()) if skipped => Err(Error::OutOfMemory(kind)),
+            Ok(()) => match try_import(kind) {
+                Err(Error::OutOfMemory(_)) if self.reclaim_for_oom(Some(chunk_id), size) => try_import(kind),
+                other => other,
+            },
         };
 
         let (raw, got_kind) = match imported {
             Ok(v) => v,
             Err(e) => {
                 let mut st = self.lock_state();
+                if host_ok && matches!(e, Error::OutOfMemory(_)) {
+                    if !skipped {
+                        st.import_retry_at = crate::evict::now_ms() + IMPORT_BACKOFF_MS;
+                    }
+                    self.cpu_only_fallback(&mut st, chunk_id);
+                }
                 finish_claim(&mut st);
                 return Err(e);
             }
         };
 
         let mut st = self.lock_state();
+        let was_cpu_only = st.cpu_only.remove(&chunk_id);
+        if was_cpu_only {
+            st.stats.chunks_reimported += 1;
+            let n = CPU_ONLY_RECOVERED.fetch_add(1, Relaxed) + 1;
+            if n <= 8 || n % 64 == 0 {
+                self.log(&format!("umem: chunk {chunk_id} kept CPU-only before is in GPU memory now ({n} so far)"));
+            }
+        }
+        self.touch.record(chunk_id, 0);
         let old_kind = {
             let c = st.chunks.get_mut(&chunk_id).expect("chunk held by busy_chunks");
             let old = c.kind;
@@ -254,15 +295,14 @@ impl Memory {
 
         let mut view_err = Ok(());
         for (ms, len, chunk_off, cpu, recs) in mappings {
-            if cpu {
+            if cpu && !was_cpu_only {
                 if let Err(e) = unsafe { crate::os::commit_view(ms, len) } {
                     view_err = Err(e);
                 }
             }
             if !st.in_host(ms, len) {
-                for (r, rs, _) in recs {
-                    let off = chunk_off + (rs - ms as u64);
-                    self.lookup.set_backing(r, raw.device_address + off, vk::Handle::as_raw(raw.memory));
+                for (r, _, _) in recs {
+                    self.lookup.set_memory(r, vk::Handle::as_raw(raw.memory));
                 }
                 if let Err(e) = self.queue_bind(&mut st, ms, len, raw.memory, chunk_off) {
                     view_err = Err(e);
@@ -277,7 +317,96 @@ impl Memory {
     pub(crate) fn materialize_chunk(&self, _chunk_id: u32) -> Result<bool> {
         Ok(true)
     }
+
+    /// Commits Win32 backing and existing CPU views for `ids` without importing into Vulkan
+    /// (used for `host_range` pool views that no GPU shader reads directly).
+    #[cfg(windows)]
+    pub(crate) fn ensure_cpu_only_chunks(&self, ids: &[u32]) -> Result<()> {
+        for &chunk_id in ids {
+            self.ensure_cpu_only_chunk(chunk_id)?;
+        }
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    fn ensure_cpu_only_chunk(&self, chunk_id: u32) -> Result<()> {
+        let backing = loop {
+            let mut st = self.lock_state();
+            let Some(c) = st.chunks.get(&chunk_id) else {
+                return Ok(());
+            };
+            let backing = c.backing;
+            if c.memory != vk::DeviceMemory::null() || st.cpu_only.contains(&chunk_id) {
+                return Ok(());
+            }
+            if st.materializing.contains(&chunk_id) || st.busy_chunks.contains_key(&chunk_id) {
+                let _st = self.idle.wait(st).unwrap();
+                continue;
+            }
+            st.materializing.insert(chunk_id);
+            *st.busy_chunks.entry(chunk_id).or_insert(0) += 1;
+            break backing;
+        };
+        let committed = unsafe { backing.commit_host() };
+        let mut st = self.lock_state();
+        if committed.is_ok() && st.chunks.get(&chunk_id).is_some_and(|c| c.memory == vk::DeviceMemory::null()) {
+            st.cpu_only.insert(chunk_id);
+            let views: Vec<(usize, u64)> = st
+                .maps
+                .iter()
+                .filter(|(_, m)| m.chunk == chunk_id && m.cpu)
+                .map(|(&ms, m)| (ms, m.len))
+                .collect();
+            for (ms, len) in views {
+                let _ = unsafe { crate::os::commit_view(ms, len) };
+            }
+        }
+        st.materializing.remove(&chunk_id);
+        if let Some(n) = st.busy_chunks.get_mut(&chunk_id) {
+            *n -= 1;
+            if *n == 0 {
+                st.busy_chunks.remove(&chunk_id);
+            }
+        }
+        self.idle.notify_all();
+        committed
+    }
+
+    /// The driver refused to import lazy chunk `chunk_id` (WDDM's shared GPU memory is full): commits its
+    /// CPU views anyway, so the title's CPU reads and writes go on instead of faulting with nothing to take
+    /// the fault, and books it in `State::cpu_only`. The GPU sees no memory there (nothing is bound: it
+    /// reads zeros) until a later import succeeds: the GPU lookups (`locate`, `memory_of`, `backing_of`)
+    /// try again, at most once per `IMPORT_BACKOFF_MS` while the driver keeps refusing. The section's
+    /// pages stay the same, so what the title wrote meanwhile is there once imported. Views mapped after
+    /// this are committed by `map_pieces`.
+    #[cfg(windows)]
+    fn cpu_only_fallback(&self, st: &mut State, chunk_id: u32) {
+        if !st.cpu_only.insert(chunk_id) {
+            return;
+        }
+        let views: Vec<(usize, u64)> =
+            st.maps.iter().filter(|(_, m)| m.chunk == chunk_id && m.cpu).map(|(&ms, m)| (ms, m.len)).collect();
+        let failed = views.iter().filter(|&&(ms, len)| unsafe { crate::os::commit_view(ms, len) }.is_err()).count();
+        let n = CPU_ONLY_FALLBACKS.fetch_add(1, Relaxed) + 1;
+        if n <= 8 || n % 64 == 0 || failed > 0 {
+            let held_mb: u64 = self.held.iter().map(|h| h.load(Relaxed)).sum::<u64>() >> 20;
+            self.log(&format!(
+                "umem: GPU memory full ({held_mb} MiB held): chunk {chunk_id} kept CPU-only, the GPU reads zeros there until an import succeeds ({n} chunks so far, {} back in GPU memory; views that failed to commit {failed})",
+                CPU_ONLY_RECOVERED.load(Relaxed)
+            ));
+        }
+    }
 }
+
+/// After the driver refuses an import for lack of memory, no lazy import is tried for this long
+/// (`State::import_retry_at`; chunks touched meanwhile are kept CPU-only, `Memory::cpu_only_fallback`).
+#[cfg(windows)]
+const IMPORT_BACKOFF_MS: u64 = 250;
+/// Chunks kept CPU-only so far, and of them the ones imported later (for the log lines only).
+#[cfg(windows)]
+static CPU_ONLY_FALLBACKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[cfg(windows)]
+static CPU_ONLY_RECOVERED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 #[cfg(test)]
 mod tests {
@@ -527,5 +656,49 @@ mod tests {
             VirtualFree(base as *mut std::ffi::c_void, len as usize, MEM_RELEASE | MEM_COALESCE_PLACEHOLDERS);
             assert_ne!(VirtualFree(base as *mut std::ffi::c_void, 0, MEM_RELEASE), 0, "coalesced 2 MiB placeholder released");
         }
+    }
+
+    /// GPU memory full (run 20261202-071309: WDDM refused the import, the title's write faulted with
+    /// nothing to take it): the chunk is kept CPU-only, then imported once the driver takes it again.
+    #[cfg(windows)]
+    #[test]
+    fn windows_refused_import_keeps_the_chunk_cpu_only_and_imports_it_later() {
+        use crate::{Config, Kind, Memory, MIB};
+
+        let m = Memory::new(Config::default()).expect("umem::Memory::new");
+        let view = 16 * MIB;
+        let pool = m.create_pool(Kind::GttCached, view, 4 * MIB).expect("create_pool");
+        let base = crate::reserve(None, view).expect("reserve placeholder");
+        m.pool_view(pool, 0, view, base).expect("lazy pool_view");
+
+        // As if the driver had just refused an import.
+        m.lock_state().import_retry_at = crate::evict::now_ms() + 60_000;
+        let p = (base + (4 * MIB) as usize) as *mut u32;
+        unsafe {
+            p.write_volatile(0x1234_5678);
+            assert_eq!(p.read_volatile(), 0x1234_5678, "the CPU write goes on");
+        }
+        assert_eq!(m.budget(Kind::GttCached).held, 0, "no import while the driver refuses");
+        assert_eq!(m.lock_state().cpu_only.len(), 1, "the touched chunk is kept CPU-only");
+        assert!(m.locate(p as usize).is_none(), "no GPU memory behind a CPU-only chunk");
+        let mut b = [0u8; 4];
+        m.read_backing(p as usize, &mut b).expect("read_backing CPU-only");
+        assert_eq!(u32::from_ne_bytes(b), 0x1234_5678, "read_backing reads the CPU-only pages, not zeros");
+        // Another view of the same chunk mapped meanwhile is committed for the CPU at once.
+        let other = crate::reserve(None, 4 * MIB).expect("reserve second placeholder");
+        m.pool_view(pool, 4 * MIB, 4 * MIB, other).expect("second view of the CPU-only chunk");
+        assert!(crate::os::is_committed_rw(other), "a new view of a CPU-only chunk is committed");
+
+        // The driver takes imports again: the next GPU lookup imports the chunk with what was written.
+        m.lock_state().import_retry_at = 0;
+        assert!(m.locate(p as usize).is_some(), "imported on the next GPU lookup");
+        assert_eq!(m.budget(Kind::GttCached).held, 4 * MIB);
+        assert!(m.lock_state().cpu_only.is_empty());
+        unsafe { assert_eq!(p.read_volatile(), 0x1234_5678) };
+
+        m.unview(other, 4 * MIB).expect("unview second");
+        m.unview(base, view).expect("unview");
+        m.destroy_pool(pool).expect("destroy_pool");
+        assert_eq!(m.budget(Kind::GttCached).held, 0);
     }
 }

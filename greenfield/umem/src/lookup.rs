@@ -224,6 +224,12 @@ impl Lookup {
         r.memory.store(memory, Release);
     }
 
+    /// Updates only the Vulkan `memory` handle of record `i` (`Release` paired with `Acquire`
+    /// in `get_or_gap`), preserving its stable chunk backing identity across materialize/evict cycles.
+    pub fn set_memory(&self, i: u32, memory: u64) {
+        self.rec(i).memory.store(memory, Release);
+    }
+
     /// Remove a mapping entered with `insert` (same range as given there).
     pub fn remove(&self, i: u32, start: u64, len: u64) {
         let mut w = crate::lockwait::lock(&self.writer).unwrap();

@@ -131,9 +131,13 @@ pub(crate) struct Dead {
     pub(crate) after: u64,
     /// The reader timeline value to pass before the memory goes (`reader_reserved` at `bury`).
     pub(crate) reader_after: u64,
-    pub(crate) backing: crate::os::Backing,
+    /// `None` when a chunk was only evicted (`bury_gpu_only`) and its backing still lives on the chunk.
+    pub(crate) backing: Option<crate::os::Backing>,
     pub(crate) buffer: vk::Buffer,
     pub(crate) memory: vk::DeviceMemory,
+    pub(crate) size: u64,
+    pub(crate) chunk_id: Option<u32>,
+    pub(crate) device_local: bool,
 }
 
 /// Sends the flushes a mapping operation prepared when it returns (`Memory::send_after`).
@@ -228,6 +232,15 @@ impl Order {
         self.queued.store(n, Ordering::Release);
         self.dirty.store(false, Ordering::Release);
     }
+
+    pub(crate) fn snapshot_waits(&self) -> (u64, u64, u64, vk::Semaphore) {
+        (
+            self.queued.load(Ordering::Acquire),
+            self.reader.load(Ordering::Acquire),
+            self.reader_submitted.load(Ordering::Acquire),
+            self.tl,
+        )
+    }
 }
 
 /// `UMEM_LAZY_UNBIND=1` (kept user option, default off; `UMEM_STRICT=1` forces it off; read once).
@@ -290,7 +303,7 @@ fn drop_stale(st: &mut State, s: usize, e: usize) {
 
 
 impl Memory {
-    fn order(&self) -> &Order { &self.order }
+    pub(crate) fn order(&self) -> &Order { &self.order }
 
     /// Starts umem's bind sender thread (`umem-binds`, once). Why: in the boat cutscenes'
     /// stream-in the binds the title queues between two submissions were sent by the next submission's
@@ -313,6 +326,12 @@ impl Memory {
             {
                 let Some(m) = weak.upgrade() else { return };
                 let o = m.order();
+                if m.buried_bytes.load(Ordering::Relaxed) > 0 || m.vram.buried_bytes.load(Ordering::Relaxed) > 0 {
+                    let mut st = crate::lockwait::lock(&m.state).unwrap();
+                    m.reap(&mut st);
+                }
+                #[cfg(windows)]
+                m.maybe_reclaim_background();
                 if lazy_unbind_on() {
                     let mut st = crate::lockwait::lock(&m.state).unwrap();
                     m.expire_stale(&mut st);
@@ -564,36 +583,92 @@ impl Memory {
 
     /// Frees a chunk's Vulkan objects once the GPU is past everything queued so far (its unbinds,
     /// and the reader's work submitted before them).
-    pub(crate) unsafe fn bury(&self, st: &mut State, backing: crate::os::Backing, buffer: vk::Buffer, memory: vk::DeviceMemory) {
+    pub(crate) unsafe fn bury(&self, st: &mut State, backing: crate::os::Backing, buffer: vk::Buffer, memory: vk::DeviceMemory, size: u64) {
         // The flush that carries the unbinds queued so far (sent by the next `send`).
         self.prepare(st, true);
         let o = self.order();
         let after = o.taken.load(Ordering::Acquire);
         let reader_after = o.reader_reserved.load(Ordering::Acquire);
-        st.graveyard.push(Dead { after, reader_after, backing, buffer, memory });
+        st.graveyard.push(Dead { after, reader_after, backing: Some(backing), buffer, memory, size, chunk_id: None, device_local: false });
+        self.buried_bytes.fetch_add(size, Ordering::Relaxed);
     }
 
-    /// Frees the buried chunks whose flush ran and whose reader work is done (`reader_reserve`).
-    pub(crate) fn reap(&self, st: &mut State) {
+    /// Frees an evicted or demoted chunk's Vulkan buffer and device memory once its sparse unbind
+    /// and earlier reader work complete, while leaving any host backing alive (`chunk_id`).
+    pub(crate) unsafe fn bury_gpu_only(&self, st: &mut State, chunk_id: Option<u32>, buffer: vk::Buffer, memory: vk::DeviceMemory, size: u64, device_local: bool) -> (u64, u64) {
+        self.prepare(st, true);
         let o = self.order();
-        if st.graveyard.is_empty() { return; }
+        let after = o.taken.load(Ordering::Acquire);
+        let reader_after = o.reader_reserved.load(Ordering::Acquire);
+        st.graveyard.push(Dead { after, reader_after, backing: None, buffer, memory, size, chunk_id, device_local });
+        if device_local {
+            self.vram.buried_bytes.fetch_add(size, Ordering::Relaxed);
+        } else {
+            self.buried_bytes.fetch_add(size, Ordering::Relaxed);
+        }
+        (after, reader_after)
+    }
+
+    /// Waits up to `timeout_ns` for sparse batch `after` and reader serial `reader_after` to complete,
+    /// returning `false` immediately if `reader_after` has not yet been submitted by the renderer
+    /// (prevents deadlocks if a mid-frame recording thread triggers eviction).
+    pub(crate) fn wait_for_reap_safe(&self, after: u64, reader_after: u64, timeout_ns: u64) -> bool {
+        let o = self.order();
+        let reader = o.reader.load(Ordering::Acquire);
+        if reader != 0 && reader_after > 0 && reader_after > o.reader_submitted.load(Ordering::Acquire) {
+            return false;
+        }
+        let mut sems = Vec::with_capacity(2);
+        let mut vals = Vec::with_capacity(2);
+        if after > 0 {
+            sems.push(o.tl);
+            vals.push(after);
+        }
+        if reader != 0 && reader_after > 0 {
+            sems.push(<vk::Semaphore as vk::Handle>::from_raw(reader));
+            vals.push(reader_after);
+        }
+        if sems.is_empty() {
+            return true;
+        }
+        unsafe {
+            self.device.wait_semaphores(
+                &vk::SemaphoreWaitInfo::default().semaphores(&sems).values(&vals),
+                timeout_ns,
+            ).is_ok()
+        }
+    }
+
+    /// Frees the buried chunks whose flush ran and whose reader work is done (`reader_reserve`),
+    /// returning total bytes freed.
+    pub(crate) fn reap(&self, st: &mut State) -> u64 {
+        let o = self.order();
+        if st.graveyard.is_empty() { return 0; }
         let done = unsafe { self.device.get_semaphore_counter_value(o.tl) }.unwrap_or(0);
         // No reader registered: nothing records against umem's memory (tests, teardown).
         let reader = o.reader.load(Ordering::Acquire);
         let read = if reader == 0 { u64::MAX } else {
             unsafe { self.device.get_semaphore_counter_value(<vk::Semaphore as vk::Handle>::from_raw(reader)) }.unwrap_or(0)
         };
+        let mut freed = 0u64;
         st.graveyard.retain(|d| {
             if d.after > done || d.reader_after > read { return true; }
             unsafe {
                 // Free Vulkan memory BEFORE closing the OS backing (required by VK_EXT_external_memory_host).
                 if d.buffer != vk::Buffer::null() { self.device.destroy_buffer(d.buffer, None); }
                 if d.memory != vk::DeviceMemory::null() { self.device.free_memory(d.memory, None); }
-                d.backing.close();
+                if let Some(b) = d.backing { b.close(); }
             }
+            if d.device_local {
+                self.vram.buried_bytes.fetch_sub(d.size, Ordering::Relaxed);
+            } else {
+                self.buried_bytes.fetch_sub(d.size, Ordering::Relaxed);
+            }
+            freed += d.size;
             bindlog::line(format_args!("chunk freed mem={:#x}", vk::Handle::as_raw(d.memory)));
             false
         });
+        freed
     }
 
     /// Chunks whose memory is kept for the GPU (`bury`), not freed yet (tests, diagnostics).
@@ -604,8 +679,10 @@ impl Memory {
         for d in st.graveyard.drain(..) {
             if d.buffer != vk::Buffer::null() { self.device.destroy_buffer(d.buffer, None); }
             if d.memory != vk::DeviceMemory::null() { self.device.free_memory(d.memory, None); }
-            d.backing.close();
+            if let Some(b) = d.backing { b.close(); }
         }
+        self.buried_bytes.store(0, Ordering::Relaxed);
+        self.vram.buried_bytes.store(0, Ordering::Relaxed);
     }
 }
 
@@ -710,9 +787,12 @@ mod tests {
         let dead = |reader_after| Dead {
             after: 1,
             reader_after,
-            backing,
+            backing: Some(backing),
             buffer: vk::Buffer::null(),
             memory: vk::DeviceMemory::null(),
+            size: 0,
+            chunk_id: None,
+            device_local: false,
         };
         let mut graveyard = vec![dead(9), dead(10), dead(10), dead(12)];
         defer_graveyard(&mut graveyard, 10, 11);

@@ -160,6 +160,11 @@ impl TitleMemory {
         self.m.locate(addr as usize)
     }
 
+    /// [`Self::locate`] for a one-shot copy source (upload) rather than a persistent buffer view.
+    pub fn locate_oneshot(&self, addr: u64) -> Option<umem::GpuLocation> {
+        self.m.locate_oneshot(addr as usize)
+    }
+
     /// `locate` for a range of `len` bytes: `remaining` reaches as far as the range stays one GPU range
     /// (`Memory::span_of`: the sparse window, or the mappings that follow in the same buffer object). Pool views are
     /// mapped 64 KiB at a time, so `locate`'s mapping ends long before the bytes behind it stop being the title's next bytes; a buffer view bound with that length
@@ -168,6 +173,12 @@ impl TitleMemory {
         // Every caller sets up a read (or write) of these bytes for the work being recorded (map-order counter).
         crate::maporder::check(addr, len);
         self.m.locate_span(addr as usize, len)
+    }
+
+    /// [`Self::locate_span`] for a one-shot copy source (upload) rather than a persistent buffer view.
+    pub fn locate_span_oneshot(&self, addr: u64, len: u64) -> Option<umem::GpuLocation> {
+        crate::maporder::check(addr, len);
+        self.m.locate_span_oneshot(addr as usize, len)
     }
 
     pub fn device_address(&self, addr: u64) -> Option<u64> {
