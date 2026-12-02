@@ -432,6 +432,7 @@ pub fn run(
         inner: &resolver,
         dlls: &dlls,
     };
+    let with_dlls = victory_hle::modules::bink::SkipMovies { inner: &with_dlls };
     let show = |name: &str, report: BindReport| {
         println!(
             "bound          {name}: {} hle, {} host, {} title, {} missing",
@@ -449,6 +450,13 @@ pub fn run(
     }
     let exe_name = exe.file_name().unwrap_or_default().to_string_lossy();
     show(&exe_name, image.bind_imports(&with_dlls, policy)?);
+    if execute && keyboard_selected() {
+        show_keys_in_prompts(&image, known_build);
+    } else if execute {
+        println!(
+            "prompts        gamepad pictures: CONTROLS is not KEYBOARD and MOUSE AND KEYBOARD is off"
+        );
+    }
     if execute {
         let size = image.info().size_of_image as usize;
         // SAFETY: the image stays mapped, and nothing of it has run yet.
@@ -498,6 +506,8 @@ pub fn run(
     victory_loader::report_crashes();
     victory_loader::log_crashes_to(temp.with_file_name("crashes.log"));
     victory_hle::runtime::use_console_timers();
+    // SAFETY: the title image is mapped and bound, and no title thread runs yet.
+    unsafe { victory_hle::mousehook::install(image.base()) };
     #[cfg(windows)]
     settings_dump(image.base(), image.info().size_of_image as usize);
     #[cfg(feature = "diagnostics")]
@@ -521,6 +531,63 @@ pub fn run(
         .map_err(|_| anyhow::anyhow!("title main thread panicked"))??;
     println!("title exited with {code}");
     Ok(())
+}
+
+/// Whether the settings ask for keyboard prompts: CONTROLS is KEYBOARD
+/// (`VICTORY_CONTROLS=keyboard`) or MOUSE AND KEYBOARD is on (`VICTORY_MNK=1`).
+#[cfg(any(windows, test))]
+fn keyboard_selected() -> bool {
+    keyboard_selected_by(
+        std::env::var("VICTORY_CONTROLS").ok().as_deref(),
+        std::env::var("VICTORY_MNK").ok().as_deref(),
+    )
+}
+
+#[cfg(any(windows, test))]
+fn keyboard_selected_by(controls: Option<&str>, mnk: Option<&str>) -> bool {
+    controls.is_some_and(|c| c.eq_ignore_ascii_case("keyboard")) || mnk == Some("1")
+}
+
+#[cfg(test)]
+mod prompt_choice_tests {
+    use super::keyboard_selected_by;
+
+    #[test]
+    fn keys_only_when_keyboard_is_selected() {
+        assert!(keyboard_selected_by(Some("keyboard"), None));
+        assert!(keyboard_selected_by(None, Some("1")));
+        assert!(keyboard_selected_by(Some("gamepad"), Some("1")));
+        assert!(!keyboard_selected_by(None, None));
+        assert!(!keyboard_selected_by(Some("gamepad"), None));
+        assert!(!keyboard_selected_by(Some("dualsense"), Some("0")));
+    }
+}
+
+#[cfg(windows)]
+fn show_keys_in_prompts(
+    image: &victory_loader::LoadedImage,
+    build: Option<&victory_game::KnownBuild>,
+) {
+    let Some(build) = build else {
+        println!("prompts        gamepad pictures: keyboard prompts require a known build");
+        return;
+    };
+    if !victory_hle::modules::gameinput::key_prompts() {
+        println!("prompts        gamepad pictures: controller mode");
+        return;
+    }
+    if let Some(keys) = victory_hle::modules::gameinput::prompt_keys() {
+        let _ = victory_game::prompts::use_bound_keys(keys);
+    } else if !victory_hle::modules::gameinput::uses_stock_key_prompts() {
+        println!("prompts        gamepad pictures: controller mode or legacy keyboard profile");
+        return;
+    }
+    // SAFETY: the original executable's hash matched this build. The mapped
+    // image is bound and no title thread is running yet.
+    match unsafe { victory_game::prompts::hook::install(image, build.key_prompts) } {
+        Ok(()) => println!("prompts        keyboard keys: hook placed"),
+        Err(refused) => println!("prompts        gamepad pictures: {refused}"),
+    }
 }
 
 /// The debugging aids (README): scheduled stack dumps, watched values and
@@ -920,6 +987,7 @@ impl LateDlls {
                     inner: &old,
                     dlls: &new,
                 };
+                let resolver = victory_hle::modules::bink::SkipMovies { inner: &resolver };
                 for (name, dll) in &new {
                     println!(
                         "title dll      {name} at {:#x} (loaded by the title)",

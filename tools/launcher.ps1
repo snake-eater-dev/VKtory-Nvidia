@@ -200,6 +200,15 @@ function Get-DefaultSettings {
         FrameIntervalMs    = ""
         FrameIntervalDraws = ""
         ShaderOverlay      = $true
+        Controls           = ""
+        MenuPad            = ""
+        SkipBink           = ""
+        Mnk                = $false
+        NativeMouse        = $true
+        MenuMouse          = $true
+        VehicleAutoCenter  = $false
+        Dualsense          = $false
+        FullscreenBars     = $true
         Gamertag           = ""
         DspGain            = ""
         HostGpu            = "nvidia"
@@ -307,6 +316,21 @@ function Apply-LocalConfToSettings([System.Collections.IDictionary]$s, [string]$
     if ($envMap.ContainsKey("VICTORY_FRAME_INTERVAL_MS"))    { $s.FrameIntervalMs = $envMap["VICTORY_FRAME_INTERVAL_MS"]; $known["VICTORY_FRAME_INTERVAL_MS"] = $true }
     if ($envMap.ContainsKey("VICTORY_FRAME_INTERVAL_DRAWS")) { $s.FrameIntervalDraws = $envMap["VICTORY_FRAME_INTERVAL_DRAWS"]; $known["VICTORY_FRAME_INTERVAL_DRAWS"] = $true }
     if ($envMap.ContainsKey("VKB_SHADER_OVERLAY"))           { $s.ShaderOverlay = ($envMap["VKB_SHADER_OVERLAY"] -ne "0"); $known["VKB_SHADER_OVERLAY"] = $true }
+    if ($envMap.ContainsKey("VICTORY_CONTROLS") -and $envMap["VICTORY_CONTROLS"] -in @("keyboard", "gamepad", "dualsense")) {
+        $s.Controls = $envMap["VICTORY_CONTROLS"]; $known["VICTORY_CONTROLS"] = $true
+    } elseif ($envMap.ContainsKey("VICTORY_CONTROLS")) { $known["VICTORY_CONTROLS"] = $true }
+    if ($envMap.ContainsKey("VICTORY_MENU_PAD") -and $envMap["VICTORY_MENU_PAD"] -in @("1", "menu")) {
+        $s.MenuPad = $envMap["VICTORY_MENU_PAD"]; $known["VICTORY_MENU_PAD"] = $true
+    } elseif ($envMap.ContainsKey("VICTORY_MENU_PAD")) { $known["VICTORY_MENU_PAD"] = $true }
+    if ($envMap.ContainsKey("VICTORY_SKIP_BINK") -and $envMap["VICTORY_SKIP_BINK"] -in @("1", "all")) {
+        $s.SkipBink = $envMap["VICTORY_SKIP_BINK"]; $known["VICTORY_SKIP_BINK"] = $true
+    } elseif ($envMap.ContainsKey("VICTORY_SKIP_BINK")) { $known["VICTORY_SKIP_BINK"] = $true }
+    if ($envMap.ContainsKey("VICTORY_MNK"))                  { $s.Mnk = ($envMap["VICTORY_MNK"] -eq "1"); $known["VICTORY_MNK"] = $true }
+    if ($envMap.ContainsKey("VICTORY_NATIVE_MOUSE"))         { $s.NativeMouse = ($envMap["VICTORY_NATIVE_MOUSE"] -ne "0"); $known["VICTORY_NATIVE_MOUSE"] = $true }
+    if ($envMap.ContainsKey("VICTORY_MENU_MOUSE"))           { $s.MenuMouse = ($envMap["VICTORY_MENU_MOUSE"] -ne "0"); $known["VICTORY_MENU_MOUSE"] = $true }
+    if ($envMap.ContainsKey("VICTORY_VEHICLE_AUTO_CENTER"))  { $s.VehicleAutoCenter = ($envMap["VICTORY_VEHICLE_AUTO_CENTER"] -eq "1"); $known["VICTORY_VEHICLE_AUTO_CENTER"] = $true }
+    if ($envMap.ContainsKey("VICTORY_DUALSENSE"))            { $s.Dualsense = ($envMap["VICTORY_DUALSENSE"] -eq "1"); $known["VICTORY_DUALSENSE"] = $true }
+    if ($envMap.ContainsKey("VICTORY_FULLSCREEN_BARS"))      { $s.FullscreenBars = ($envMap["VICTORY_FULLSCREEN_BARS"] -ne "0"); $known["VICTORY_FULLSCREEN_BARS"] = $true }
     if ($envMap.ContainsKey("VICTORY_GAMERTAG"))             { $s.Gamertag = $envMap["VICTORY_GAMERTAG"]; $known["VICTORY_GAMERTAG"] = $true }
     if ($envMap.ContainsKey("VICTORY_DSP_GAIN"))             { $s.DspGain = $envMap["VICTORY_DSP_GAIN"]; $known["VICTORY_DSP_GAIN"] = $true }
     if ($envMap.ContainsKey("VICTORY_HOST_GPU") -and $envMap["VICTORY_HOST_GPU"] -in @("nvidia", "amd")) {
@@ -505,7 +529,10 @@ function Build-LaunchSpec([System.Collections.IDictionary]$s) {
         "VKTORY_CONSOLE", "VICTORY_RENDER_1080P", "VICTORY_NATIVE_1440P",
         "VICTORY_NATIVE_SIZE", "VICTORY_NATIVE_WIDE",
         "VICTORY_DISPLAY_MODE", "VICTORY_DISPLAY", "VICTORY_FRAME_INTERVAL_MS", "VICTORY_FRAME_INTERVAL_DRAWS",
-        "VKB_SHADER_OVERLAY", "VICTORY_GAMERTAG", "VICTORY_DSP_GAIN",
+        "VKB_SHADER_OVERLAY", "VICTORY_CONTROLS", "VICTORY_MENU_PAD", "VICTORY_SKIP_BINK",
+        "VICTORY_MNK", "VICTORY_NATIVE_MOUSE", "VICTORY_MENU_MOUSE",
+        "VICTORY_VEHICLE_AUTO_CENTER", "VICTORY_DUALSENSE", "VICTORY_FULLSCREEN_BARS",
+        "VICTORY_GAMERTAG", "VICTORY_DSP_GAIN",
         "VICTORY_HOST_GPU", "VICTORY_ADAPTER",
         "UMEM_LAZY_COMMIT_MB", "VKB_GTT_BUDGET_GB", "VICTORY_VRAM_BUDGET_MB", "VICTORY_KEEP_RAM_GB",
         "UMEM_LAZY_UNBIND", "UMEM_LAZY_UNBIND_MS",
@@ -551,6 +578,15 @@ function Build-LaunchSpec([System.Collections.IDictionary]$s) {
     if (-not [bool]$s.ShaderOverlay) {
         $envSet["VKB_SHADER_OVERLAY"] = "0"
     }
+    & $setIfNonEmpty "VICTORY_CONTROLS"  $s.Controls
+    & $setIfNonEmpty "VICTORY_MENU_PAD"  $s.MenuPad
+    & $setIfNonEmpty "VICTORY_SKIP_BINK" $s.SkipBink
+    if ([bool]$s.Mnk)                        { $envSet["VICTORY_MNK"] = "1" }
+    if (-not [bool]$s.NativeMouse)           { $envSet["VICTORY_NATIVE_MOUSE"] = "0" }
+    if (-not [bool]$s.MenuMouse)             { $envSet["VICTORY_MENU_MOUSE"] = "0" }
+    if ([bool]$s.VehicleAutoCenter)          { $envSet["VICTORY_VEHICLE_AUTO_CENTER"] = "1" }
+    if ([bool]$s.Dualsense)                  { $envSet["VICTORY_DUALSENSE"] = "1" }
+    if (-not [bool]$s.FullscreenBars)        { $envSet["VICTORY_FULLSCREEN_BARS"] = "0" }
     & $setIfNonEmpty "VICTORY_GAMERTAG"             $s.Gamertag
     & $setIfNonEmpty "VICTORY_DSP_GAIN"             $s.DspGain
 
@@ -681,6 +717,15 @@ function Format-LocalConfScript([System.Collections.IDictionary]$s) {
     & $addVar "VICTORY_FRAME_INTERVAL_MS"    $s.FrameIntervalMs
     & $addVar "VICTORY_FRAME_INTERVAL_DRAWS" $s.FrameIntervalDraws
     if (-not [bool]$s.ShaderOverlay)         { & $addVar "VKB_SHADER_OVERLAY" "0" }
+    & $addVar "VICTORY_CONTROLS"             $s.Controls
+    & $addVar "VICTORY_MENU_PAD"             $s.MenuPad
+    & $addVar "VICTORY_SKIP_BINK"            $s.SkipBink
+    if ([bool]$s.Mnk)                        { & $addVar "VICTORY_MNK" "1" }
+    if (-not [bool]$s.NativeMouse)           { & $addVar "VICTORY_NATIVE_MOUSE" "0" }
+    if (-not [bool]$s.MenuMouse)             { & $addVar "VICTORY_MENU_MOUSE" "0" }
+    if ([bool]$s.VehicleAutoCenter)          { & $addVar "VICTORY_VEHICLE_AUTO_CENTER" "1" }
+    if ([bool]$s.Dualsense)                  { & $addVar "VICTORY_DUALSENSE" "1" }
+    if (-not [bool]$s.FullscreenBars)        { & $addVar "VICTORY_FULLSCREEN_BARS" "0" }
     & $addVar "VICTORY_GAMERTAG"             $s.Gamertag
     & $addVar "VICTORY_DSP_GAIN"             $s.DspGain
     & $addVar "VICTORY_HOST_GPU"             $s.HostGpu
@@ -945,7 +990,7 @@ $WindowXaml = @"
             </TabItem>
 
             <!-- Tab 2: Display & Console -->
-            <TabItem Header="Display &amp; Console">
+            <TabItem Header="Display, Input &amp; Console">
                 <ScrollViewer VerticalScrollBarVisibility="Auto" Padding="12">
                     <StackPanel>
                         <Grid>
@@ -1031,7 +1076,53 @@ $WindowXaml = @"
                         </Grid>
 
                         <CheckBox x:Name="ChkNativeWide" Content="Follow ultrawide monitor aspect at 1440p height (VICTORY_NATIVE_WIDE=1)" Margin="4,10,4,2"/>
-                        <CheckBox x:Name="ChkShaderOverlay" Content="Show 'Compiling shaders' overlay line (VKB_SHADER_OVERLAY; uncheck sets 0)" Margin="4,2,4,4"/>
+                        <CheckBox x:Name="ChkShaderOverlay" Content="Show 'Compiling shaders' overlay line (VKB_SHADER_OVERLAY; uncheck sets 0)" Margin="4,2,4,6"/>
+
+                        <GroupBox Header="Input, Prompts &amp; Window Comfort (Hotkeys: F8 Auto-Center | F9 Mark/Shot | F10 Capture | [/] Sens)">
+                            <StackPanel>
+                                <Grid>
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="240"/>
+                                        <ColumnDefinition Width="*"/>
+                                    </Grid.ColumnDefinitions>
+                                    <Grid.RowDefinitions>
+                                        <RowDefinition Height="Auto"/>
+                                        <RowDefinition Height="Auto"/>
+                                        <RowDefinition Height="Auto"/>
+                                    </Grid.RowDefinitions>
+
+                                    <Label Grid.Row="0" Grid.Column="0" Content="Controls Mode (VICTORY_CONTROLS)"/>
+                                    <ComboBox x:Name="CmbControls" Grid.Row="0" Grid.Column="1" Margin="4">
+                                        <ComboBoxItem Content="(Auto — Controller / KBM)" Tag=""/>
+                                        <ComboBoxItem Content="Keyboard &amp; Mouse (keyboard)" Tag="keyboard"/>
+                                        <ComboBoxItem Content="Gamepad Only (gamepad)" Tag="gamepad"/>
+                                        <ComboBoxItem Content="DualSense / DS4 HID (dualsense)" Tag="dualsense"/>
+                                    </ComboBox>
+
+                                    <Label Grid.Row="1" Grid.Column="0" Content="Pad Menu Shortcut (VICTORY_MENU_PAD)"/>
+                                    <ComboBox x:Name="CmbMenuPad" Grid.Row="1" Grid.Column="1" Margin="4">
+                                        <ComboBoxItem Content="(Off)" Tag=""/>
+                                        <ComboBoxItem Content="L3+R3 Chord + D-Pad Navigation (1)" Tag="1"/>
+                                        <ComboBoxItem Content="D-Pad Navigation When Open Only (menu)" Tag="menu"/>
+                                    </ComboBox>
+
+                                    <Label Grid.Row="2" Grid.Column="0" Content="Skip Bink Videos (VICTORY_SKIP_BINK)"/>
+                                    <ComboBox x:Name="CmbSkipBink" Grid.Row="2" Grid.Column="1" Margin="4">
+                                        <ComboBoxItem Content="(Off — Play All Movies)" Tag=""/>
+                                        <ComboBoxItem Content="Logos &amp; Intros Only (1)" Tag="1"/>
+                                        <ComboBoxItem Content="All Videos Including Menu Loops (all)" Tag="all"/>
+                                    </ComboBox>
+                                </Grid>
+                                <UniformGrid Columns="2" Margin="0,6,0,2">
+                                    <CheckBox x:Name="ChkMnk" Content="Enable M&amp;K bindings.ini (VICTORY_MNK=1)"/>
+                                    <CheckBox x:Name="ChkNativeMouse" Content="Native 1:1 mouse aiming (uncheck = 0)"/>
+                                    <CheckBox x:Name="ChkMenuMouse" Content="Interactive menu &amp; map mouse (uncheck = 0)"/>
+                                    <CheckBox x:Name="ChkVehicleAutoCenter" Content="Re-enable vehicle camera auto-center (=1)"/>
+                                    <CheckBox x:Name="ChkDualsense" Content="Enable Sony DualSense/DS4 HID (VICTORY_DUALSENSE=1)"/>
+                                    <CheckBox x:Name="ChkFullscreenBars" Content="Aspect black bars in fullscreen (uncheck = 0)"/>
+                                </UniformGrid>
+                            </StackPanel>
+                        </GroupBox>
                     </StackPanel>
                 </ScrollViewer>
             </TabItem>
@@ -1237,6 +1328,7 @@ function New-LauncherUi {
         "BtnRefreshPrereqs", "TxtPrereqs",
         "CmbConsole", "CmbRenderPatch", "BorderSeriesSWarning", "TxtSeriesSWarning",
         "CmbDisplayMode", "CmbWindowDisplay", "CmbNativeSize", "CmbFrameInterval", "CmbFrameIntervalDraws", "TxtGamertag", "TxtDspGain", "ChkNativeWide", "ChkShaderOverlay",
+        "CmbControls", "CmbMenuPad", "CmbSkipBink", "ChkMnk", "ChkNativeMouse", "ChkMenuMouse", "ChkVehicleAutoCenter", "ChkDualsense", "ChkFullscreenBars",
         "CmbHostGpu", "CmbLazyCommitMb", "TxtGttBudgetGb", "TxtLazyUnbindMs",
         "TxtPipeThreads", "TxtRecThreads", "TxtShaderLoopLimit", "TxtBuildJobs",
         "TxtAdapter", "TxtVramBudgetMb", "TxtKeepRamGb", "TxtShaderCacheDays", "TxtLeaveOut", "ChkLazyUnbind", "ChkKeepOldShaders",
@@ -1308,6 +1400,15 @@ function Set-UiFromSettings($ctrl, [System.Collections.IDictionary]$s) {
     Set-ComboValue $ctrl.CmbFrameInterval $s.FrameIntervalMs
     Set-ComboValue $ctrl.CmbFrameIntervalDraws $s.FrameIntervalDraws
     $ctrl.ChkShaderOverlay.IsChecked  = [bool]$s.ShaderOverlay
+    Set-ComboValue $ctrl.CmbControls $s.Controls
+    Set-ComboValue $ctrl.CmbMenuPad $s.MenuPad
+    Set-ComboValue $ctrl.CmbSkipBink $s.SkipBink
+    $ctrl.ChkMnk.IsChecked               = [bool]$s.Mnk
+    $ctrl.ChkNativeMouse.IsChecked       = [bool]$s.NativeMouse
+    $ctrl.ChkMenuMouse.IsChecked         = [bool]$s.MenuMouse
+    $ctrl.ChkVehicleAutoCenter.IsChecked = [bool]$s.VehicleAutoCenter
+    $ctrl.ChkDualsense.IsChecked         = [bool]$s.Dualsense
+    $ctrl.ChkFullscreenBars.IsChecked    = [bool]$s.FullscreenBars
     $ctrl.TxtGamertag.Text            = [string]$s.Gamertag
     $ctrl.TxtDspGain.Text             = [string]$s.DspGain
 
@@ -1369,6 +1470,15 @@ function Get-SettingsFromUi($ctrl) {
         FrameIntervalMs    = (Get-ComboValue $ctrl.CmbFrameInterval)
         FrameIntervalDraws = (Get-ComboValue $ctrl.CmbFrameIntervalDraws)
         ShaderOverlay      = [bool]$ctrl.ChkShaderOverlay.IsChecked
+        Controls           = (Get-ComboValue $ctrl.CmbControls)
+        MenuPad            = (Get-ComboValue $ctrl.CmbMenuPad)
+        SkipBink           = (Get-ComboValue $ctrl.CmbSkipBink)
+        Mnk                = [bool]$ctrl.ChkMnk.IsChecked
+        NativeMouse        = [bool]$ctrl.ChkNativeMouse.IsChecked
+        MenuMouse          = [bool]$ctrl.ChkMenuMouse.IsChecked
+        VehicleAutoCenter  = [bool]$ctrl.ChkVehicleAutoCenter.IsChecked
+        Dualsense          = [bool]$ctrl.ChkDualsense.IsChecked
+        FullscreenBars     = [bool]$ctrl.ChkFullscreenBars.IsChecked
         Gamertag           = $ctrl.TxtGamertag.Text.Trim()
         DspGain            = $ctrl.TxtDspGain.Text.Trim()
         HostGpu            = (Get-ComboValue $ctrl.CmbHostGpu)
@@ -1490,6 +1600,32 @@ function Invoke-SelfTest {
     if ($spec3.EnvSet["VICTORY_ARCHIVE_CHECK"] -ne "0" -or $spec3.EnvSet["VICTORY_SKIP_FILE_CHECK"] -ne "1") { throw "Case 3 preflight flag mismatch" }
     if ($spec3.EnvSet["VICTORY_KEEP_RAM_GB"] -ne "12" -or $spec3.EnvSet["VICTORY_SHADER_CACHE_DAYS"] -ne "14") { throw "Case 3 memory/cache mismatch" }
     if ($spec3.EnvSet["VICTORY_KEEP_OLD_SHADERS"] -ne "1" -or $spec3.EnvSet["VICTORY_ALLOW_MODDED"] -ne "1" -or $spec3.EnvSet["VICTORY_TITLE_WATCHDOG"] -ne "1") { throw "Case 3 toggle mismatch" }
+
+    # Case 4: Phase 2 comfort knobs round-trip cleanly
+    $s4 = Get-DefaultSettings
+    $s4.GameDir           = "K:\Games\THEGAME\Game"
+    $s4.TitleExe          = "game_scarlett_master.exe"
+    $s4.Controls          = "keyboard"
+    $s4.MenuPad           = "1"
+    $s4.SkipBink          = "all"
+    $s4.Mnk               = $true
+    $s4.NativeMouse       = $false
+    $s4.MenuMouse         = $false
+    $s4.VehicleAutoCenter = $true
+    $s4.Dualsense         = $true
+    $s4.FullscreenBars    = $false
+    Set-UiFromSettings $ctrl $s4
+    $rt4 = Get-SettingsFromUi $ctrl
+    $spec4 = Build-LaunchSpec $rt4
+    if ($spec4.EnvSet["VICTORY_CONTROLS"] -ne "keyboard" -or $spec4.EnvSet["VICTORY_MENU_PAD"] -ne "1" -or $spec4.EnvSet["VICTORY_SKIP_BINK"] -ne "all") {
+        throw "Case 4 Phase 2 combo mismatch"
+    }
+    if ($spec4.EnvSet["VICTORY_MNK"] -ne "1" -or $spec4.EnvSet["VICTORY_DUALSENSE"] -ne "1" -or $spec4.EnvSet["VICTORY_VEHICLE_AUTO_CENTER"] -ne "1") {
+        throw "Case 4 Phase 2 opt-in toggle mismatch"
+    }
+    if ($spec4.EnvSet["VICTORY_NATIVE_MOUSE"] -ne "0" -or $spec4.EnvSet["VICTORY_MENU_MOUSE"] -ne "0" -or $spec4.EnvSet["VICTORY_FULLSCREEN_BARS"] -ne "0") {
+        throw "Case 4 Phase 2 opt-out toggle mismatch"
+    }
     Set-UiFromSettings $ctrl $init
 
     $sBad = Get-DefaultSettings

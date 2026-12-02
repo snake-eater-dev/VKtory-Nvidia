@@ -28,6 +28,11 @@ mod sections;
 #[cfg(windows)]
 pub mod port_descriptors;
 pub mod list;
+mod menu_bridge;
+pub use menu_bridge::{
+    MNK_BINDINGS_CHANGED, SETTINGS_MENU_OPEN, SettingsPadMode, push_settings_menu_wheel,
+    settings_pad_capture, settings_pad_key, settings_pad_mode, world_since,
+};
 pub mod unixgate;
 pub mod object;
 pub mod pipeline;

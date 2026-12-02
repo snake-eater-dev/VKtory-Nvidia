@@ -22,6 +22,8 @@
 //!    on, pass every thread start and end on to the attached images.
 
 #[cfg(windows)]
+pub mod callhook;
+#[cfg(windows)]
 mod console_insn;
 mod crash;
 #[cfg(windows)]
@@ -65,8 +67,8 @@ pub use threads::{before_end_process, before_threads_end, disable_thread_calls};
 pub use thunks::{UnimplementedPolicy, unimplemented_call_count};
 #[cfg(windows)]
 pub use windows::{
-    BindReport, LoadedImage, MissingImport, WithTitleDlls, file_in, load, load_title_dll,
-    load_title_dlls,
+    BindReport, LoadedImage, MissingImport, SlotError, WithTitleDlls, file_in, load,
+    load_title_dll, load_title_dlls,
 };
 
 /// `DLL_PROCESS_ATTACH`, for TLS callbacks.

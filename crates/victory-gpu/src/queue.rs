@@ -291,7 +291,9 @@ extern "system" fn present(
     #[cfg(all(windows, feature = "diagnostics"))]
     crate::timeline::title_thread();
     let frame = FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
-    crate::frame::frame_drew(crate::list::take_frame_draws());
+    let frame_draws = crate::list::take_frame_draws();
+    crate::menu_bridge::note_world_draws(frame_draws);
+    crate::frame::frame_drew(frame_draws);
     #[cfg(all(windows, feature = "diagnostics"))]
     crate::record::at_present(frame);
     #[cfg(all(windows, feature = "diagnostics"))]

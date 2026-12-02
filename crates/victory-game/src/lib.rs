@@ -3,6 +3,7 @@
 //! offsets or byte-pattern signatures). What may and may not be stored here
 //! is defined in docs/asset-policy.md.
 
+pub mod prompts;
 pub mod sgd5;
 
 /// A specific build of the title executable we know how to run.
@@ -17,6 +18,8 @@ pub struct KnownBuild {
     /// Files of the package the title cannot start without, checked before
     /// it runs.
     pub required_files: &'static [RequiredFile],
+    /// Checked offsets for the keyboard prompt hook.
+    pub key_prompts: prompts::HookOffsets,
 }
 
 /// A file of the package that the build needs, relative to its folder
@@ -60,6 +63,10 @@ pub const KNOWN_BUILDS: &[KnownBuild] = &[KnownBuild {
         size: 34_411_776,
         without: "the title stops while loading, at its own breakpoint +0x3e42541 (#421)",
     }],
+    key_prompts: prompts::HookOffsets {
+        movie_address_builder: prompts::PointerOffset(0x62f_3388),
+        string_assign: prompts::CodeOffset(0xeb_ba60),
+    },
 }];
 
 /// Checks the build's required files in the package folder `dir`.

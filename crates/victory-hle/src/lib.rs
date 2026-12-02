@@ -16,6 +16,8 @@ mod image_watch;
 pub mod loud;
 
 pub mod modules;
+#[cfg(windows)]
+pub mod mousehook;
 mod registry;
 pub mod runtime;
 

@@ -11,6 +11,7 @@
 #[cfg(windows)]
 pub mod apu;
 pub mod audio;
+pub mod bink;
 pub mod d3d12x;
 pub mod display;
 pub mod dsp;
@@ -19,6 +20,8 @@ pub mod dstorage;
 #[cfg(windows)]
 pub mod files;
 pub mod gameinput;
+#[cfg(windows)]
+pub mod icon;
 pub mod kernel;
 #[cfg(windows)]
 pub mod lifecycle;
@@ -29,6 +32,8 @@ pub mod net;
 pub mod rpcrt4;
 pub mod speech;
 pub mod storage;
+#[cfg(windows)]
+pub mod theme;
 pub mod xasync;
 pub mod xg;
 pub mod xgame;

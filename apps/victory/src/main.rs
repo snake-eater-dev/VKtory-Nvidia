@@ -129,6 +129,13 @@ enum Command {
     Config,
     /// Delete cached translated shaders and compiled pipeline caches.
     ClearShaders,
+    /// List active XInput/HID gamepads and monitor raw generic HID buttons/axes.
+    #[cfg(windows)]
+    Pads {
+        /// How long to monitor generic HID pads, in seconds.
+        #[arg(long, default_value_t = 60)]
+        seconds: u64,
+    },
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -200,6 +207,11 @@ fn main() -> Result<()> {
             let cfg = victory_core::Config::load()?;
             let freed = run::clear_shaders(&cfg.cache_dir)?;
             println!("cleared shader cache ({:.1} MB freed)", freed as f64 / 1e6);
+            Ok(())
+        }
+        #[cfg(windows)]
+        Command::Pads { seconds } => {
+            victory_hle::modules::gameinput::monitor_pads(seconds);
             Ok(())
         }
     }

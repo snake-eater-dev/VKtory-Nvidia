@@ -152,6 +152,7 @@ VICTORY_LANE_CORE                        gpu
 VICTORY_LATE_WAITS                       gpu
 VICTORY_LIGHT_REFRESH                    gpu
 VICTORY_MED3_CLAMP                       gpu
+VICTORY_MENU_PAD                         option controller shortcut / menu navigation for F1 settings menu (menu = menu only, 1 = L3+R3 chord + menu; menu_bridge.rs)
 VICTORY_MESH_OUTPUT_STRICT               gpu
 VICTORY_MINMAX_NONZERO                   gpu
 VICTORY_NAN_SCRUB                        gpu
