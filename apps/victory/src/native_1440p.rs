@@ -23,8 +23,83 @@ fn same(bytes: &[u8], hash: &str) -> bool {
 }
 
 pub(super) const RETAIL_BUILD: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
-pub(super) const WIDTH: u32 = 2560;
-pub(super) const HEIGHT: u32 = 1440;
+const ALLOW_MODDED_ENV: &str = "VICTORY_ALLOW_MODDED";
+
+fn allow_modded() -> bool {
+    std::env::var(ALLOW_MODDED_ENV).as_deref() == Ok("1")
+}
+
+/// Default 16:9 1440p output size.
+const DEFAULT: (u32, u32) = (2560, 1440);
+pub(super) const WIDTH: u32 = DEFAULT.0;
+pub(super) const HEIGHT: u32 = DEFAULT.1;
+
+/// The output size: `VICTORY_NATIVE_SIZE=WxH` (1280..=7680 by 720..=4320,
+/// multiples of 8); else the main monitor's shape at 1440p height when
+/// `VICTORY_NATIVE_WIDE=1`; else `2560x1440`.
+pub(super) fn size() -> (u32, u32) {
+    static SIZE: std::sync::OnceLock<(u32, u32)> = std::sync::OnceLock::new();
+    *SIZE.get_or_init(|| {
+        let asked = std::env::var("VICTORY_NATIVE_SIZE").ok().and_then(|v| {
+            let (w, h) = v.trim().split_once(['x', 'X'])?;
+            Some((w.trim().parse::<u32>().ok()?, h.trim().parse::<u32>().ok()?))
+        });
+        match asked {
+            Some(s) if usable(s) => s,
+            _ if std::env::var("VICTORY_NATIVE_WIDE").as_deref() == Ok("1") => {
+                monitor_size().map_or(DEFAULT, for_monitor)
+            }
+            _ => DEFAULT,
+        }
+    })
+}
+
+pub(super) fn width() -> u32 {
+    size().0
+}
+
+pub(super) fn height() -> u32 {
+    size().1
+}
+
+fn usable((w, h): (u32, u32)) -> bool {
+    (1280..=7680).contains(&w) && (720..=4320).contains(&h) && w % 8 == 0 && h % 8 == 0
+}
+
+fn for_monitor((w, h): (u32, u32)) -> (u32, u32) {
+    if w == 0 || h == 0 {
+        return DEFAULT;
+    }
+    if (u64::from(w) * 9).abs_diff(u64::from(h) * 16) * 100 <= u64::from(h) * 16 {
+        return DEFAULT;
+    }
+    if h < DEFAULT.1 || u64::from(w) * 9 < u64::from(h) * 16 {
+        return DEFAULT;
+    }
+    let height = h.min(DEFAULT.1) / 8 * 8;
+    let width = (u64::from(height) * u64::from(w) / u64::from(h)) as u32 / 8 * 8;
+    let s = (width.min(7680), height);
+    if usable(s) { s } else { DEFAULT }
+}
+
+#[cfg(windows)]
+fn monitor_size() -> Option<(u32, u32)> {
+    const SM_CXSCREEN: i32 = 0;
+    const SM_CYSCREEN: i32 = 1;
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn GetSystemMetrics(index: i32) -> i32;
+    }
+    // SAFETY: plain user32 metric queries.
+    let (w, h) = unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) };
+    Some((u32::try_from(w).ok()?, u32::try_from(h).ok()?))
+}
+
+#[cfg(not(windows))]
+fn monitor_size() -> Option<(u32, u32)> {
+    None
+}
+
 const SDR_MODE: u32 = 0x0615_c100;
 const STOCK_SDR_MODE: &str = "abfb5438d8153b6a0b8d08f33f4f0066e5383925b55aacc5f669131f3f51d4cf";
 const SCANOUT_RESERVATION: u32 = 0x0247_ad4a;
@@ -33,25 +108,26 @@ const TEMPORAL_SCALE: u32 = 0x028f_1e7e;
 const UI_VIEWPORT_LOAD: u32 = 0x0580_48d4;
 const STOCK_UI_VIEWPORT_LOAD: &str = "977fec47bc1ce1900aa670cbd98438e24f179b3aa5fb248d5f553a1801e26fd1";
 
-/// Patches `image` for a 2560x1440 output; the scene is drawn at 2560x1440,
-/// or at 1920x1080 with `render_1080p`. Returns the scene's size.
+/// Patches `image` for the configured output size; the scene is drawn at
+/// that size, or at 1920x1080 with `render_1080p`. Returns the scene's size.
 pub(super) fn prepare(image: &mut PreparedImage, render_1080p: bool) -> Result<(u32, u32)> {
     ensure!(
-        image.original_hash.to_hex().as_str() == RETAIL_BUILD,
-        "1440p output is only known for the retail build {RETAIL_BUILD}"
+        allow_modded() || image.original_hash.to_hex().as_str() == RETAIL_BUILD,
+        "1440p output is only known for the retail build {RETAIL_BUILD} (set {ALLOW_MODDED_ENV}=1 to allow a modded copy)"
     );
 
+    let (out_w, out_h) = size();
     let mode = field::<16>(image, SDR_MODE)?;
     ensure!(same(&mode[..], STOCK_SDR_MODE), "unexpected Series X SDR mode");
-    mode[..4].copy_from_slice(&WIDTH.to_le_bytes());
-    mode[4..8].copy_from_slice(&HEIGHT.to_le_bytes());
+    mode[..4].copy_from_slice(&out_w.to_le_bytes());
+    mode[4..8].copy_from_slice(&out_h.to_le_bytes());
 
     // Two 64 KiB-aligned, tiled RGBA8 scanout buffers. The reservation is
     // rounded to 2 MiB, matching the title's allocation check.
     let texture = Texture::new(&TextureDesc {
         dimension: Dimension::Tex2d,
-        width: WIDTH,
-        height: HEIGHT,
+        width: out_w,
+        height: out_h,
         depth_or_array: 1,
         mips: 1,
         format: 28,
@@ -67,8 +143,8 @@ pub(super) fn prepare(image: &mut PreparedImage, render_1080p: bool) -> Result<(
 
     let scale = field::<4>(image, TEMPORAL_SCALE)?;
     ensure!(*scale == (2.0f32 / 3.0).to_le_bytes(), "unexpected Series X temporal scene scale");
-    let (render_width, render_height) = if render_1080p { (1920, 1080) } else { (WIDTH, HEIGHT) };
-    *scale = (render_width as f32 / WIDTH as f32).to_le_bytes();
+    let (render_width, render_height) = if render_1080p { (1920, 1080) } else { (out_w, out_h) };
+    *scale = (render_width as f32 / out_w as f32).to_le_bytes();
 
     // Settings lays out its preview panels with a viewport setter of its
     // own that loads the legacy UI size (3840x2160) even when a 1440p UI
@@ -117,5 +193,20 @@ mod tests {
             // Patched once, the image is no longer the stock one: refused.
             assert!(prepare(&mut image, render_1080p).is_err());
         }
+    }
+
+    #[test]
+    fn usable_and_for_monitor_validate_resolutions() {
+        assert!(usable((2560, 1440)));
+        assert!(usable((3440, 1440)));
+        assert!(usable((1920, 1080)));
+        assert!(!usable((2561, 1440)));
+        assert!(!usable((800, 600)));
+
+        assert_eq!(for_monitor((2560, 1440)), (2560, 1440));
+        assert_eq!(for_monitor((3440, 1440)), (3440, 1440));
+        assert_eq!(for_monitor((5120, 1440)), (5120, 1440));
+        assert_eq!(for_monitor((2560, 1600)), (2560, 1440));
+        assert_eq!(for_monitor((1920, 1080)), (2560, 1440));
     }
 }

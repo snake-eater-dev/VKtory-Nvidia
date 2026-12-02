@@ -18,7 +18,9 @@ param(
     [string[]]$TitleArgs = @(),
     [switch]$NoLocalConfig,
     [switch]$NoStoreWarm,
-    [switch]$NoAutoPress
+    [switch]$NoAutoPress,
+    [switch]$NoMenu,
+    [switch]$ClearShaders
 )
 
 $ErrorActionPreference = "Stop"
@@ -28,9 +30,12 @@ $Root = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
 $LocalConf = Join-Path $Root "vktory.local.ps1"
 if (-not $NoLocalConfig -and (Test-Path $LocalConf)) { . $LocalConf }
 
-$DataDir = if ($env:VKTORY_DATA) { $env:VKTORY_DATA } else { Join-Path $env:LOCALAPPDATA "victory" }
+$DataDir = if ($env:VKTORY_DATA) { $env:VKTORY_DATA }
+           elseif ($env:VICTORY_HOME) { $env:VICTORY_HOME }
+           else { Join-Path $env:LOCALAPPDATA "victory" }
 if (-not $BinDir) { $BinDir = if ($env:VKTORY_BIN) { $env:VKTORY_BIN } else { Join-Path $DataDir "bin" } }
 $RunsDir = if ($env:VKTORY_RUNS) { $env:VKTORY_RUNS } else { Join-Path $DataDir "runs" }
+$MenuFile = if ($env:VICTORY_MENU_FILE) { $env:VICTORY_MENU_FILE } else { Join-Path $DataDir "victory-settings.txt" }
 
 if (-not $TitleExe) {
     if (-not $env:VKTORY_GAME_DIR -or -not $env:VKTORY_TITLE_EXE) {
@@ -56,6 +61,41 @@ foreach ($pair in @(
     @($TitleExe,     "vktory.local.ps1 / -TitleExe")
 )) {
     if (-not (Test-Path $pair[0])) { throw "Missing $($pair[0]) (see $($pair[1]))" }
+}
+
+if (-not $NoMenu -and (Test-Path -LiteralPath $MenuFile)) {
+    foreach ($line in (Get-Content -LiteralPath $MenuFile -ErrorAction SilentlyContinue)) {
+        $t = $line.Trim()
+        if (-not $t -or $t.StartsWith("#")) { continue }
+        $eq = $t.IndexOf("=")
+        if ($eq -le 0) { continue }
+        $k = $t.Substring(0, $eq).Trim()
+        $v = $t.Substring($eq + 1).Trim()
+        if ($k -notmatch '^(VICTORY|VKB|UMEM)_[A-Z0-9_]+$') { continue }
+        if ($v -eq "") {
+            if (Test-Path "Env:$k") { Remove-Item "Env:$k" }
+        } else {
+            Set-Item "Env:$k" $v
+        }
+    }
+}
+
+$ClearRequested = $ClearShaders -or ($env:VICTORY_CLEAR_SHADERS -eq "1")
+if (Test-Path Env:VICTORY_CLEAR_SHADERS) { Remove-Item Env:VICTORY_CLEAR_SHADERS }
+if ($ClearRequested) {
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    & $VictoryExe clear-shaders
+    $clearRc = $LASTEXITCODE
+    $ErrorActionPreference = $prevEap
+    if ($clearRc -ne 0) {
+        Write-Warning "clear-shaders exited with code $clearRc"
+    }
+    $vkCacheDir = Join-Path $DataDir "vkback"
+    if (Test-Path $vkCacheDir) {
+        Get-ChildItem -Path $vkCacheDir -Filter "*.vkcache" -File -ErrorAction SilentlyContinue |
+            Remove-Item -Force -ErrorAction SilentlyContinue
+    }
 }
 
 $Stamp = Get-Date -Format "yyyyMMdd-HHmmss"
@@ -113,6 +153,29 @@ if ($CleanTitleArgs.Count -gt 0) {
         }
     }
 }
+
+function Quote-MenuArg([string]$val) {
+    if ($null -eq $val) { return "''" }
+    return "'" + ($val -replace "'", "''") + "'"
+}
+$MenuArgParts = New-Object System.Collections.Generic.List[string]
+if ($NoLocalConfig) { $MenuArgParts.Add("-NoLocalConfig") }
+$MenuArgParts.Add("-BinDir $(Quote-MenuArg $BinDir)")
+$MenuArgParts.Add("-TitleExe $(Quote-MenuArg $TitleExe)")
+if ($RunSecs -gt 0) { $MenuArgParts.Add("-RunSecs $RunSecs") }
+if ($Console) { $MenuArgParts.Add("-Console $(Quote-MenuArg $Console)") }
+if ($Unimplemented) { $MenuArgParts.Add("-Unimplemented $(Quote-MenuArg $Unimplemented)") }
+if ($Strict) { $MenuArgParts.Add("-Strict") }
+if ($NoStoreWarm) { $MenuArgParts.Add("-NoStoreWarm") }
+if ($NoAutoPress) { $MenuArgParts.Add("-NoAutoPress") }
+if ($CleanTitleArgs.Count -gt 0) {
+    $quotedMenuTitleArgs = ($CleanTitleArgs | ForEach-Object { Quote-MenuArg $_ }) -join ", "
+    $MenuArgParts.Add("-TitleArgs @($quotedMenuTitleArgs)")
+}
+$env:VICTORY_MENU_FILE = $MenuFile
+$env:VICTORY_MENU_PLAY = $MyInvocation.MyCommand.Path
+$env:VICTORY_MENU_CWD  = $Root
+$env:VICTORY_MENU_ARGS = ($MenuArgParts -join " ")
 
 $LogPath = Join-Path $RunDir "log.txt"
 Write-Host "Run folder: $RunDir"

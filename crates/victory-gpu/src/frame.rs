@@ -86,6 +86,62 @@ fn interval_override() -> Option<Duration> {
     })
 }
 
+/// `VICTORY_FRAME_INTERVAL_DRAWS=<n>`: with `VICTORY_FRAME_INTERVAL_MS` or
+/// `_US`, the interval asked for only after a frame that ran `n` draws or
+/// more, and the title's own 33.3 ms after the others (from the start, and
+/// again after [`FEW_IN_A_ROW`] of them in a row). Unset: the interval asked
+/// for on every frame, as before. 500 separates world rendering from intros,
+/// videos, and menus.
+fn interval_from_draws() -> Option<u64> {
+    static LEAST: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *LEAST.get_or_init(|| {
+        let spec = std::env::var("VICTORY_FRAME_INTERVAL_DRAWS").ok()?;
+        let least = spec.trim().parse::<u64>().ok();
+        match least {
+            Some(least) => tracing::info!(least, "the asked frame interval only for frames of that many draws or more (VICTORY_FRAME_INTERVAL_DRAWS)"),
+            None => tracing::warn!(spec, "VICTORY_FRAME_INTERVAL_DRAWS: expected a number of draws; ignored"),
+        }
+        least
+    })
+}
+
+/// The title's own interval of menus and videos.
+const THIRTIETH: Duration = Duration::from_micros(33_333);
+
+/// Frames in a row under the line before the title's own interval comes back.
+const FEW_IN_A_ROW: u64 = 30;
+
+/// The interval after `few` frames in a row under the line, `fast` being
+/// the one asked for.
+fn by_draws(few: u64, fast: Duration) -> Duration {
+    if few >= FEW_IN_A_ROW { THIRTIETH.max(fast) } else { fast }
+}
+
+/// At a present: the frame ran `draws` draws on the host. The clock ticks by
+/// what [`interval_from_draws`] says of it from now on.
+pub(crate) fn frame_drew(draws: u64) {
+    let (Some(least), Some(fast)) = (interval_from_draws(), asked().or_else(interval_override)) else {
+        return;
+    };
+    // From the start as after many frames under the line: the opening.
+    static FEW: AtomicU64 = AtomicU64::new(u64::MAX / 2);
+    let few = if draws < least {
+        FEW.fetch_add(1, Ordering::Relaxed) + 1
+    } else {
+        FEW.store(0, Ordering::Relaxed);
+        0
+    };
+    let wanted = by_draws(few, fast);
+    let mut clock = clock();
+    let Some(c) = clock.as_mut() else { return };
+    if c.interval == wanted {
+        return;
+    }
+    let first = LAST.iter().map(|t| t.load(Ordering::Relaxed)).max().unwrap_or(0);
+    *c = Clock { start: Instant::now(), interval: wanted, first };
+    tracing::info!(interval = ?wanted, draws, "frame interval by the frame's draws (VICTORY_FRAME_INTERVAL_DRAWS)");
+}
+
 /// Device method: a frame every `length` microseconds. The period is how
 /// many intervals a frame may take to reach the display (pipeline depth),
 /// not part of the rate.
@@ -325,6 +381,16 @@ pub(crate) extern "system" fn statistics(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn draw_threshold_caps_low_draw_streaks() {
+        let fast = Duration::from_micros(16_667);
+        assert_eq!(by_draws(0, fast), fast);
+        assert_eq!(by_draws(FEW_IN_A_ROW - 1, fast), fast);
+        assert_eq!(by_draws(FEW_IN_A_ROW, fast), THIRTIETH);
+        let slow = Duration::from_millis(50);
+        assert_eq!(by_draws(FEW_IN_A_ROW, slow), slow);
+    }
 
     #[test]
     fn the_switch_reads_milliseconds() {

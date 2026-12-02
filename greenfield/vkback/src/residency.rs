@@ -71,7 +71,7 @@ impl VulkanBackend {
             budget / 100 * 100u64.saturating_sub((free * 100).div_ceil(budget.max(1))).clamp(50, 90)
         };
         // Device-local VRAM heap (on non-ReBAR NVIDIA GPUs `Kind::Vram` may sit on the 214 MiB BAR or host RAM).
-        let v = tm.m.device_vram_budget();
+        let v = vram_budget(tm);
         let g = gtt_budget(tm);
         if v.heap_budget == 0 {
             return None;
@@ -239,7 +239,7 @@ impl VulkanBackend {
         let (blocks, free) = self.arena.usage();
         let (empty, largest) = self.arena.empty_and_largest();
         let heaps = self.tm.as_ref().map(|t| {
-            let (v, g) = (t.m.device_vram_budget(), residency::gtt_budget(t));
+            let (v, g) = (residency::vram_budget(t), residency::gtt_budget(t));
             format!("; VRAM {}/{} MB, GTT {}/{} MB (use/budget)", v.heap_usage >> 20, v.heap_budget >> 20, g.heap_usage >> 20, g.heap_budget >> 20)
         }).unwrap_or_default();
         let kept_b: u64 = self.kept_shown.values().map(|(_, i)| approx(i)).sum();
@@ -310,4 +310,34 @@ pub(crate) fn gtt_budget(tm: &crate::tmem::TitleMemory) -> umem::Budget {
         g.heap_budget = g.heap_budget.min(c);
     }
     g
+}
+
+fn cap_vram_budget(reported: u64, cap_mb: Option<u64>) -> u64 {
+    match cap_mb {
+        Some(mb) => reported.min(mb.max(2048) << 20),
+        None => reported,
+    }
+}
+
+/// Device-local VRAM budget, capped at `VICTORY_VRAM_BUDGET_MB` (minimum 2048 MiB) when set.
+pub(crate) fn vram_budget(tm: &crate::tmem::TitleMemory) -> umem::Budget {
+    static CAP_MB: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    let cap_mb = *CAP_MB.get_or_init(|| crate::envc!("VICTORY_VRAM_BUDGET_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()));
+    let mut v = tm.m.device_vram_budget();
+    v.heap_budget = cap_vram_budget(v.heap_budget, cap_mb);
+    v
+}
+
+#[cfg(test)]
+mod tests {
+    use super::cap_vram_budget;
+
+    #[test]
+    fn vram_cap_clamps_to_floor_and_reported_budget() {
+        const MIB: u64 = 1 << 20;
+        assert_eq!(cap_vram_budget(8192 * MIB, None), 8192 * MIB);
+        assert_eq!(cap_vram_budget(8192 * MIB, Some(6144)), 6144 * MIB);
+        assert_eq!(cap_vram_budget(8192 * MIB, Some(12_288)), 8192 * MIB);
+        assert_eq!(cap_vram_budget(8192 * MIB, Some(512)), 2048 * MIB);
+    }
 }

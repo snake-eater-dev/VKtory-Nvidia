@@ -5,6 +5,7 @@
 //! address with `mmap(MAP_FIXED | MAP_SHARED)` of the dma-buf fd, and visible
 //! to the GPU as a `VkBuffer` with a device address. See README.md.
 
+pub mod adapter;
 mod freelist;
 pub mod lookup;
 mod bindlog;
@@ -478,11 +479,8 @@ impl Memory {
             let instance = entry.create_instance(&vk::InstanceCreateInfo::default().application_info(&app).enabled_extension_names(&iexts), None)?;
             if va_report { bindlog::attach(&entry, &instance); }
             let pdevs = instance.enumerate_physical_devices()?;
-            let pdev = match cfg.device_index {
-                Some(i) => *pdevs.get(i).ok_or(Error::Setup("no such device".into()))?,
-                None => *pdevs.iter().find(|p| instance.get_physical_device_properties(**p).device_type
-                    == vk::PhysicalDeviceType::DISCRETE_GPU).ok_or(Error::Setup("no discrete GPU".into()))?,
-            };
+            let (pdev, _pdev_name) = adapter::pick_physical_device(&instance, &pdevs, cfg.device_index, false)
+                .map_err(Error::Setup)?;
             let pdev_props = instance.get_physical_device_properties(pdev);
             let vendor_id = pdev_props.vendor_id;
             let avail = instance.enumerate_device_extension_properties(pdev)?;

@@ -849,6 +849,7 @@ mod state {
 
 fn count_draw() {
     DRAWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    FRAME_DRAWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// Without Windows: draws and dispatches only counted.
@@ -920,6 +921,7 @@ pub(crate) extern "system" fn dispatch(_: This) {
     count_dispatch();
 }
 static DRAWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static FRAME_DRAWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static DISPATCHES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Draws (any kind, mesh and indirect included) and compute dispatches
@@ -927,6 +929,11 @@ static DISPATCHES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::
 pub(crate) fn take_counts() -> (u64, u64) {
     use std::sync::atomic::Ordering::Relaxed;
     (DRAWS.swap(0, Relaxed), DISPATCHES.swap(0, Relaxed))
+}
+
+/// Draws recorded since the last present (used for `VICTORY_FRAME_INTERVAL_DRAWS`).
+pub(crate) fn take_frame_draws() -> u64 {
+    FRAME_DRAWS.swap(0, std::sync::atomic::Ordering::Relaxed)
 }
 
 /// GPU waits for a memory value: the list's commands after it run when the 32 or 64 bits at

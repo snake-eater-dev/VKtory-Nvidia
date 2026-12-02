@@ -26,6 +26,147 @@ fn check_cpu_features_with(has_avx2: bool, skip_env: Option<&str>) -> Result<()>
     );
 }
 
+/// `VICTORY_ARCHIVE_CHECK=0`: [`check_archives`] is not done.
+#[cfg(windows)]
+const ARCHIVE_CHECK_ENV: &str = "VICTORY_ARCHIVE_CHECK";
+
+/// Archives under `title_dir` (and `pack/`) that do not start with `9FPR`.
+#[cfg(windows)]
+fn damaged_archives(title_dir: &Path) -> Vec<std::path::PathBuf> {
+    use std::io::Read;
+    let is_rpf = |p: &Path| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("rpf"));
+    let beside = std::fs::read_dir(title_dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path());
+    let pack = walkdir::WalkDir::new(title_dir.join("pack"))
+        .into_iter()
+        .flatten()
+        .map(|e| e.into_path());
+    let mut damaged: Vec<std::path::PathBuf> = beside
+        .chain(pack)
+        .filter(|p| is_rpf(p) && p.is_file())
+        .filter(|p| {
+            let mut magic = [0; 4];
+            !std::fs::File::open(p)
+                .and_then(|mut f| f.read_exact(&mut magic))
+                .is_ok_and(|()| magic == *b"9FPR")
+        })
+        .collect();
+    damaged.sort();
+    damaged
+}
+
+/// Archives from `names` missing beside the executable, plus close `.rpf` renames.
+#[cfg(windows)]
+fn missing_archives(title_dir: &Path, names: &[&str]) -> Vec<(String, Vec<String>)> {
+    let present: Vec<String> = std::fs::read_dir(title_dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.path().is_file())
+        .filter_map(|e| e.file_name().into_string().ok())
+        .collect();
+    names
+        .iter()
+        .filter(|name| !title_dir.join(name).is_file())
+        .map(|name| {
+            let stem = name.strip_suffix(".rpf").unwrap_or(name).to_ascii_lowercase();
+            let mut alike: Vec<String> = present
+                .iter()
+                .filter(|p| {
+                    let p = p.to_ascii_lowercase();
+                    p.starts_with(&stem) && p.ends_with(".rpf")
+                })
+                .cloned()
+                .collect();
+            alike.sort();
+            ((*name).to_owned(), alike)
+        })
+        .collect()
+}
+
+/// Verifies known `.rpf` archives exist beside `title_dir` and start with `9FPR`
+/// unless `VICTORY_ARCHIVE_CHECK=0`.
+#[cfg(windows)]
+fn check_archives(title_dir: &Path, names: &[&str]) -> Result<()> {
+    if std::env::var(ARCHIVE_CHECK_ENV).is_ok_and(|v| v.trim() == "0") {
+        return Ok(());
+    }
+    let missing: Vec<String> = missing_archives(title_dir, names)
+        .into_iter()
+        .map(|(name, alike)| match alike.as_slice() {
+            [] => name,
+            _ => format!("{name} (there is {}: rename it if it is that archive)", alike.join(", ")),
+        })
+        .collect();
+    anyhow::ensure!(
+        missing.is_empty(),
+        "{} of the game's archives are not beside {}: {}. Set {ARCHIVE_CHECK_ENV}=0 to start anyway",
+        missing.len(),
+        title_dir.display(),
+        missing.join("; ")
+    );
+    let damaged = damaged_archives(title_dir);
+    let names: Vec<String> = damaged
+        .iter()
+        .map(|p| p.strip_prefix(title_dir).unwrap_or(p).display().to_string())
+        .collect();
+    anyhow::ensure!(
+        names.is_empty(),
+        "{} of the game's archives do not start as RPF9 archives: {}. Restore them or set {ARCHIVE_CHECK_ENV}=0 to start anyway",
+        names.len(),
+        names.join(", ")
+    );
+    Ok(())
+}
+
+#[cfg(any(windows, test))]
+const SKIP_FILE_CHECK_ENV: &str = "VICTORY_SKIP_FILE_CHECK";
+
+/// Verifies required package files exist for a known build unless skipped.
+#[cfg(any(windows, test))]
+fn check_package_files(
+    build: &'static victory_game::KnownBuild,
+    dir: &Path,
+    execute: bool,
+    skip: Option<&str>,
+) -> Result<()> {
+    let check = victory_game::check_package(build, dir);
+    let shown = |path: &str| {
+        path.split('/')
+            .fold(dir.to_path_buf(), |p, part| p.join(part))
+            .display()
+            .to_string()
+    };
+    for (file, size) in &check.other_size {
+        println!(
+            "package files  {} is {size} bytes, not {} as in a copy that runs: if the title stops while loading, check this file",
+            shown(file.path),
+            file.size
+        );
+    }
+    if check.missing.is_empty() {
+        return Ok(());
+    }
+    let list: Vec<String> = check
+        .missing
+        .iter()
+        .map(|f| format!("{} is not there: without it {}", shown(f.path), f.without))
+        .collect();
+    let message = format!(
+        "the game's files are incomplete, or from another packaging than this executable: {}. \
+         Verify the game's files, or copy them again",
+        list.join("; ")
+    );
+    println!("missing files  {message}");
+    if execute && skip != Some("1") {
+        anyhow::bail!("{message} ({SKIP_FILE_CHECK_ENV}=1 runs it anyway)");
+    }
+    Ok(())
+}
+
 /// Pre-flight check before executing title code: Xbox Series binaries are
 /// compiled for Zen 2 and require AVX2.
 #[cfg(windows)]
@@ -153,12 +294,21 @@ pub fn run(
     let original = std::fs::read(exe).with_context(|| format!("reading {}", exe.display()))?;
     let mut prepared = victory_loader::prepare(&original)?;
     let hash = prepared.original_hash.to_hex();
-    match victory_game::identify(&hash) {
+    let known_build = victory_game::identify(&hash);
+    match known_build {
         Some(build) => println!("build          {} ({hash})", build.label),
         None => println!("build          unknown ({hash})"),
     }
+    if let Some(build) = known_build {
+        let pkg_dir = exe.parent().unwrap_or(Path::new("."));
+        let skip = std::env::var(SKIP_FILE_CHECK_ENV).ok();
+        check_package_files(build, pkg_dir, execute, skip.as_deref())?;
+        if execute {
+            check_archives(pkg_dir, build.archives)?;
+        }
+    }
 
-    // A 1440p output instead of the Series X's 4K one (`native_1440p`): the
+    // A 1440p-class output instead of the Series X's 4K one (`native_1440p`): the
     // patched image goes to a folder of its own, beside the stock one.
     let render_1080p = std::env::var("VICTORY_RENDER_1080P").as_deref() == Ok("1");
     let native_1440p = render_1080p || std::env::var("VICTORY_NATIVE_1440P").as_deref() == Ok("1");
@@ -168,34 +318,32 @@ pub fn run(
             "1440p output needs the Series X profile"
         );
         let (w, h) = native_1440p::prepare(&mut prepared, render_1080p).map_err(|e| {
-            if victory_game::identify(&hash).is_some() {
+            if known_build.is_some() {
                 e
             } else {
                 e.context(changed_copy(exe))
             }
         })?;
+        let (out_w, out_h) = (native_1440p::width(), native_1440p::height());
         // SAFETY: nothing else runs yet; the title and the display mode list
         // read these later.
         unsafe {
-            std::env::set_var(
-                "VICTORY_DISPLAY_MODE",
-                format!("{}x{}", native_1440p::WIDTH, native_1440p::HEIGHT),
-            );
+            std::env::set_var("VICTORY_DISPLAY_MODE", format!("{out_w}x{out_h}"));
             std::env::set_var("VICTORY_NATIVE_1440P", "1");
         }
-        println!(
-            "display        {}x{} SDR, scene {w}x{h}",
-            native_1440p::WIDTH,
-            native_1440p::HEIGHT
-        );
-        cfg.cache_subdir(if render_1080p {
-            "images/1080p-to-1440p-sdr"
-        } else {
-            "images/native-1440p-sdr"
-        })?
+        println!("display        {out_w}x{out_h} SDR, scene {w}x{h}");
+        let sub = match (render_1080p, (out_w, out_h)) {
+            (true, (2560, 1440)) => "images/1080p-to-1440p-sdr".to_owned(),
+            (false, (2560, 1440)) => "images/native-1440p-sdr".to_owned(),
+            (true, _) => format!("images/1080p-to-{out_w}x{out_h}-sdr"),
+            (false, _) => format!("images/native-{out_w}x{out_h}-sdr"),
+        };
+        cfg.cache_subdir(&sub)?
     } else {
         cfg.cache_subdir("images")?
     };
+    let named_cache = std::env::var_os("VICTORY_CACHE_DIR").is_some_and(|v| !v.is_empty());
+    clear_stale_shaders(&cfg.cache_dir, named_cache);
     victory_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?);
     let image = victory_loader::load(&prepared, &images)?;
     // The program is mapped from the copy `load` wrote: the file's bytes
@@ -346,6 +494,7 @@ pub fn run(
         println!("not executing (pass --execute to start the title)");
         return Ok(());
     }
+    keep_ram();
     victory_loader::report_crashes();
     victory_loader::log_crashes_to(temp.with_file_name("crashes.log"));
     victory_hle::runtime::use_console_timers();
@@ -581,6 +730,93 @@ fn quiet_title_watchdog(base: usize, size: usize) {
 
 #[cfg(not(windows))]
 fn quiet_title_watchdog(_: usize, _: usize) {}
+
+const TRANSLATOR_MARK: &str = "translator.txt";
+
+fn dir_size(dir: &Path) -> u64 {
+    let Ok(entries) = std::fs::read_dir(dir) else { return 0 };
+    entries
+        .flatten()
+        .map(|e| match e.file_type() {
+            Ok(t) if t.is_dir() => dir_size(&e.path()),
+            Ok(t) if t.is_file() => e.metadata().map_or(0, |m| m.len()),
+            _ => 0,
+        })
+        .sum()
+}
+
+/// Deletes `shaders` and `pipelines` under `cache_dir` and returns freed bytes.
+pub(crate) fn clear_shaders(cache_dir: &Path) -> Result<u64> {
+    let mut freed = 0u64;
+    for folder in ["shaders", "pipelines"] {
+        let dir = cache_dir.join(folder);
+        if dir.is_dir() {
+            freed += dir_size(&dir);
+            std::fs::remove_dir_all(&dir)?;
+        }
+    }
+    Ok(freed)
+}
+
+#[cfg(any(windows, test))]
+fn clear_stale_shaders(cache_dir: &Path, named_cache: bool) {
+    if named_cache || std::env::var_os("VICTORY_KEEP_OLD_SHADERS").is_some_and(|v| v == "1") {
+        return;
+    }
+    let Some(id) = victory_hle::modules::d3d12x::shader_translator_id() else { return };
+    let mark = cache_dir.join(TRANSLATOR_MARK);
+    if std::fs::read_to_string(&mark).ok().as_deref().map(str::trim) == Some(id.as_str()) {
+        return;
+    }
+    let shaders = cache_dir.join("shaders");
+    if shaders.is_dir() {
+        let freed = dir_size(&shaders);
+        match std::fs::remove_dir_all(&shaders) {
+            Ok(()) => println!(
+                "shader cache: translator changed; cleared stale cache ({:.1} MB freed)",
+                freed as f64 / 1e6
+            ),
+            Err(e) => eprintln!("shader cache: failed to clear stale shaders: {e}"),
+        }
+    }
+    let _ = std::fs::create_dir_all(cache_dir);
+    let _ = std::fs::write(&mark, &id);
+}
+
+/// `VICTORY_KEEP_RAM_GB=<n>`: sets a hard minimum working-set floor in RAM so
+/// Windows does not trim active title memory to the page file under pressure.
+#[cfg(windows)]
+fn keep_ram() {
+    let Some(gb) = std::env::var("VICTORY_KEEP_RAM_GB")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|gb| *gb > 0)
+    else {
+        return;
+    };
+    unsafe extern "system" {
+        fn GetCurrentProcess() -> isize;
+        fn SetProcessWorkingSetSizeEx(process: isize, min: usize, max: usize, flags: u32) -> i32;
+        fn GetLastError() -> u32;
+    }
+    // QUOTA_LIMITS_HARDWS_MIN_ENABLE (0x1) | QUOTA_LIMITS_HARDWS_MAX_DISABLE (0x8).
+    const FLAGS: u32 = 0x1 | 0x8;
+    let min = gb << 30;
+    // SAFETY: our own process's pseudo handle and plain sizes.
+    let (ok, error) = unsafe {
+        let ok = SetProcessWorkingSetSizeEx(GetCurrentProcess(), min, min.saturating_mul(2), FLAGS) != 0;
+        (ok, if ok { 0 } else { GetLastError() })
+    };
+    if ok {
+        println!("Memory: at least {gb} GB of the game's memory is kept in RAM (VICTORY_KEEP_RAM_GB).");
+    } else {
+        println!("Memory: Windows refused to keep {gb} GB in RAM (error {error}); running without it.");
+    }
+}
+
+#[cfg(not(windows))]
+#[allow(dead_code)]
+fn keep_ram() {}
 
 /// Debugging aid: `VICTORY_POKE=<rva>:<byte>,...` (hex) writes the byte at
 /// each title+rva twice a second. A title that ends itself when its main

@@ -58,13 +58,32 @@ fn refresh_in_runs() -> bool {
 }
 
 /// Keeps translated shaders in `dir` from now on.
+/// `VICTORY_SHADER_CACHE_DAYS=n`: entries not used for `n` days are removed
+/// on a background thread.
 pub fn use_shader_cache(dir: PathBuf) {
     match Cache::open(dir) {
         Ok(cache) => {
+            let days = std::env::var("VICTORY_SHADER_CACHE_DAYS")
+                .ok()
+                .and_then(|v| v.parse::<u64>().ok());
+            if let Some(days) = days.filter(|&d| d > 0) {
+                let cache = cache.clone();
+                let max_age = std::time::Duration::from_secs(days * 24 * 60 * 60);
+                let _ = std::thread::Builder::new()
+                    .name("shader cache prune".into())
+                    .spawn(move || {
+                        cache.prune(max_age);
+                    });
+            }
             let _ = CACHE.set(cache);
         }
         Err(e) => tracing::warn!(error = %e, "no shader cache"),
     }
+}
+
+/// Identifier of this build's shader translation version and entry format.
+pub fn translator_id() -> String {
+    format!("v{} f{}", victory_shader::TRANSLATOR_VERSION, FORMAT)
 }
 
 /// Shaders found in the cache and translated since the start.

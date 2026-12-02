@@ -2,6 +2,7 @@ use std::fs::File;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, Result};
 
@@ -38,7 +39,15 @@ impl Cache {
         let root = root.into();
         victory_core::ensure_outside_repo(&root)?;
         std::fs::create_dir_all(&root).with_context(|| format!("creating {}", root.display()))?;
+        let _ = File::create_new(root.join(TOUCHED_SINCE));
         Ok(Cache { root })
+    }
+
+    /// Marks an entry read without [`Cache::get_or_convert`] used, for [`Cache::prune`].
+    pub fn mark_used(path: &Path) {
+        if let Ok(meta) = std::fs::metadata(path) {
+            touch(path, &meta);
+        }
     }
 
     pub fn path_for(&self, key: &CacheKey) -> PathBuf {
@@ -50,8 +59,11 @@ impl Cache {
     pub fn get_or_convert(&self, converter: &dyn Converter, input: &[u8]) -> Result<PathBuf> {
         let key = CacheKey::new(converter, input);
         let path = self.path_for(&key);
-        if path.is_file() {
+        if let Ok(meta) = std::fs::metadata(&path)
+            && meta.is_file()
+        {
             tracing::trace!(converter = converter.id(), key = %key.to_hex(), "cache hit");
+            touch(&path, &meta);
             return Ok(path);
         }
         let output = converter
@@ -69,6 +81,55 @@ impl Cache {
         }
         published?;
         Ok(path)
+    }
+
+    /// Removes entries not used for `max_age`, and returns `(kept, pruned)`.
+    pub fn prune(&self, max_age: Duration) -> (u64, u64) {
+        let (mut kept, mut pruned) = (0, 0);
+        let since = self.root.join(TOUCHED_SINCE);
+        let age = |path: &Path| {
+            std::fs::metadata(path)
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| t.elapsed().ok())
+        };
+        if age(&since).is_none() {
+            let _ = File::create_new(&since);
+        }
+        let ready = age(&since).is_some_and(|a| a >= max_age);
+        for dir in std::fs::read_dir(&self.root).into_iter().flatten().flatten() {
+            if !dir.file_type().is_ok_and(|t| t.is_dir()) {
+                continue;
+            }
+            for entry in std::fs::read_dir(dir.path()).into_iter().flatten().flatten() {
+                let staging = entry.file_name().to_string_lossy().starts_with(".tmp-");
+                let old = !staging && ready && age(&entry.path()).is_some_and(|a| a > max_age);
+                if old && std::fs::remove_file(entry.path()).is_ok() {
+                    pruned += 1;
+                } else {
+                    kept += 1;
+                }
+            }
+        }
+        tracing::info!(kept, pruned, "cache pruned");
+        (kept, pruned)
+    }
+}
+
+/// Created in a cache's folder when hit tracking begins.
+const TOUCHED_SINCE: &str = "touched-since";
+
+/// Marks a hit entry used, for [`Cache::prune`]. Once a day at most.
+fn touch(path: &Path, meta: &std::fs::Metadata) {
+    const DAY: Duration = Duration::from_secs(24 * 60 * 60);
+    if meta
+        .modified()
+        .ok()
+        .and_then(|t| t.elapsed().ok())
+        .is_some_and(|a| a > DAY)
+        && let Ok(file) = File::options().write(true).open(path)
+    {
+        let _ = file.set_modified(SystemTime::now());
     }
 }
 
@@ -232,5 +293,24 @@ mod tests {
     fn refuses_cache_inside_repo() {
         let inside = Path::new(env!("CARGO_MANIFEST_DIR")).join("cache");
         assert!(Cache::open(inside).is_err());
+    }
+
+    #[test]
+    fn prune_removes_expired_entries_and_keeps_fresh() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = Cache::open(tmp.path().join("cache")).unwrap();
+        let conv = Upper {
+            version: 1,
+            runs: AtomicUsize::new(0),
+        };
+        let old = cache.get_or_convert(&conv, b"old-key").unwrap();
+        let fresh = cache.get_or_convert(&conv, b"fresh-key").unwrap();
+        let back = SystemTime::now() - Duration::from_secs(120);
+        for p in [tmp.path().join("cache").join(TOUCHED_SINCE), old.clone()] {
+            File::options().write(true).open(&p).unwrap().set_modified(back).unwrap();
+        }
+        assert_eq!(cache.prune(Duration::from_secs(60)), (1, 1));
+        assert!(!old.exists());
+        assert!(fresh.is_file());
     }
 }

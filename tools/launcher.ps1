@@ -187,6 +187,7 @@ function Get-DefaultSettings {
         BcpackTables       = ""
         BinDir             = ""
         DataDir            = ""
+        VictoryHome        = ""
         RunsDir            = ""
         DxilProbe          = ""
         ShaderStore        = ""
@@ -194,24 +195,37 @@ function Get-DefaultSettings {
         RenderPatch        = "render-1080p"
         DisplayMode        = ""
         WindowDisplay      = ""
+        NativeSize         = ""
+        NativeWide         = $false
         FrameIntervalMs    = ""
+        FrameIntervalDraws = ""
         ShaderOverlay      = $true
         Gamertag           = ""
         DspGain            = ""
         HostGpu            = "nvidia"
+        Adapter            = ""
         LazyCommitMb       = "4"
         GttBudgetGb        = ""
+        VramBudgetMb       = ""
+        KeepRamGb          = ""
         LazyUnbind         = $false
         LazyUnbindMs       = "1000"
         PipeThreads        = ""
         RecThreads         = ""
         ShaderLoopLimit    = "4096"
+        ShaderCacheDays    = ""
+        LeaveOut           = ""
+        KeepOldShaders     = $false
         BuildJobs          = "6"
         WarmStore          = $true
         AutoPress          = $false
+        StrictHle          = $false
+        AllowModded        = $false
+        SkipFileCheck      = $false
+        SkipArchiveCheck   = $false
+        KeepTitleWatchdog  = $false
         RunSecs            = "0"
         Unimplemented      = "trap"
-        StrictHle          = $false
         TitleArgs          = ""
         VkbStats           = $true
         VkbStrict          = $false
@@ -265,6 +279,7 @@ function Apply-LocalConfToSettings([System.Collections.IDictionary]$s, [string]$
     if ($envMap.ContainsKey("VKTORY_TITLE_EXE"))       { $s.TitleExe = $envMap["VKTORY_TITLE_EXE"]; $known["VKTORY_TITLE_EXE"] = $true }
     if ($envMap.ContainsKey("VICTORY_BCPACK_TABLES"))  { $s.BcpackTables = $envMap["VICTORY_BCPACK_TABLES"]; $known["VICTORY_BCPACK_TABLES"] = $true }
     if ($envMap.ContainsKey("VKTORY_BIN"))             { $s.BinDir = $envMap["VKTORY_BIN"]; $known["VKTORY_BIN"] = $true }
+    if ($envMap.ContainsKey("VICTORY_HOME"))           { $s.VictoryHome = $envMap["VICTORY_HOME"]; $known["VICTORY_HOME"] = $true }
     if ($envMap.ContainsKey("VKTORY_DATA"))            { $s.DataDir = $envMap["VKTORY_DATA"]; $known["VKTORY_DATA"] = $true }
     if ($envMap.ContainsKey("VKTORY_RUNS"))            { $s.RunsDir = $envMap["VKTORY_RUNS"]; $known["VKTORY_RUNS"] = $true }
     if ($envMap.ContainsKey("VKB_DXIL_PROBE"))         { $s.DxilProbe = $envMap["VKB_DXIL_PROBE"]; $known["VKB_DXIL_PROBE"] = $true }
@@ -287,21 +302,34 @@ function Apply-LocalConfToSettings([System.Collections.IDictionary]$s, [string]$
         }
         $known["VICTORY_DISPLAY"] = $true
     }
-    if ($envMap.ContainsKey("VICTORY_FRAME_INTERVAL_MS")) { $s.FrameIntervalMs = $envMap["VICTORY_FRAME_INTERVAL_MS"]; $known["VICTORY_FRAME_INTERVAL_MS"] = $true }
-    if ($envMap.ContainsKey("VKB_SHADER_OVERLAY"))        { $s.ShaderOverlay = ($envMap["VKB_SHADER_OVERLAY"] -ne "0"); $known["VKB_SHADER_OVERLAY"] = $true }
-    if ($envMap.ContainsKey("VICTORY_GAMERTAG"))          { $s.Gamertag = $envMap["VICTORY_GAMERTAG"]; $known["VICTORY_GAMERTAG"] = $true }
-    if ($envMap.ContainsKey("VICTORY_DSP_GAIN"))          { $s.DspGain = $envMap["VICTORY_DSP_GAIN"]; $known["VICTORY_DSP_GAIN"] = $true }
+    if ($envMap.ContainsKey("VICTORY_NATIVE_SIZE"))          { $s.NativeSize = $envMap["VICTORY_NATIVE_SIZE"]; $known["VICTORY_NATIVE_SIZE"] = $true }
+    if ($envMap.ContainsKey("VICTORY_NATIVE_WIDE"))          { $s.NativeWide = ($envMap["VICTORY_NATIVE_WIDE"] -eq "1"); $known["VICTORY_NATIVE_WIDE"] = $true }
+    if ($envMap.ContainsKey("VICTORY_FRAME_INTERVAL_MS"))    { $s.FrameIntervalMs = $envMap["VICTORY_FRAME_INTERVAL_MS"]; $known["VICTORY_FRAME_INTERVAL_MS"] = $true }
+    if ($envMap.ContainsKey("VICTORY_FRAME_INTERVAL_DRAWS")) { $s.FrameIntervalDraws = $envMap["VICTORY_FRAME_INTERVAL_DRAWS"]; $known["VICTORY_FRAME_INTERVAL_DRAWS"] = $true }
+    if ($envMap.ContainsKey("VKB_SHADER_OVERLAY"))           { $s.ShaderOverlay = ($envMap["VKB_SHADER_OVERLAY"] -ne "0"); $known["VKB_SHADER_OVERLAY"] = $true }
+    if ($envMap.ContainsKey("VICTORY_GAMERTAG"))             { $s.Gamertag = $envMap["VICTORY_GAMERTAG"]; $known["VICTORY_GAMERTAG"] = $true }
+    if ($envMap.ContainsKey("VICTORY_DSP_GAIN"))             { $s.DspGain = $envMap["VICTORY_DSP_GAIN"]; $known["VICTORY_DSP_GAIN"] = $true }
     if ($envMap.ContainsKey("VICTORY_HOST_GPU") -and $envMap["VICTORY_HOST_GPU"] -in @("nvidia", "amd")) {
         $s.HostGpu = $envMap["VICTORY_HOST_GPU"]; $known["VICTORY_HOST_GPU"] = $true
     }
-    if ($envMap.ContainsKey("UMEM_LAZY_COMMIT_MB"))       { $s.LazyCommitMb = $envMap["UMEM_LAZY_COMMIT_MB"]; $known["UMEM_LAZY_COMMIT_MB"] = $true }
-    if ($envMap.ContainsKey("VKB_GTT_BUDGET_GB"))         { $s.GttBudgetGb = $envMap["VKB_GTT_BUDGET_GB"]; $known["VKB_GTT_BUDGET_GB"] = $true }
-    if ($envMap.ContainsKey("UMEM_LAZY_UNBIND"))          { $s.LazyUnbind = ($envMap["UMEM_LAZY_UNBIND"] -eq "1"); $known["UMEM_LAZY_UNBIND"] = $true }
-    if ($envMap.ContainsKey("UMEM_LAZY_UNBIND_MS"))       { $s.LazyUnbindMs = $envMap["UMEM_LAZY_UNBIND_MS"]; $known["UMEM_LAZY_UNBIND_MS"] = $true }
-    if ($envMap.ContainsKey("VKB_PIPE_THREADS"))          { $s.PipeThreads = $envMap["VKB_PIPE_THREADS"]; $known["VKB_PIPE_THREADS"] = $true }
-    if ($envMap.ContainsKey("VKB_REC_THREADS"))           { $s.RecThreads = $envMap["VKB_REC_THREADS"]; $known["VKB_REC_THREADS"] = $true }
-    if ($envMap.ContainsKey("VICTORY_SHADER_LOOP_LIMIT")) { $s.ShaderLoopLimit = $envMap["VICTORY_SHADER_LOOP_LIMIT"]; $known["VICTORY_SHADER_LOOP_LIMIT"] = $true }
-    if ($envMap.ContainsKey("VKTORY_JOBS"))               { $s.BuildJobs = $envMap["VKTORY_JOBS"]; $known["VKTORY_JOBS"] = $true }
+    if ($envMap.ContainsKey("VICTORY_ADAPTER"))              { $s.Adapter = $envMap["VICTORY_ADAPTER"]; $known["VICTORY_ADAPTER"] = $true }
+    if ($envMap.ContainsKey("UMEM_LAZY_COMMIT_MB"))          { $s.LazyCommitMb = $envMap["UMEM_LAZY_COMMIT_MB"]; $known["UMEM_LAZY_COMMIT_MB"] = $true }
+    if ($envMap.ContainsKey("VKB_GTT_BUDGET_GB"))            { $s.GttBudgetGb = $envMap["VKB_GTT_BUDGET_GB"]; $known["VKB_GTT_BUDGET_GB"] = $true }
+    if ($envMap.ContainsKey("VICTORY_VRAM_BUDGET_MB"))       { $s.VramBudgetMb = $envMap["VICTORY_VRAM_BUDGET_MB"]; $known["VICTORY_VRAM_BUDGET_MB"] = $true }
+    if ($envMap.ContainsKey("VICTORY_KEEP_RAM_GB"))          { $s.KeepRamGb = $envMap["VICTORY_KEEP_RAM_GB"]; $known["VICTORY_KEEP_RAM_GB"] = $true }
+    if ($envMap.ContainsKey("UMEM_LAZY_UNBIND"))             { $s.LazyUnbind = ($envMap["UMEM_LAZY_UNBIND"] -eq "1"); $known["UMEM_LAZY_UNBIND"] = $true }
+    if ($envMap.ContainsKey("UMEM_LAZY_UNBIND_MS"))          { $s.LazyUnbindMs = $envMap["UMEM_LAZY_UNBIND_MS"]; $known["UMEM_LAZY_UNBIND_MS"] = $true }
+    if ($envMap.ContainsKey("VKB_PIPE_THREADS"))             { $s.PipeThreads = $envMap["VKB_PIPE_THREADS"]; $known["VKB_PIPE_THREADS"] = $true }
+    if ($envMap.ContainsKey("VKB_REC_THREADS"))              { $s.RecThreads = $envMap["VKB_REC_THREADS"]; $known["VKB_REC_THREADS"] = $true }
+    if ($envMap.ContainsKey("VICTORY_SHADER_LOOP_LIMIT"))    { $s.ShaderLoopLimit = $envMap["VICTORY_SHADER_LOOP_LIMIT"]; $known["VICTORY_SHADER_LOOP_LIMIT"] = $true }
+    if ($envMap.ContainsKey("VICTORY_SHADER_CACHE_DAYS"))    { $s.ShaderCacheDays = $envMap["VICTORY_SHADER_CACHE_DAYS"]; $known["VICTORY_SHADER_CACHE_DAYS"] = $true }
+    if ($envMap.ContainsKey("VICTORY_LEAVE_OUT"))            { $s.LeaveOut = $envMap["VICTORY_LEAVE_OUT"]; $known["VICTORY_LEAVE_OUT"] = $true }
+    if ($envMap.ContainsKey("VICTORY_KEEP_OLD_SHADERS"))     { $s.KeepOldShaders = ($envMap["VICTORY_KEEP_OLD_SHADERS"] -eq "1"); $known["VICTORY_KEEP_OLD_SHADERS"] = $true }
+    if ($envMap.ContainsKey("VICTORY_ALLOW_MODDED"))         { $s.AllowModded = ($envMap["VICTORY_ALLOW_MODDED"] -eq "1"); $known["VICTORY_ALLOW_MODDED"] = $true }
+    if ($envMap.ContainsKey("VICTORY_SKIP_FILE_CHECK"))      { $s.SkipFileCheck = ($envMap["VICTORY_SKIP_FILE_CHECK"] -eq "1"); $known["VICTORY_SKIP_FILE_CHECK"] = $true }
+    if ($envMap.ContainsKey("VICTORY_ARCHIVE_CHECK"))        { $s.SkipArchiveCheck = ($envMap["VICTORY_ARCHIVE_CHECK"] -eq "0"); $known["VICTORY_ARCHIVE_CHECK"] = $true }
+    if ($envMap.ContainsKey("VICTORY_TITLE_WATCHDOG"))       { $s.KeepTitleWatchdog = ($envMap["VICTORY_TITLE_WATCHDOG"] -eq "1"); $known["VICTORY_TITLE_WATCHDOG"] = $true }
+    if ($envMap.ContainsKey("VKTORY_JOBS"))                  { $s.BuildJobs = $envMap["VKTORY_JOBS"]; $known["VKTORY_JOBS"] = $true }
     if ($envMap.ContainsKey("STORE_WARM"))                { $s.WarmStore = ($envMap["STORE_WARM"] -ne "0"); $known["STORE_WARM"] = $true }
     if ($envMap.ContainsKey("AUTOPRESS"))                 { $s.AutoPress = ($envMap["AUTOPRESS"] -ne "0"); $known["AUTOPRESS"] = $true }
     if ($envMap.ContainsKey("VKB_STATS"))                 { $s.VkbStats = ($envMap["VKB_STATS"] -ne "0"); $known["VKB_STATS"] = $true }
@@ -363,7 +391,8 @@ function Load-InitialSettings {
 }
 
 function Resolve-EffectivePaths([System.Collections.IDictionary]$s) {
-    $dataDir = if ($s.DataDir -and $s.DataDir.Trim()) { $s.DataDir.Trim() } else { $DefaultDataDir }
+    $homeDir = if ($s.VictoryHome -and $s.VictoryHome.Trim()) { $s.VictoryHome.Trim() } else { $DefaultDataDir }
+    $dataDir = if ($s.DataDir -and $s.DataDir.Trim()) { $s.DataDir.Trim() } else { $homeDir }
     $binDir  = if ($s.BinDir  -and $s.BinDir.Trim())  { $s.BinDir.Trim()  } else { Join-Path $dataDir "bin" }
     $runsDir = if ($s.RunsDir -and $s.RunsDir.Trim()) { $s.RunsDir.Trim() } else { Join-Path $dataDir "runs" }
     $probe = if ($s.DxilProbe -and $s.DxilProbe.Trim()) {
@@ -471,13 +500,18 @@ function Build-LaunchSpec([System.Collections.IDictionary]$s) {
 
     $envSet = @{}
     $managedClear = @(
-        "VKTORY_GAME_DIR", "VKTORY_TITLE_EXE", "VICTORY_BCPACK_TABLES",
+        "VKTORY_GAME_DIR", "VKTORY_TITLE_EXE", "VICTORY_BCPACK_TABLES", "VICTORY_HOME",
         "VKTORY_BIN", "VKTORY_DATA", "VKTORY_RUNS", "VKB_DXIL_PROBE", "VKB_SHADER_STORE",
         "VKTORY_CONSOLE", "VICTORY_RENDER_1080P", "VICTORY_NATIVE_1440P",
-        "VICTORY_DISPLAY_MODE", "VICTORY_DISPLAY", "VICTORY_FRAME_INTERVAL_MS", "VKB_SHADER_OVERLAY",
-        "VICTORY_GAMERTAG", "VICTORY_DSP_GAIN", "VICTORY_HOST_GPU",
-        "UMEM_LAZY_COMMIT_MB", "VKB_GTT_BUDGET_GB", "UMEM_LAZY_UNBIND", "UMEM_LAZY_UNBIND_MS",
-        "VKB_PIPE_THREADS", "VKB_REC_THREADS", "VICTORY_SHADER_LOOP_LIMIT", "VKTORY_JOBS",
+        "VICTORY_NATIVE_SIZE", "VICTORY_NATIVE_WIDE",
+        "VICTORY_DISPLAY_MODE", "VICTORY_DISPLAY", "VICTORY_FRAME_INTERVAL_MS", "VICTORY_FRAME_INTERVAL_DRAWS",
+        "VKB_SHADER_OVERLAY", "VICTORY_GAMERTAG", "VICTORY_DSP_GAIN",
+        "VICTORY_HOST_GPU", "VICTORY_ADAPTER",
+        "UMEM_LAZY_COMMIT_MB", "VKB_GTT_BUDGET_GB", "VICTORY_VRAM_BUDGET_MB", "VICTORY_KEEP_RAM_GB",
+        "UMEM_LAZY_UNBIND", "UMEM_LAZY_UNBIND_MS",
+        "VKB_PIPE_THREADS", "VKB_REC_THREADS", "VICTORY_SHADER_LOOP_LIMIT",
+        "VICTORY_SHADER_CACHE_DAYS", "VICTORY_LEAVE_OUT", "VICTORY_KEEP_OLD_SHADERS", "VKTORY_JOBS",
+        "VICTORY_ALLOW_MODDED", "VICTORY_SKIP_FILE_CHECK", "VICTORY_ARCHIVE_CHECK", "VICTORY_TITLE_WATCHDOG",
         "STORE_WARM", "AUTOPRESS", "VKB_STATS", "VKB_STRICT", "UMEM_STRICT",
         "VKB_SYNC_OPS", "VKB_SYNC", "VKB_NO_PIPELINE_CACHE", "VKB_LAT", "UMEM_MEMREPORT",
         "RUST_LOG"
@@ -495,6 +529,7 @@ function Build-LaunchSpec([System.Collections.IDictionary]$s) {
     & $setIfNonEmpty "VKTORY_GAME_DIR"       $s.GameDir
     & $setIfNonEmpty "VKTORY_TITLE_EXE"      $s.TitleExe
     & $setIfNonEmpty "VICTORY_BCPACK_TABLES" $s.BcpackTables
+    & $setIfNonEmpty "VICTORY_HOME"          $s.VictoryHome
     & $setIfNonEmpty "VKTORY_BIN"            $s.BinDir
     & $setIfNonEmpty "VKTORY_DATA"           $s.DataDir
     & $setIfNonEmpty "VKTORY_RUNS"           $s.RunsDir
@@ -507,26 +542,39 @@ function Build-LaunchSpec([System.Collections.IDictionary]$s) {
     } elseif ($s.RenderPatch -eq "native-1440p") {
         $envSet["VICTORY_NATIVE_1440P"] = "1"
     }
-    & $setIfNonEmpty "VICTORY_DISPLAY_MODE"      $s.DisplayMode
-    & $setIfNonEmpty "VICTORY_DISPLAY"           $s.WindowDisplay
-    & $setIfNonEmpty "VICTORY_FRAME_INTERVAL_MS" $s.FrameIntervalMs
+    & $setIfNonEmpty "VICTORY_NATIVE_SIZE"          $s.NativeSize
+    if ([bool]$s.NativeWide) { $envSet["VICTORY_NATIVE_WIDE"] = "1" }
+    & $setIfNonEmpty "VICTORY_DISPLAY_MODE"         $s.DisplayMode
+    & $setIfNonEmpty "VICTORY_DISPLAY"              $s.WindowDisplay
+    & $setIfNonEmpty "VICTORY_FRAME_INTERVAL_MS"    $s.FrameIntervalMs
+    & $setIfNonEmpty "VICTORY_FRAME_INTERVAL_DRAWS" $s.FrameIntervalDraws
     if (-not [bool]$s.ShaderOverlay) {
         $envSet["VKB_SHADER_OVERLAY"] = "0"
     }
-    & $setIfNonEmpty "VICTORY_GAMERTAG"          $s.Gamertag
-    & $setIfNonEmpty "VICTORY_DSP_GAIN"          $s.DspGain
+    & $setIfNonEmpty "VICTORY_GAMERTAG"             $s.Gamertag
+    & $setIfNonEmpty "VICTORY_DSP_GAIN"             $s.DspGain
 
-    & $setIfNonEmpty "VICTORY_HOST_GPU"          $s.HostGpu
-    & $setIfNonEmpty "UMEM_LAZY_COMMIT_MB"       $s.LazyCommitMb
-    & $setIfNonEmpty "VKB_GTT_BUDGET_GB"         $s.GttBudgetGb
+    & $setIfNonEmpty "VICTORY_HOST_GPU"             $s.HostGpu
+    & $setIfNonEmpty "VICTORY_ADAPTER"              $s.Adapter
+    & $setIfNonEmpty "UMEM_LAZY_COMMIT_MB"          $s.LazyCommitMb
+    & $setIfNonEmpty "VKB_GTT_BUDGET_GB"            $s.GttBudgetGb
+    & $setIfNonEmpty "VICTORY_VRAM_BUDGET_MB"       $s.VramBudgetMb
+    & $setIfNonEmpty "VICTORY_KEEP_RAM_GB"          $s.KeepRamGb
     if ([bool]$s.LazyUnbind) {
         $envSet["UMEM_LAZY_UNBIND"] = "1"
         & $setIfNonEmpty "UMEM_LAZY_UNBIND_MS" $s.LazyUnbindMs
     }
-    & $setIfNonEmpty "VKB_PIPE_THREADS"          $s.PipeThreads
-    & $setIfNonEmpty "VKB_REC_THREADS"           $s.RecThreads
-    & $setIfNonEmpty "VICTORY_SHADER_LOOP_LIMIT" $s.ShaderLoopLimit
-    & $setIfNonEmpty "VKTORY_JOBS"               $s.BuildJobs
+    & $setIfNonEmpty "VKB_PIPE_THREADS"             $s.PipeThreads
+    & $setIfNonEmpty "VKB_REC_THREADS"              $s.RecThreads
+    & $setIfNonEmpty "VICTORY_SHADER_LOOP_LIMIT"    $s.ShaderLoopLimit
+    & $setIfNonEmpty "VICTORY_SHADER_CACHE_DAYS"    $s.ShaderCacheDays
+    & $setIfNonEmpty "VICTORY_LEAVE_OUT"            $s.LeaveOut
+    if ([bool]$s.KeepOldShaders)    { $envSet["VICTORY_KEEP_OLD_SHADERS"] = "1" }
+    if ([bool]$s.AllowModded)       { $envSet["VICTORY_ALLOW_MODDED"] = "1" }
+    if ([bool]$s.SkipFileCheck)     { $envSet["VICTORY_SKIP_FILE_CHECK"] = "1" }
+    if ([bool]$s.SkipArchiveCheck)  { $envSet["VICTORY_ARCHIVE_CHECK"] = "0" }
+    if ([bool]$s.KeepTitleWatchdog) { $envSet["VICTORY_TITLE_WATCHDOG"] = "1" }
+    & $setIfNonEmpty "VKTORY_JOBS"                  $s.BuildJobs
 
     $envSet["STORE_WARM"] = if ([bool]$s.WarmStore) { "1" } else { "0" }
     $envSet["AUTOPRESS"]  = if ([bool]$s.AutoPress) { "1" } else { "0" }
@@ -615,6 +663,7 @@ function Format-LocalConfScript([System.Collections.IDictionary]$s) {
     & $addVar "VKTORY_TITLE_EXE"       $s.TitleExe
     & $addVar "VICTORY_BCPACK_TABLES"  $s.BcpackTables
     & $addVar "VKTORY_BIN"             $s.BinDir
+    & $addVar "VICTORY_HOME"           $s.VictoryHome
     & $addVar "VKTORY_DATA"            $s.DataDir
     & $addVar "VKTORY_RUNS"            $s.RunsDir
     & $addVar "VKB_DXIL_PROBE"         $s.DxilProbe
@@ -625,23 +674,36 @@ function Format-LocalConfScript([System.Collections.IDictionary]$s) {
     } elseif ($s.RenderPatch -eq "native-1440p") {
         & $addVar "VICTORY_NATIVE_1440P" "1"
     }
-    & $addVar "VICTORY_DISPLAY_MODE"      $s.DisplayMode
-    & $addVar "VICTORY_DISPLAY"           $s.WindowDisplay
-    & $addVar "VICTORY_FRAME_INTERVAL_MS" $s.FrameIntervalMs
-    if (-not [bool]$s.ShaderOverlay) { & $addVar "VKB_SHADER_OVERLAY" "0" }
-    & $addVar "VICTORY_GAMERTAG"          $s.Gamertag
-    & $addVar "VICTORY_DSP_GAIN"          $s.DspGain
-    & $addVar "VICTORY_HOST_GPU"          $s.HostGpu
-    & $addVar "UMEM_LAZY_COMMIT_MB"       $s.LazyCommitMb
-    & $addVar "VKB_GTT_BUDGET_GB"         $s.GttBudgetGb
+    & $addVar "VICTORY_NATIVE_SIZE"          $s.NativeSize
+    if ([bool]$s.NativeWide)                 { & $addVar "VICTORY_NATIVE_WIDE" "1" }
+    & $addVar "VICTORY_DISPLAY_MODE"         $s.DisplayMode
+    & $addVar "VICTORY_DISPLAY"              $s.WindowDisplay
+    & $addVar "VICTORY_FRAME_INTERVAL_MS"    $s.FrameIntervalMs
+    & $addVar "VICTORY_FRAME_INTERVAL_DRAWS" $s.FrameIntervalDraws
+    if (-not [bool]$s.ShaderOverlay)         { & $addVar "VKB_SHADER_OVERLAY" "0" }
+    & $addVar "VICTORY_GAMERTAG"             $s.Gamertag
+    & $addVar "VICTORY_DSP_GAIN"             $s.DspGain
+    & $addVar "VICTORY_HOST_GPU"             $s.HostGpu
+    & $addVar "VICTORY_ADAPTER"              $s.Adapter
+    & $addVar "UMEM_LAZY_COMMIT_MB"          $s.LazyCommitMb
+    & $addVar "VKB_GTT_BUDGET_GB"            $s.GttBudgetGb
+    & $addVar "VICTORY_VRAM_BUDGET_MB"       $s.VramBudgetMb
+    & $addVar "VICTORY_KEEP_RAM_GB"          $s.KeepRamGb
     if ([bool]$s.LazyUnbind) {
         & $addVar "UMEM_LAZY_UNBIND" "1"
         & $addVar "UMEM_LAZY_UNBIND_MS" $s.LazyUnbindMs
     }
-    & $addVar "VKB_PIPE_THREADS"          $s.PipeThreads
-    & $addVar "VKB_REC_THREADS"           $s.RecThreads
-    & $addVar "VICTORY_SHADER_LOOP_LIMIT" $s.ShaderLoopLimit
-    & $addVar "VKTORY_JOBS"               $s.BuildJobs
+    & $addVar "VKB_PIPE_THREADS"             $s.PipeThreads
+    & $addVar "VKB_REC_THREADS"              $s.RecThreads
+    & $addVar "VICTORY_SHADER_LOOP_LIMIT"    $s.ShaderLoopLimit
+    & $addVar "VICTORY_SHADER_CACHE_DAYS"    $s.ShaderCacheDays
+    & $addVar "VICTORY_LEAVE_OUT"            $s.LeaveOut
+    if ([bool]$s.KeepOldShaders)             { & $addVar "VICTORY_KEEP_OLD_SHADERS" "1" }
+    if ([bool]$s.AllowModded)                { & $addVar "VICTORY_ALLOW_MODDED" "1" }
+    if ([bool]$s.SkipFileCheck)              { & $addVar "VICTORY_SKIP_FILE_CHECK" "1" }
+    if ([bool]$s.SkipArchiveCheck)           { & $addVar "VICTORY_ARCHIVE_CHECK" "0" }
+    if ([bool]$s.KeepTitleWatchdog)          { & $addVar "VICTORY_TITLE_WATCHDOG" "1" }
+    & $addVar "VKTORY_JOBS"                  $s.BuildJobs
     if (-not [bool]$s.WarmStore)          { & $addVar "STORE_WARM" "0" }
     if (-not [bool]$s.AutoPress)          { & $addVar "AUTOPRESS"  "0" }
     if (-not [bool]$s.VkbStats)           { & $addVar "VKB_STATS"  "0" }
@@ -831,6 +893,7 @@ $WindowXaml = @"
                                 <RowDefinition Height="Auto"/>
                                 <RowDefinition Height="Auto"/>
                                 <RowDefinition Height="Auto"/>
+                                <RowDefinition Height="Auto"/>
                             </Grid.RowDefinitions>
 
                             <Label Grid.Row="0" Grid.Column="0" Content="Game Folder (VKTORY_GAME_DIR)"/>
@@ -864,6 +927,10 @@ $WindowXaml = @"
                             <Label Grid.Row="7" Grid.Column="0" Content="Shader Store (VKB_SHADER_STORE)"/>
                             <TextBox x:Name="TxtShaderStore" Grid.Row="7" Grid.Column="1" Margin="4" ToolTip="Blank = default; 0 = disable shader store recording/warm-up"/>
                             <Button x:Name="BtnBrowseShaderStore" Grid.Row="7" Grid.Column="2" Content="Browse..." Margin="4"/>
+
+                            <Label Grid.Row="8" Grid.Column="0" Content="Victory Home Root (VICTORY_HOME)"/>
+                            <TextBox x:Name="TxtVictoryHome" Grid.Row="8" Grid.Column="1" Margin="4" ToolTip="Unified root for cache, data, settings, and runs (Blank = %LOCALAPPDATA%\victory)"/>
+                            <Button x:Name="BtnBrowseVictoryHome" Grid.Row="8" Grid.Column="2" Content="Browse..." Margin="4"/>
                         </Grid>
 
                         <GroupBox Header="Prerequisites Check">
@@ -887,6 +954,8 @@ $WindowXaml = @"
                                 <ColumnDefinition Width="*"/>
                             </Grid.ColumnDefinitions>
                             <Grid.RowDefinitions>
+                                <RowDefinition Height="Auto"/>
+                                <RowDefinition Height="Auto"/>
                                 <RowDefinition Height="Auto"/>
                                 <RowDefinition Height="Auto"/>
                                 <RowDefinition Height="Auto"/>
@@ -945,9 +1014,24 @@ $WindowXaml = @"
 
                             <Label Grid.Row="7" Grid.Column="0" Content="Audio DSP Gain (VICTORY_DSP_GAIN)"/>
                             <TextBox x:Name="TxtDspGain" Grid.Row="7" Grid.Column="1" Margin="4" ToolTip="Blank = 1"/>
+
+                            <Label Grid.Row="8" Grid.Column="0" Content="Custom Native Size (VICTORY_NATIVE_SIZE)"/>
+                            <ComboBox x:Name="CmbNativeSize" Grid.Row="8" Grid.Column="1" Margin="4" IsEditable="True" ToolTip="WxH multiples of 8 (1280..7680 x 720..4320); blank = 2560x1440">
+                                <ComboBoxItem Content="(Default — 2560x1440)" Tag=""/>
+                                <ComboBoxItem Content="2560x1440" Tag="2560x1440"/>
+                                <ComboBoxItem Content="3440x1440" Tag="3440x1440"/>
+                                <ComboBoxItem Content="1920x1080" Tag="1920x1080"/>
+                            </ComboBox>
+
+                            <Label Grid.Row="9" Grid.Column="0" Content="Frame Interval Draw Gate (VICTORY_FRAME_INTERVAL_DRAWS)"/>
+                            <ComboBox x:Name="CmbFrameIntervalDraws" Grid.Row="9" Grid.Column="1" Margin="4" IsEditable="True" ToolTip="Keep intros/menus at 30 FPS until a frame runs >= N draws (500 recommended)">
+                                <ComboBoxItem Content="(Off — Apply Interval Always)" Tag=""/>
+                                <ComboBoxItem Content="500 (World Frames Only)" Tag="500"/>
+                            </ComboBox>
                         </Grid>
 
-                        <CheckBox x:Name="ChkShaderOverlay" Content="Show 'Compiling shaders' overlay line (VKB_SHADER_OVERLAY; uncheck sets 0)" Margin="4,10,4,4"/>
+                        <CheckBox x:Name="ChkNativeWide" Content="Follow ultrawide monitor aspect at 1440p height (VICTORY_NATIVE_WIDE=1)" Margin="4,10,4,2"/>
+                        <CheckBox x:Name="ChkShaderOverlay" Content="Show 'Compiling shaders' overlay line (VKB_SHADER_OVERLAY; uncheck sets 0)" Margin="4,2,4,4"/>
                     </StackPanel>
                 </ScrollViewer>
             </TabItem>
@@ -962,6 +1046,11 @@ $WindowXaml = @"
                                 <ColumnDefinition Width="*"/>
                             </Grid.ColumnDefinitions>
                             <Grid.RowDefinitions>
+                                <RowDefinition Height="Auto"/>
+                                <RowDefinition Height="Auto"/>
+                                <RowDefinition Height="Auto"/>
+                                <RowDefinition Height="Auto"/>
+                                <RowDefinition Height="Auto"/>
                                 <RowDefinition Height="Auto"/>
                                 <RowDefinition Height="Auto"/>
                                 <RowDefinition Height="Auto"/>
@@ -1004,9 +1093,25 @@ $WindowXaml = @"
 
                             <Label Grid.Row="7" Grid.Column="0" Content="Parallel Build Jobs (VKTORY_JOBS)"/>
                             <TextBox x:Name="TxtBuildJobs" Grid.Row="7" Grid.Column="1" Margin="4" ToolTip="Default 6 (used by Rebuild)"/>
+
+                            <Label Grid.Row="8" Grid.Column="0" Content="Vulkan GPU Adapter (VICTORY_ADAPTER)"/>
+                            <TextBox x:Name="TxtAdapter" Grid.Row="8" Grid.Column="1" Margin="4" ToolTip="Adapter index (e.g. 0) or name substring (e.g. RTX 3070); blank = first discrete GPU"/>
+
+                            <Label Grid.Row="9" Grid.Column="0" Content="VRAM Budget Cap MB (VICTORY_VRAM_BUDGET_MB)"/>
+                            <TextBox x:Name="TxtVramBudgetMb" Grid.Row="9" Grid.Column="1" Margin="4" ToolTip="Optional cap in MiB on Vulkan VRAM residency budget (min 2048; blank = driver budget)"/>
+
+                            <Label Grid.Row="10" Grid.Column="0" Content="Min Working-Set RAM GB (VICTORY_KEEP_RAM_GB)"/>
+                            <TextBox x:Name="TxtKeepRamGb" Grid.Row="10" Grid.Column="1" Margin="4" ToolTip="Pin minimum working set in GB via SetProcessWorkingSetSizeEx (blank = off)"/>
+
+                            <Label Grid.Row="11" Grid.Column="0" Content="Shader Cache Prune Days (VICTORY_SHADER_CACHE_DAYS)"/>
+                            <TextBox x:Name="TxtShaderCacheDays" Grid.Row="11" Grid.Column="1" Margin="4" ToolTip="Prune cached shaders unused for N days on startup (blank = keep all)"/>
+
+                            <Label Grid.Row="12" Grid.Column="0" Content="Skip Shader/Pipeline Hashes (VICTORY_LEAVE_OUT)"/>
+                            <TextBox x:Name="TxtLeaveOut" Grid.Row="12" Grid.Column="1" Margin="4" ToolTip="Comma-separated 16-hex shader or pipeline hashes to skip cleanly"/>
                         </Grid>
 
-                        <CheckBox x:Name="ChkLazyUnbind" Content="Enable lazy GPU unbinds (UMEM_LAZY_UNBIND=1; performance option, off by default)" Margin="4,10,4,4"/>
+                        <CheckBox x:Name="ChkLazyUnbind" Content="Enable lazy GPU unbinds (UMEM_LAZY_UNBIND=1; performance option, off by default)" Margin="4,10,4,2"/>
+                        <CheckBox x:Name="ChkKeepOldShaders" Content="Keep old shader caches across translator version bumps (VICTORY_KEEP_OLD_SHADERS=1)" Margin="4,2,4,4"/>
                     </StackPanel>
                 </ScrollViewer>
             </TabItem>
@@ -1020,6 +1125,12 @@ $WindowXaml = @"
                                 <CheckBox x:Name="ChkWarmStore" Content="Warm shader store before launch (uncheck = -NoStoreWarm / STORE_WARM=0)"/>
                                 <CheckBox x:Name="ChkAutoPress" Content="Auto-press Enter on startup menus (uncheck = -NoAutoPress / AUTOPRESS=0)"/>
                                 <CheckBox x:Name="ChkStrictHle" Content="Strict HLE mode (-Strict: disable host DLL pass-through)"/>
+                                <UniformGrid Columns="2" Margin="0,4,0,2">
+                                    <CheckBox x:Name="ChkAllowModded" Content="Allow modded EXE for 1440p (VICTORY_ALLOW_MODDED=1)"/>
+                                    <CheckBox x:Name="ChkSkipFileCheck" Content="Skip package file check (VICTORY_SKIP_FILE_CHECK=1)"/>
+                                    <CheckBox x:Name="ChkSkipArchiveCheck" Content="Skip RPF9 archive check (VICTORY_ARCHIVE_CHECK=0)"/>
+                                    <CheckBox x:Name="ChkKeepTitleWatchdog" Content="Keep 30 s hang watchdog (VICTORY_TITLE_WATCHDOG=1)"/>
+                                </UniformGrid>
                                 <Grid Margin="0,6,0,0">
                                     <Grid.ColumnDefinitions>
                                         <ColumnDefinition Width="220"/>
@@ -1122,13 +1233,14 @@ function New-LauncherUi {
         "TxtGameDir", "BtnBrowseGameDir", "TxtTitleExe", "BtnBrowseTitleExe",
         "TxtBcpackTables", "BtnBrowseBcpack", "TxtBinDir", "BtnBrowseBinDir",
         "TxtDataDir", "BtnBrowseDataDir", "TxtRunsDir", "BtnBrowseRunsDir",
-        "TxtDxilProbe", "BtnBrowseDxilProbe", "TxtShaderStore", "BtnBrowseShaderStore",
+        "TxtDxilProbe", "BtnBrowseDxilProbe", "TxtShaderStore", "BtnBrowseShaderStore", "TxtVictoryHome", "BtnBrowseVictoryHome",
         "BtnRefreshPrereqs", "TxtPrereqs",
         "CmbConsole", "CmbRenderPatch", "BorderSeriesSWarning", "TxtSeriesSWarning",
-        "CmbDisplayMode", "CmbWindowDisplay", "CmbFrameInterval", "TxtGamertag", "TxtDspGain", "ChkShaderOverlay",
+        "CmbDisplayMode", "CmbWindowDisplay", "CmbNativeSize", "CmbFrameInterval", "CmbFrameIntervalDraws", "TxtGamertag", "TxtDspGain", "ChkNativeWide", "ChkShaderOverlay",
         "CmbHostGpu", "CmbLazyCommitMb", "TxtGttBudgetGb", "TxtLazyUnbindMs",
-        "TxtPipeThreads", "TxtRecThreads", "TxtShaderLoopLimit", "TxtBuildJobs", "ChkLazyUnbind",
-        "ChkWarmStore", "ChkAutoPress", "ChkStrictHle", "TxtRunSecs", "CmbUnimplemented", "TxtTitleArgs",
+        "TxtPipeThreads", "TxtRecThreads", "TxtShaderLoopLimit", "TxtBuildJobs",
+        "TxtAdapter", "TxtVramBudgetMb", "TxtKeepRamGb", "TxtShaderCacheDays", "TxtLeaveOut", "ChkLazyUnbind", "ChkKeepOldShaders",
+        "ChkWarmStore", "ChkAutoPress", "ChkStrictHle", "ChkAllowModded", "ChkSkipFileCheck", "ChkSkipArchiveCheck", "ChkKeepTitleWatchdog", "TxtRunSecs", "CmbUnimplemented", "TxtTitleArgs",
         "ChkVkbStats", "ChkVkbStrict", "ChkUmemStrict", "ChkVkbSyncOps", "ChkVkbSync",
         "ChkVkbNoPipeCache", "ChkVkbLat", "ChkUmemMemreport", "CmbRustLog", "TxtExtraEnv",
         "BtnClearLog", "TxtOutput",
@@ -1183,31 +1295,45 @@ function Set-UiFromSettings($ctrl, [System.Collections.IDictionary]$s) {
     $ctrl.TxtBinDir.Text           = [string]$s.BinDir
     $ctrl.TxtDataDir.Text          = [string]$s.DataDir
     $ctrl.TxtRunsDir.Text          = [string]$s.RunsDir
-    $ctrl.TxtDxilProbe.Text        = [string]$s.DxilProbe
-    $ctrl.TxtShaderStore.Text      = [string]$s.ShaderStore
+    $ctrl.TxtDxilProbe.Text           = [string]$s.DxilProbe
+    $ctrl.TxtShaderStore.Text         = [string]$s.ShaderStore
+    $ctrl.TxtVictoryHome.Text         = [string]$s.VictoryHome
 
     Set-ComboValue $ctrl.CmbConsole $s.Console
     Set-ComboValue $ctrl.CmbRenderPatch $s.RenderPatch
     Set-ComboValue $ctrl.CmbDisplayMode $s.DisplayMode
     Set-ComboValue $ctrl.CmbWindowDisplay $s.WindowDisplay
+    Set-ComboValue $ctrl.CmbNativeSize $s.NativeSize
+    $ctrl.ChkNativeWide.IsChecked     = [bool]$s.NativeWide
     Set-ComboValue $ctrl.CmbFrameInterval $s.FrameIntervalMs
-    $ctrl.ChkShaderOverlay.IsChecked = [bool]$s.ShaderOverlay
-    $ctrl.TxtGamertag.Text         = [string]$s.Gamertag
-    $ctrl.TxtDspGain.Text          = [string]$s.DspGain
+    Set-ComboValue $ctrl.CmbFrameIntervalDraws $s.FrameIntervalDraws
+    $ctrl.ChkShaderOverlay.IsChecked  = [bool]$s.ShaderOverlay
+    $ctrl.TxtGamertag.Text            = [string]$s.Gamertag
+    $ctrl.TxtDspGain.Text             = [string]$s.DspGain
 
     Set-ComboValue $ctrl.CmbHostGpu $s.HostGpu
+    $ctrl.TxtAdapter.Text             = [string]$s.Adapter
     Set-ComboValue $ctrl.CmbLazyCommitMb $s.LazyCommitMb
-    $ctrl.TxtGttBudgetGb.Text      = [string]$s.GttBudgetGb
-    $ctrl.ChkLazyUnbind.IsChecked  = [bool]$s.LazyUnbind
-    $ctrl.TxtLazyUnbindMs.Text     = [string]$s.LazyUnbindMs
-    $ctrl.TxtPipeThreads.Text      = [string]$s.PipeThreads
-    $ctrl.TxtRecThreads.Text       = [string]$s.RecThreads
-    $ctrl.TxtShaderLoopLimit.Text  = [string]$s.ShaderLoopLimit
-    $ctrl.TxtBuildJobs.Text        = [string]$s.BuildJobs
+    $ctrl.TxtGttBudgetGb.Text         = [string]$s.GttBudgetGb
+    $ctrl.TxtVramBudgetMb.Text        = [string]$s.VramBudgetMb
+    $ctrl.TxtKeepRamGb.Text           = [string]$s.KeepRamGb
+    $ctrl.ChkLazyUnbind.IsChecked     = [bool]$s.LazyUnbind
+    $ctrl.TxtLazyUnbindMs.Text        = [string]$s.LazyUnbindMs
+    $ctrl.TxtPipeThreads.Text         = [string]$s.PipeThreads
+    $ctrl.TxtRecThreads.Text          = [string]$s.RecThreads
+    $ctrl.TxtShaderLoopLimit.Text     = [string]$s.ShaderLoopLimit
+    $ctrl.TxtShaderCacheDays.Text     = [string]$s.ShaderCacheDays
+    $ctrl.TxtLeaveOut.Text            = [string]$s.LeaveOut
+    $ctrl.ChkKeepOldShaders.IsChecked = [bool]$s.KeepOldShaders
+    $ctrl.TxtBuildJobs.Text           = [string]$s.BuildJobs
 
     $ctrl.ChkWarmStore.IsChecked         = [bool]$s.WarmStore
     $ctrl.ChkAutoPress.IsChecked         = [bool]$s.AutoPress
     $ctrl.ChkStrictHle.IsChecked         = [bool]$s.StrictHle
+    $ctrl.ChkAllowModded.IsChecked       = [bool]$s.AllowModded
+    $ctrl.ChkSkipFileCheck.IsChecked     = [bool]$s.SkipFileCheck
+    $ctrl.ChkSkipArchiveCheck.IsChecked  = [bool]$s.SkipArchiveCheck
+    $ctrl.ChkKeepTitleWatchdog.IsChecked = [bool]$s.KeepTitleWatchdog
     $ctrl.TxtRunSecs.Text                = [string]$s.RunSecs
     Set-ComboValue $ctrl.CmbUnimplemented $s.Unimplemented
     $ctrl.TxtTitleArgs.Text              = [string]$s.TitleArgs
@@ -1233,28 +1359,42 @@ function Get-SettingsFromUi($ctrl) {
         RunsDir            = $ctrl.TxtRunsDir.Text.Trim()
         DxilProbe          = $ctrl.TxtDxilProbe.Text.Trim()
         ShaderStore        = $ctrl.TxtShaderStore.Text.Trim()
+        VictoryHome        = $ctrl.TxtVictoryHome.Text.Trim()
         Console            = (Get-ComboValue $ctrl.CmbConsole)
         RenderPatch        = (Get-ComboValue $ctrl.CmbRenderPatch)
         DisplayMode        = (Get-ComboValue $ctrl.CmbDisplayMode)
         WindowDisplay      = (Get-ComboValue $ctrl.CmbWindowDisplay)
+        NativeSize         = (Get-ComboValue $ctrl.CmbNativeSize)
+        NativeWide         = [bool]$ctrl.ChkNativeWide.IsChecked
         FrameIntervalMs    = (Get-ComboValue $ctrl.CmbFrameInterval)
+        FrameIntervalDraws = (Get-ComboValue $ctrl.CmbFrameIntervalDraws)
         ShaderOverlay      = [bool]$ctrl.ChkShaderOverlay.IsChecked
         Gamertag           = $ctrl.TxtGamertag.Text.Trim()
         DspGain            = $ctrl.TxtDspGain.Text.Trim()
         HostGpu            = (Get-ComboValue $ctrl.CmbHostGpu)
+        Adapter            = $ctrl.TxtAdapter.Text.Trim()
         LazyCommitMb       = (Get-ComboValue $ctrl.CmbLazyCommitMb)
         GttBudgetGb        = $ctrl.TxtGttBudgetGb.Text.Trim()
+        VramBudgetMb       = $ctrl.TxtVramBudgetMb.Text.Trim()
+        KeepRamGb          = $ctrl.TxtKeepRamGb.Text.Trim()
         LazyUnbind         = [bool]$ctrl.ChkLazyUnbind.IsChecked
         LazyUnbindMs       = $ctrl.TxtLazyUnbindMs.Text.Trim()
         PipeThreads        = $ctrl.TxtPipeThreads.Text.Trim()
         RecThreads         = $ctrl.TxtRecThreads.Text.Trim()
         ShaderLoopLimit    = $ctrl.TxtShaderLoopLimit.Text.Trim()
+        ShaderCacheDays    = $ctrl.TxtShaderCacheDays.Text.Trim()
+        LeaveOut           = $ctrl.TxtLeaveOut.Text.Trim()
+        KeepOldShaders     = [bool]$ctrl.ChkKeepOldShaders.IsChecked
         BuildJobs          = $ctrl.TxtBuildJobs.Text.Trim()
         WarmStore          = [bool]$ctrl.ChkWarmStore.IsChecked
         AutoPress          = [bool]$ctrl.ChkAutoPress.IsChecked
+        StrictHle          = [bool]$ctrl.ChkStrictHle.IsChecked
+        AllowModded        = [bool]$ctrl.ChkAllowModded.IsChecked
+        SkipFileCheck      = [bool]$ctrl.ChkSkipFileCheck.IsChecked
+        SkipArchiveCheck   = [bool]$ctrl.ChkSkipArchiveCheck.IsChecked
+        KeepTitleWatchdog  = [bool]$ctrl.ChkKeepTitleWatchdog.IsChecked
         RunSecs            = $ctrl.TxtRunSecs.Text.Trim()
         Unimplemented      = (Get-ComboValue $ctrl.CmbUnimplemented)
-        StrictHle          = [bool]$ctrl.ChkStrictHle.IsChecked
         TitleArgs          = $ctrl.TxtTitleArgs.Text.Trim()
         VkbStats           = [bool]$ctrl.ChkVkbStats.IsChecked
         VkbStrict          = [bool]$ctrl.ChkVkbStrict.IsChecked
@@ -1322,6 +1462,35 @@ function Invoke-SelfTest {
     if ($spec2.CommandPreview -notmatch "-TitleArgs @\('--flag', 'with space'\)") {
         throw "Case 2 TitleArgs mismatch: $($spec2.CommandPreview)"
     }
+
+    # Case 3: Phase 4 knobs round-trip through UI and Build-LaunchSpec
+    $s3 = Get-DefaultSettings
+    $s3.VictoryHome        = "D:\vktory-home"
+    $s3.NativeSize         = "3440x1440"
+    $s3.NativeWide         = $true
+    $s3.FrameIntervalDraws = "500"
+    $s3.Adapter            = "RTX 3070"
+    $s3.VramBudgetMb       = "7168"
+    $s3.KeepRamGb          = "12"
+    $s3.ShaderCacheDays    = "14"
+    $s3.LeaveOut           = "02384a60fda6f2d0"
+    $s3.KeepOldShaders     = $true
+    $s3.AllowModded        = $true
+    $s3.SkipFileCheck      = $true
+    $s3.SkipArchiveCheck   = $true
+    $s3.KeepTitleWatchdog  = $true
+    Set-UiFromSettings $ctrl $s3
+    $rt3 = Get-SettingsFromUi $ctrl
+    $spec3 = Build-LaunchSpec $rt3
+    if ($spec3.EnvSet["VICTORY_HOME"] -ne "D:\vktory-home") { throw "Case 3 VICTORY_HOME mismatch" }
+    if ($spec3.EnvSet["VICTORY_ADAPTER"] -ne "RTX 3070") { throw "Case 3 VICTORY_ADAPTER mismatch" }
+    if ($spec3.EnvSet["VICTORY_VRAM_BUDGET_MB"] -ne "7168") { throw "Case 3 VICTORY_VRAM_BUDGET_MB mismatch" }
+    if ($spec3.EnvSet["VICTORY_FRAME_INTERVAL_DRAWS"] -ne "500") { throw "Case 3 VICTORY_FRAME_INTERVAL_DRAWS mismatch" }
+    if ($spec3.EnvSet["VICTORY_NATIVE_SIZE"] -ne "3440x1440" -or $spec3.EnvSet["VICTORY_NATIVE_WIDE"] -ne "1") { throw "Case 3 native size mismatch" }
+    if ($spec3.EnvSet["VICTORY_ARCHIVE_CHECK"] -ne "0" -or $spec3.EnvSet["VICTORY_SKIP_FILE_CHECK"] -ne "1") { throw "Case 3 preflight flag mismatch" }
+    if ($spec3.EnvSet["VICTORY_KEEP_RAM_GB"] -ne "12" -or $spec3.EnvSet["VICTORY_SHADER_CACHE_DAYS"] -ne "14") { throw "Case 3 memory/cache mismatch" }
+    if ($spec3.EnvSet["VICTORY_KEEP_OLD_SHADERS"] -ne "1" -or $spec3.EnvSet["VICTORY_ALLOW_MODDED"] -ne "1" -or $spec3.EnvSet["VICTORY_TITLE_WATCHDOG"] -ne "1") { throw "Case 3 toggle mismatch" }
+    Set-UiFromSettings $ctrl $init
 
     $sBad = Get-DefaultSettings
     $sBad.Console = "series-s"
@@ -1493,8 +1662,9 @@ $ctrl.BtnBrowseDataDir.Add_Click({ & $pickFolder $ctrl.TxtDataDir "Select Data F
 $ctrl.BtnBrowseRunsDir.Add_Click({ & $pickFolder $ctrl.TxtRunsDir "Select Runs Folder (VKTORY_RUNS)" })
 $ctrl.BtnBrowseDxilProbe.Add_Click({ & $pickFile $ctrl.TxtDxilProbe "DXIL Probe (dxil-probe.exe)|dxil-probe.exe|Executables (*.exe)|*.exe" "Select dxil-probe.exe" })
 $ctrl.BtnBrowseShaderStore.Add_Click({ & $pickFolder $ctrl.TxtShaderStore "Select Shader Store Folder (VKB_SHADER_STORE)" })
+$ctrl.BtnBrowseVictoryHome.Add_Click({ & $pickFolder $ctrl.TxtVictoryHome "Select Victory Home Root (VICTORY_HOME)" })
 
-foreach ($tb in @($ctrl.TxtGameDir, $ctrl.TxtTitleExe, $ctrl.TxtBcpackTables, $ctrl.TxtBinDir, $ctrl.TxtDataDir, $ctrl.TxtRunsDir, $ctrl.TxtDxilProbe)) {
+foreach ($tb in @($ctrl.TxtGameDir, $ctrl.TxtTitleExe, $ctrl.TxtBcpackTables, $ctrl.TxtBinDir, $ctrl.TxtDataDir, $ctrl.TxtVictoryHome, $ctrl.TxtRunsDir, $ctrl.TxtDxilProbe)) {
     $tb.Add_LostFocus({ & $updatePrereqs })
 }
 $ctrl.BtnRefreshPrereqs.Add_Click({ & $updatePrereqs })

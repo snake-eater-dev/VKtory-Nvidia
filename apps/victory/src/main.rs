@@ -127,6 +127,8 @@ enum Command {
     },
     /// Show the resolved configuration and check it.
     Config,
+    /// Delete cached translated shaders and compiled pipeline caches.
+    ClearShaders,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -194,6 +196,12 @@ fn main() -> Result<()> {
             run::run(&exe, unimplemented, strict, execute, console)
         }
         Command::Config => show_config(),
+        Command::ClearShaders => {
+            let cfg = victory_core::Config::load()?;
+            let freed = run::clear_shaders(&cfg.cache_dir)?;
+            println!("cleared shader cache ({:.1} MB freed)", freed as f64 / 1e6);
+            Ok(())
+        }
     }
 }
 

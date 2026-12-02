@@ -133,12 +133,7 @@ impl Dev {
             let app = vk::ApplicationInfo::default().api_version(vk::make_api_version(0, 1, 3, 0));
             let instance = entry.create_instance(&vk::InstanceCreateInfo::default().application_info(&app), None).map_err(e)?;
             let phys_list = instance.enumerate_physical_devices().map_err(e)?;
-            let phys = phys_list
-                .iter()
-                .copied()
-                .find(|&p| instance.get_physical_device_properties(p).device_type == vk::PhysicalDeviceType::DISCRETE_GPU)
-                .or_else(|| phys_list.into_iter().next())
-                .ok_or("no Vulkan GPU")?;
+            let (phys, _picked_name) = umem::adapter::pick_physical_device(&instance, &phys_list, None, true)?;
             let props = instance.get_physical_device_properties(phys);
             let name = props.device_name_as_c_str().map(|c| c.to_string_lossy().into_owned()).unwrap_or_default();
             let vendor_id = props.vendor_id;

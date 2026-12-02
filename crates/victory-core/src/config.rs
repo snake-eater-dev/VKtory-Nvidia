@@ -87,10 +87,10 @@ impl Config {
         };
         let cache_dir = env_path("VICTORY_CACHE_DIR")
             .or(file.cache_dir)
-            .map_or_else(|| default_dir("cache"), Ok)?;
+            .map_or_else(|| default_dir_with("cache", &env), Ok)?;
         let data_dir = env_path("VICTORY_DATA_DIR")
             .or(file.data_dir)
-            .map_or_else(|| default_dir("data"), Ok)?;
+            .map_or_else(|| default_dir_with("data", &env), Ok)?;
         Ok(Config {
             game_dir: env_path("VICTORY_GAME_DIR").or(file.game_dir),
             cache_dir,
@@ -134,12 +134,31 @@ fn subdir(root: &Path, sub: &str) -> Result<PathBuf> {
     Ok(dir)
 }
 
-/// `%LOCALAPPDATA%/victory/<name>` (elsewhere the XDG or home cache).
-fn default_dir(name: &str) -> Result<PathBuf> {
-    let base = std::env::var_os("LOCALAPPDATA")
-        .or_else(|| std::env::var_os("XDG_CACHE_HOME"))
+/// The folder for everything of ours (settings, logs, caches, saves) when
+/// `VICTORY_HOME` names one (for a full C: drive, e.g. `D:\victory`).
+pub fn home_override() -> Option<PathBuf> {
+    std::env::var_os("VICTORY_HOME")
+        .filter(|v| !v.is_empty())
         .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))
+}
+
+/// `VICTORY_HOME/<name>`, or `%LOCALAPPDATA%/victory/<name>` (elsewhere the
+/// XDG or home cache).
+fn default_dir(name: &str) -> Result<PathBuf> {
+    default_dir_with(name, |k| std::env::var_os(k))
+}
+
+fn default_dir_with(
+    name: &str,
+    env: impl Fn(&str) -> Option<std::ffi::OsString>,
+) -> Result<PathBuf> {
+    if let Some(home) = env("VICTORY_HOME").filter(|v| !v.is_empty()).map(PathBuf::from) {
+        return Ok(home.join(name));
+    }
+    let base = env("LOCALAPPDATA")
+        .or_else(|| env("XDG_CACHE_HOME"))
+        .map(PathBuf::from)
+        .or_else(|| env("HOME").map(|h| PathBuf::from(h).join(".cache")))
         .context("cannot determine a user directory; set VICTORY_CACHE_DIR and VICTORY_DATA_DIR")?;
     Ok(base.join("victory").join(name))
 }
@@ -232,5 +251,26 @@ mod tests {
             ..Default::default()
         };
         assert!(cfg.data_subdir("x").is_err());
+    }
+
+    #[test]
+    fn victory_home_redirects_default_dirs() {
+        let home = std::env::temp_dir().join("vktory-home-test");
+        let env = |k: &str| match k {
+            "VICTORY_HOME" => Some(home.clone().into_os_string()),
+            _ => None,
+        };
+        let cfg = Config::resolve(FilePaths::default(), None, env).unwrap();
+        assert_eq!(cfg.cache_dir, home.join("cache"));
+        assert_eq!(cfg.data_dir, home.join("data"));
+
+        let env_override = |k: &str| match k {
+            "VICTORY_HOME" => Some(home.clone().into_os_string()),
+            "VICTORY_CACHE_DIR" => Some(OsString::from("custom-cache")),
+            _ => None,
+        };
+        let cfg2 = Config::resolve(FilePaths::default(), None, env_override).unwrap();
+        assert_eq!(cfg2.cache_dir, PathBuf::from("custom-cache"));
+        assert_eq!(cfg2.data_dir, home.join("data"));
     }
 }

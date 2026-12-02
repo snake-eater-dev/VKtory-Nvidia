@@ -82,6 +82,18 @@ pub fn use_shader_cache(dir: std::path::PathBuf) {
     let _ = dir;
 }
 
+/// Identifier of the shader translator version and cache format.
+pub fn shader_translator_id() -> Option<String> {
+    #[cfg(windows)]
+    {
+        Some(victory_gpu::shader_cache::translator_id())
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
 pub(crate) fn module() -> HleModule {
     HleModule {
         name: "d3d12x",

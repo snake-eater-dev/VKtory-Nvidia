@@ -75,6 +75,8 @@ VKB_SYNC_OPS           debug  submit and wait per op: the only way to pin a hang
 VKB_TEST_SHADER        debug  vk-replay
 VKB_TEXTURE_ROOM       ab     texture budget (texture code)
 VKB_GTT_BUDGET_GB      ab     caps the GTT budget the texture line reads (streaming A/B)
+VICTORY_ADAPTER        option Vulkan physical device selector: GPU index or case-insensitive name substring (umem/src/adapter.rs)
+VICTORY_VRAM_BUDGET_MB tune   cap reported Vulkan device-local VRAM budget in MiB (min 2048; residency.rs)
 UMEM_BIND_COALESCE     ab runtime     0 = flush instead of replacing a pending bind of the same range (umem binds.rs)
 UMEM_BIND_MERGE        ab runtime     0 = one SparseMemoryBind per queued piece instead of merging adjacent ones (umem binds.rs)
 UMEM_LAZY_UNBIND       option KEPT USER OPTION (default off, opt-in for play when performance is needed; UMEM_STRICT=1 forces it off; never in debug, crash-hunt or gate runs): unview leaves the GPU binding in place for up to UMEM_LAZY_UNBIND_MS, a bind of the range in that time replaces it, else it is unbound then, and always before its chunk range is freed. Deviation: GPU reads of an unviewed range see the old page instead of faulting, stray GPU writes corrupt that page instead of faulting (hides faults like m2) (umem binds.rs, title-waits row 6s4)
@@ -134,6 +136,7 @@ VICTORY_FAST_CORES                       gpu
 VICTORY_FAULT_ASK                        debug  1 = always call VirtualQuery on unguarded write faults instead of retrying once (watch/fault.rs)
 VICTORY_FIRSTLANE_OWN                    gpu
 VICTORY_FIRST_HALF                       gpu
+VICTORY_FRAME_INTERVAL_DRAWS             tune   apply frame interval override only on frames with >= N draws (frame.rs)
 VICTORY_FRAME_INTERVAL_MS                option frame pacer interval in ms (0 = uncapped; frame.rs)
 VICTORY_FRAME_INTERVAL_US                option frame pacer interval in us (frame.rs)
 VICTORY_GUARDS_UNLOCKED_PROTECT          gpu
@@ -162,6 +165,7 @@ VICTORY_PORT_DESCRIPTORS_CHECK           gpu
 VICTORY_PORT_DESCRIPTORS_EVERY           gpu
 VICTORY_SAFE_COPY                        gpu
 VICTORY_SAME_RECORDS                     gpu
+VICTORY_SHADER_CACHE_DAYS                option prune cached shader entries unused for N days on startup (shader_cache.rs)
 VICTORY_SHADER_FRESH                     gpu
 VICTORY_SHADER_KEY                       gpu
 VICTORY_SHADER_SAVE                      gpu
