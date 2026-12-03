@@ -10,7 +10,7 @@
 
 use crate::{Kind, Memory, Result, State};
 use ash::vk;
-use std::sync::atomic::{AtomicPtr, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering::Relaxed};
 
 /// Shift used to pack `(chunk_id + 1, chunk_offset)` into `RecordData::backing`.
 /// Chunks are 4–64 MiB (< 64 GiB = `1 << 36`), so chunk offsets fit cleanly in the low 36 bits.
@@ -37,23 +37,57 @@ pub(crate) const TOUCH_COPY: u64 = 1 << 62;
 pub(crate) const TOUCH_PINNED: u64 = 1 << 61;
 /// Touch flag: chunk currently lives on pure `DEVICE_LOCAL` VRAM (`vram.rs`).
 pub(crate) const TOUCH_VRAM: u64 = 1 << 60;
-/// Low 60 bits store `now_ms()` of the last GPU lookup or materialization.
-pub(crate) const TOUCH_TIME_MASK: u64 = (1 << 60) - 1;
+/// Bit shift where the 24-bit present frame generation sits inside each `TouchTable` entry.
+pub(crate) const TOUCH_FRAME_SHIFT: u32 = 36;
+const FRAME_WRAP_MASK: u64 = (1 << 24) - 1;
+/// Bits 36..60 store the 24-bit frame generation of the last touch.
+pub(crate) const TOUCH_FRAME_MASK: u64 = FRAME_WRAP_MASK << TOUCH_FRAME_SHIFT;
+/// Low 36 bits store `now_ms()` of the last GPU lookup or materialization (~2.18 year wrap).
+pub(crate) const TOUCH_TIME_MASK: u64 = (1 << 36) - 1;
+
+#[inline]
+fn pack_touch(frame: u64, ms: u64) -> u64 {
+    ((frame & FRAME_WRAP_MASK) << TOUCH_FRAME_SHIFT) | (ms & TOUCH_TIME_MASK)
+}
 
 const SEG_BITS: u32 = 10;
 const SEG_SIZE: usize = 1 << SEG_BITS;
 const MAX_SEGS: usize = 64;
 
-/// Lock-free per-chunk touch timestamp and usage-class table (`1024`-entry segments).
+/// Lock-free per-chunk touch timestamp, frame generation, and usage-class table (`1024`-entry segments).
 pub(crate) struct TouchTable {
     segs: [AtomicPtr<[AtomicU64; SEG_SIZE]>; MAX_SEGS],
+    present_gen: AtomicU64,
+    evict_paused: AtomicBool,
 }
 
 impl TouchTable {
     pub(crate) const fn new() -> Self {
         Self {
             segs: [const { AtomicPtr::new(std::ptr::null_mut()) }; MAX_SEGS],
+            present_gen: AtomicU64::new(0),
+            evict_paused: AtomicBool::new(false),
         }
+    }
+
+    #[inline]
+    pub(crate) fn note_present(&self) {
+        self.present_gen.fetch_add(1, Relaxed);
+    }
+
+    #[inline]
+    pub(crate) fn present_gen(&self) -> u64 {
+        self.present_gen.load(Relaxed)
+    }
+
+    #[inline]
+    pub(crate) fn set_evict_paused(&self, paused: bool) {
+        self.evict_paused.store(paused, Relaxed);
+    }
+
+    #[inline]
+    pub(crate) fn evict_paused(&self) -> bool {
+        self.evict_paused.load(Relaxed)
     }
 
     fn slot(&self, id: u32) -> Option<&AtomicU64> {
@@ -92,22 +126,27 @@ impl TouchTable {
         }
         // SAFETY: `ptr` points to an initialized `[AtomicU64; SEG_SIZE]` kept until `Drop`.
         let slot = unsafe { &(&*ptr)[idx & (SEG_SIZE - 1)] };
-        let now = now_ms() & TOUCH_TIME_MASK;
-        let _ = slot.compare_exchange(0, now, Relaxed, Relaxed);
+        let init = pack_touch(self.present_gen(), now_ms());
+        let _ = slot.compare_exchange(0, init, Relaxed, Relaxed);
     }
 
-    /// Records usage `flag` (`0`, `TOUCH_BUF`, `TOUCH_COPY`, or `TOUCH_PINNED`) and refreshes `now_ms`.
+    /// Records usage `flag` (`0`, `TOUCH_BUF`, `TOUCH_COPY`, or `TOUCH_PINNED`) and refreshes frame + `now_ms`.
     #[inline]
     pub(crate) fn record(&self, id: u32, flag: u64) {
         let Some(slot) = self.slot(id) else { return };
+        let cur_frame = self.present_gen() & FRAME_WRAP_MASK;
         let now = now_ms() & TOUCH_TIME_MASK;
         let cur = slot.load(Relaxed);
-        if (cur & flag) == flag && now.saturating_sub(cur & TOUCH_TIME_MASK) < 16 {
+        let old_frame = (cur & TOUCH_FRAME_MASK) >> TOUCH_FRAME_SHIFT;
+        let old_ms = cur & TOUCH_TIME_MASK;
+        if (cur & flag) == flag && old_frame == cur_frame && (now.wrapping_sub(old_ms) & TOUCH_TIME_MASK) < 16 {
             return;
         }
         let _ = slot.fetch_update(Relaxed, Relaxed, |v| {
-            let ts = (v & TOUCH_TIME_MASK).max(now);
-            let next = (v & !TOUCH_TIME_MASK) | flag | ts;
+            let vf = (v & TOUCH_FRAME_MASK) >> TOUCH_FRAME_SHIFT;
+            let vm = v & TOUCH_TIME_MASK;
+            let ms = if vf == cur_frame { vm.max(now) } else { now };
+            let next = (v & !(TOUCH_FRAME_MASK | TOUCH_TIME_MASK)) | flag | pack_touch(cur_frame, ms);
             (next != v).then_some(next)
         });
     }
@@ -280,16 +319,22 @@ impl Memory {
     }
 
     #[cfg(windows)]
+    #[allow(clippy::too_many_arguments)]
     fn collect_evict_candidates(
         &self,
         st: &State,
         now: u64,
+        cur_frame: u64,
         exclude: Option<u32>,
         allow_tier3: bool,
         allow_tier4: bool,
         min_idle_t2: u64,
         min_idle_t3: u64,
+        min_frames_t2: u64,
+        min_frames_t3: u64,
     ) -> Vec<(u8, u64, u32)> {
+        let cur_frame_wrapped = cur_frame & FRAME_WRAP_MASK;
+        let now_wrapped = now & TOUCH_TIME_MASK;
         let mut out = Vec::new();
         for (&id, c) in &st.chunks {
             if Some(id) == exclude
@@ -306,24 +351,28 @@ impl Memory {
             if t & TOUCH_PINNED != 0 {
                 continue;
             }
+            let last_frame = (t & TOUCH_FRAME_MASK) >> TOUCH_FRAME_SHIFT;
             let last_ms = t & TOUCH_TIME_MASK;
-            let age = now.saturating_sub(last_ms);
+            let age_ms = now_wrapped.wrapping_sub(last_ms) & TOUCH_TIME_MASK;
+            let age_frames = cur_frame_wrapped.wrapping_sub(last_frame) & FRAME_WRAP_MASK;
+            let frames_ok_t2 = cur_frame == 0 || age_frames >= min_frames_t2;
+            let frames_ok_t3 = cur_frame == 0 || age_frames >= min_frames_t3;
             let is_buf = t & TOUCH_BUF != 0;
             let is_copy = t & TOUCH_COPY != 0;
 
             let tier = if c.title_views == 0 {
                 Some(1u8)
-            } else if c.from_pool && is_copy && !is_buf && age >= min_idle_t2 {
+            } else if c.from_pool && is_copy && !is_buf && age_ms >= min_idle_t2 && frames_ok_t2 {
                 Some(2u8)
-            } else if allow_tier3 && c.from_pool && age >= min_idle_t3 {
+            } else if allow_tier3 && c.from_pool && age_ms >= min_idle_t3 && frames_ok_t3 {
                 Some(if c.kind == Kind::GttCached { 3u8 } else { 4u8 })
-            } else if allow_tier4 && !c.from_pool && age >= min_idle_t3 {
+            } else if allow_tier4 && !c.from_pool && age_ms >= min_idle_t3 && frames_ok_t3 {
                 Some(if c.kind == Kind::GttCached { 5u8 } else { 6u8 })
             } else {
                 None
             };
             if let Some(tr) = tier {
-                out.push((tr, last_ms, id));
+                out.push((tr, pack_touch(last_frame, last_ms), id));
             }
         }
         out.sort_unstable();
@@ -369,21 +418,27 @@ impl Memory {
         let low = tier2;
         let high = g.heap_budget * 86 / 100;
         let crit = g.heap_budget * 92 / 100;
+        let cur_frame = self.touch.present_gen();
+        let paused = self.touch.evict_paused();
 
-        let (allow_t3, allow_t4, max_tier, min_t2, min_t3, max_chunks, target_bytes) = if eff >= crit {
-            (true, true, 6u8, 500, 3_000, 32u64, eff.saturating_sub(low).min(128 * crate::MIB))
+        // While the renderer is stalled compiling pipelines, wall-clock time keeps advancing even
+        // though frames are not progressing: restrict background eviction to unviewed Tier 1 chunks.
+        let (allow_t3, allow_t4, max_tier, min_t2, min_t3, min_f2, min_f3, max_chunks, target_bytes) = if paused {
+            (false, false, 1u8, u64::MAX, u64::MAX, u64::MAX, u64::MAX, 16u64, eff.saturating_sub(soft).min(64 * crate::MIB))
+        } else if eff >= crit {
+            (true, true, 6u8, 500, 3_000, 6, 30, 32u64, eff.saturating_sub(low).min(128 * crate::MIB))
         } else if eff >= high {
-            (true, false, 4u8, 2_000, 15_000, 16u64, eff.saturating_sub(low).min(64 * crate::MIB))
+            (true, false, 4u8, 2_000, 15_000, 30, 180, 16u64, eff.saturating_sub(low).min(64 * crate::MIB))
         } else if eff >= tier2 {
-            (false, false, 2u8, 5_000, u64::MAX, 16u64, eff.saturating_sub(soft).min(64 * crate::MIB))
+            (false, false, 2u8, 5_000, u64::MAX, 60, u64::MAX, 16u64, eff.saturating_sub(soft).min(64 * crate::MIB))
         } else {
             // Between 65% and 78%: proactively reclaim unviewed / host-only chunks (Tier 1) only.
-            (false, false, 1u8, u64::MAX, u64::MAX, 16u64, eff.saturating_sub(soft).min(64 * crate::MIB))
+            (false, false, 1u8, u64::MAX, u64::MAX, u64::MAX, u64::MAX, 16u64, eff.saturating_sub(soft).min(64 * crate::MIB))
         };
 
         let (evicted_chunks, evicted_bytes) = {
             let mut st = crate::lockwait::lock(&self.state).unwrap();
-            let cands = self.collect_evict_candidates(&st, now, None, allow_t3, allow_t4, min_t2, min_t3);
+            let cands = self.collect_evict_candidates(&st, now, cur_frame, None, allow_t3, allow_t4, min_t2, min_t3, min_f2, min_f3);
             match self.evict_chunks_locked(&mut st, &cands, max_chunks, target_bytes, max_tier) {
                 Ok((cnt, bytes, _, _)) => (cnt, bytes),
                 Err(_) => (0, 0),
@@ -411,6 +466,7 @@ impl Memory {
             return false;
         }
         let now = now_ms();
+        let cur_frame = self.touch.present_gen();
         let (freed1, evicted_chunks, max_after, max_reader_after) = {
             let mut st = crate::lockwait::lock(&self.state).unwrap();
             let freed1 = self.reap(&mut st);
@@ -418,8 +474,16 @@ impl Memory {
                 return true;
             }
             let target = (want_bytes * 8).max(32 * crate::MIB).min(128 * crate::MIB);
-            let cands = self.collect_evict_candidates(&st, now, exclude, true, true, 0, 250);
-            match self.evict_chunks_locked(&mut st, &cands, 64, target, 6) {
+            let cands = self.collect_evict_candidates(&st, now, cur_frame, exclude, true, true, 0, 250, 2, 4);
+            let first = self.evict_chunks_locked(&mut st, &cands, 64, target, 6);
+            let res = match first {
+                Ok((0, _, _, _)) => {
+                    let all_cands = self.collect_evict_candidates(&st, now, cur_frame, exclude, true, true, 0, 250, 0, 0);
+                    self.evict_chunks_locked(&mut st, &all_cands, 64, target, 6)
+                }
+                other => other,
+            };
+            match res {
                 Ok((cnt, _, ma, mra)) => (freed1, cnt, ma, mra),
                 Err(_) => (freed1, 0, 0, 0),
             }
@@ -516,7 +580,7 @@ mod tests {
 
         let cands = {
             let st = m.lock_state();
-            m.collect_evict_candidates(&st, now_ms() + 10_000, None, true, true, 0, 0)
+            m.collect_evict_candidates(&st, now_ms() + 10_000, 0, None, true, true, 0, 0, 0, 0)
         };
         let ids: Vec<(u8, u32)> = cands.into_iter().map(|(t, _, id)| (t, id)).collect();
         assert_eq!(ids, vec![(1, c_unviewed), (2, c_copy), (3, c_buf)]);
@@ -643,6 +707,60 @@ mod tests {
         assert_eq!(freed, 16 * MIB);
 
         m.unview(base, 16 * MIB).expect("unview");
+        m.destroy_pool(pool).expect("destroy_pool");
+    }
+
+    #[test]
+    fn windows_evict_respects_frame_age_and_stall_pause() {
+        let m = Memory::new(Config::default()).expect("umem::Memory::new");
+        let pool = m.create_pool(Kind::GttCached, 16 * MIB, 4 * MIB).expect("create_pool");
+        let base = crate::reserve(None, 8 * MIB).expect("reserve 8 MiB");
+        m.pool_view(pool, 0, 8 * MIB, base).expect("lazy pool_view");
+
+        // Touch both chunks so they materialize at frame 0, then advance to frame 10 and touch chunk 1.
+        unsafe {
+            (base as *mut u32).write_volatile(0x11);
+            ((base + 4 * MIB as usize) as *mut u32).write_volatile(0x22);
+        }
+        let c_unviewed = chunk_from_backing(m.backing_of(base).unwrap().0).unwrap();
+        let c_buf = chunk_from_backing(m.backing_of(base + 4 * MIB as usize).unwrap().0).unwrap();
+        m.unview(base, 4 * MIB).expect("unview chunk 0");
+
+        for _ in 0..10 {
+            m.note_present();
+        }
+        assert!(m.locate(base + 4 * MIB as usize).is_some());
+
+        // Advance to frame 11: even if wall-clock age looks large, `min_frames_t3 = 5` keeps `c_buf` safe.
+        m.note_present();
+        let cands_f11 = {
+            let st = m.lock_state();
+            m.collect_evict_candidates(&st, now_ms() + 60_000, m.touch.present_gen(), None, true, true, 0, 0, 5, 5)
+        };
+        assert_eq!(cands_f11.iter().map(|c| (c.0, c.2)).collect::<Vec<_>>(), vec![(1, c_unviewed)]);
+
+        // Advance to frame 15 (`age_frames == 5`): now `c_buf` becomes eligible.
+        for _ in 0..4 {
+            m.note_present();
+        }
+        let cands_f15 = {
+            let st = m.lock_state();
+            m.collect_evict_candidates(&st, now_ms() + 60_000, m.touch.present_gen(), None, true, true, 0, 0, 5, 5)
+        };
+        assert_eq!(cands_f15.iter().map(|c| (c.0, c.2)).collect::<Vec<_>>(), vec![(1, c_unviewed), (3, c_buf)]);
+
+        // Pause flag transitions and Tier 1 availability while paused.
+        m.set_evict_paused(true);
+        assert!(m.touch.evict_paused());
+        let paused_cands = {
+            let st = m.lock_state();
+            m.collect_evict_candidates(&st, now_ms() + 60_000, m.touch.present_gen(), None, false, false, u64::MAX, u64::MAX, u64::MAX, u64::MAX)
+        };
+        assert_eq!(paused_cands.iter().map(|c| (c.0, c.2)).collect::<Vec<_>>(), vec![(1, c_unviewed)]);
+        m.set_evict_paused(false);
+        assert!(!m.touch.evict_paused());
+
+        m.unview(base + 4 * MIB as usize, 4 * MIB).expect("unview rest");
         m.destroy_pool(pool).expect("destroy_pool");
     }
 }

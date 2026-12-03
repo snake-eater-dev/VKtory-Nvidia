@@ -1202,6 +1202,18 @@ impl Live {
                     let t = self.target(&c.targets, handle, true, seq);
                     self.be.clear_dsv(t, flags, depth, stencil, &rects)
                 }
+                Call::ClearUavUint { resource, desc, values, rects, .. } => {
+                    if resource != 0 {
+                        self.obj(resource, seq);
+                    }
+                    self.be.clear_uav_uint(resource, desc, values, &rects)
+                }
+                Call::ClearUavFloat { resource, desc, values, rects, .. } => {
+                    if resource != 0 {
+                        self.obj(resource, seq);
+                    }
+                    self.be.clear_uav_float(resource, desc, values, &rects)
+                }
                 Call::ExecuteIndirect { signature, max, args, offset, count, count_offset } => {
                     self.obj(signature, seq);
                     self.obj(args, seq);

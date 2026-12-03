@@ -56,7 +56,8 @@ struct Home {
     off: u64,
     refs: u32,
     due: bool,
-    /// The sync epoch it was last copied in (`take_due`).
+    /// The list generation (`Homes::list_gen`) and sync epoch it was last copied in (`take_due`).
+    copied_gen: u64,
     copied: u64,
 }
 
@@ -68,6 +69,7 @@ pub(crate) struct Homes {
     homes: HashMap<Key, Home>,
     slots: HashMap<u32, Key>,
     due: Vec<Key>,
+    list_gen: u64,
     /// Homes let go: (serial the timeline must pass, offset, span).
     later: Vec<(u64, u64, u64)>,
 }
@@ -90,7 +92,7 @@ impl Homes {
             return None;
         }
         let off = crate::arena::take(&mut self.free, key.span(), 256)?;
-        self.homes.insert(key, Home { off, refs: 1, due: false, copied: u64::MAX });
+        self.homes.insert(key, Home { off, refs: 1, due: false, copied_gen: u64::MAX, copied: u64::MAX });
         self.slots.insert(index, key);
         Some(off)
     }
@@ -104,7 +106,6 @@ impl Homes {
         if h.refs == 0 {
             let off = h.off;
             self.homes.remove(&key);
-            self.due.retain(|k| *k != key);
             self.later.push((serial, off, key.span()));
         }
     }
@@ -136,13 +137,18 @@ impl Homes {
     /// contract: a UAV barrier orders them), so one copy per epoch reads what the op may rely on.
     pub(crate) fn take_due(&mut self, epoch: u64) -> Vec<(Key, u64)> {
         let due = std::mem::take(&mut self.due);
+        let list_gen = self.list_gen;
         due.into_iter()
             .filter_map(|k| {
                 let h = self.homes.get_mut(&k)?;
-                h.due = false;
-                if h.copied == epoch {
+                if !h.due {
                     return None;
                 }
+                h.due = false;
+                if h.copied_gen == list_gen && h.copied == epoch {
+                    return None;
+                }
+                h.copied_gen = list_gen;
                 h.copied = epoch;
                 Some((k, h.off))
             })
@@ -153,9 +159,7 @@ impl Homes {
     /// bytes from the CPU between lists without a barrier the epochs see (the D3D12 path refreshes
     /// its copies per list, shadow.rs:5875-5877).
     pub(crate) fn stale_all(&mut self) {
-        for h in self.homes.values_mut() {
-            h.copied = u64::MAX;
-        }
+        self.list_gen = self.list_gen.wrapping_add(1);
     }
 
     /// The timeline passed `done`: homes let go before it are free again.
@@ -287,8 +291,7 @@ impl VulkanBackend {
             return;
         }
         let Some((dst, base)) = self.exact_buf.as_ref().map(|b| (b.buf, b.addr)) else { return };
-        self.end_pass(cb);
-        self.barrier_all(cb);
+        let mut resolved = Vec::with_capacity(due.len());
         for (key, off) in due {
             let Some(loc) = self.tm.as_ref().and_then(|t| t.locate_span(key.addr, key.len)) else {
                 let tl = umem::timeline::hole("buffer view not on 4 bytes: title memory gone before its copy", key.addr);
@@ -296,38 +299,77 @@ impl VulkanBackend {
                 continue;
             };
             let len = key.len.min(loc.remaining);
-            let snap = key.span() / 2;
+            if len < key.len {
+                let tl = umem::timeline::hole("buffer view not on 4 bytes past its title memory", key.addr + len);
+                self.fail("buffer view not on 4 bytes past its title memory (tail reads 0)", || format!("{:#x} len {} of {} {tl}", key.addr, len, key.len));
+            }
+            resolved.push((key, off, loc, len));
+        }
+        if resolved.is_empty() {
+            return;
+        }
+        self.end_pass(cb);
+        let entry_bar = [vk::MemoryBarrier2::default()
+            .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+            .src_access_mask(vk::AccessFlags2::MEMORY_WRITE)
+            .dst_stage_mask(vk::PipelineStageFlags2::COPY)
+            .dst_access_mask(vk::AccessFlags2::TRANSFER_READ | vk::AccessFlags2::TRANSFER_WRITE)];
+        unsafe { self.vk.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&entry_bar)) };
+        self.sync_stats.barriers += 1;
+
+        let mut any_fill = false;
+        for &(key, off, _, len) in &resolved {
             if len < key.bytes() {
-                // The view runs past its backing block (or ends off 4 bytes): the bytes after the
-                // copy read 0, as reads past a view's end on the D3D12 path (pipeline/host.rs
-                // robustness), not a previous home's bytes.
-                if len < key.len {
-                    let tl = umem::timeline::hole("buffer view not on 4 bytes past its title memory", key.addr + len);
-                    self.fail("buffer view not on 4 bytes past its title memory (tail reads 0)", || format!("{:#x} len {} of {} {tl}", key.addr, len, key.len));
-                }
                 // Only the tail from the dword the copy ends in; the copy below (after a barrier)
                 // writes that dword's leading bytes again.
                 let from = len & !3;
+                let snap = key.span() / 2;
                 unsafe {
                     self.vk.cmd_fill_buffer(cb, dst, off + from, key.bytes() - from, 0);
                     if key.kind == ExactKind::Unordered {
                         self.vk.cmd_fill_buffer(cb, dst, off + snap + from, key.bytes() - from, 0);
                     }
                 }
-                self.barrier_all(cb);
+                any_fill = true;
             }
-            unsafe {
-                self.vk.cmd_copy_buffer(cb, loc.buffer, dst, &[vk::BufferCopy { src_offset: loc.offset, dst_offset: off, size: len }]);
-                if key.kind == ExactKind::Unordered {
-                    self.vk.cmd_copy_buffer(cb, loc.buffer, dst, &[vk::BufferCopy { src_offset: loc.offset, dst_offset: off + snap, size: len }]);
+        }
+        if any_fill {
+            let fill_bar = [vk::MemoryBarrier2::default()
+                .src_stage_mask(vk::PipelineStageFlags2::COPY)
+                .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+                .dst_stage_mask(vk::PipelineStageFlags2::COPY)
+                .dst_access_mask(vk::AccessFlags2::TRANSFER_WRITE)];
+            unsafe { self.vk.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&fill_bar)) };
+            self.sync_stats.barriers += 1;
+        }
+
+        let mut by_src: Vec<(vk::Buffer, Vec<vk::BufferCopy>)> = Vec::new();
+        for (key, off, loc, len) in resolved {
+            let snap = key.span() / 2;
+            let regions = match by_src.iter_mut().find(|(b, _)| *b == loc.buffer) {
+                Some((_, v)) => v,
+                None => {
+                    by_src.push((loc.buffer, Vec::new()));
+                    &mut by_src.last_mut().unwrap().1
                 }
-            }
+            };
+            regions.push(vk::BufferCopy { src_offset: loc.offset, dst_offset: off, size: len });
             if key.kind == ExactKind::Unordered {
+                regions.push(vk::BufferCopy { src_offset: loc.offset, dst_offset: off + snap, size: len });
                 self.exact_back.push((base + off, base + off + snap, loc.device_address, len));
             }
             self.exact_copies += 1;
         }
-        self.barrier_all(cb);
+        for (src_buf, regions) in by_src {
+            unsafe { self.vk.cmd_copy_buffer(cb, src_buf, dst, &regions) };
+        }
+        let exit_bar = [vk::MemoryBarrier2::default()
+            .src_stage_mask(vk::PipelineStageFlags2::COPY)
+            .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+            .dst_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+            .dst_access_mask(vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE)];
+        unsafe { self.vk.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&exit_bar)) };
+        self.sync_stats.barriers += 1;
     }
 
     /// After an op (`sync_op`): what it wrote into homes of unordered views goes back into title
@@ -457,5 +499,31 @@ mod tests {
         assert_eq!(h.attach(5, key(0x16, MOST), 12), None);
         h.retire(12);
         assert_eq!(h.attach(5, key(0x16, MOST), 12), Some(a));
+    }
+
+    #[test]
+    fn stale_all_invalidates_in_o1_and_detach_skips_stale_due_entries() {
+        let mut h = Homes::default();
+        let k1 = key(0x2, 128);
+        let a1 = h.attach(1, k1, 1).unwrap();
+        h.read(1);
+        assert_eq!(h.take_due(7), vec![(k1, a1)]);
+        // Same epoch without stale_all skips recopy.
+        h.read(1);
+        assert!(h.take_due(7).is_empty());
+        // O(1) stale_all forces recopy even under the same epoch.
+        h.stale_all();
+        h.read(1);
+        assert_eq!(h.take_due(7), vec![(k1, a1)]);
+
+        // Queuing then detaching and re-attaching without a read skips the stale due entry.
+        h.read(1);
+        h.detach(1, 2);
+        h.retire(2);
+        let a2 = h.attach(2, k1, 3).unwrap();
+        assert_eq!(a2, a1);
+        assert!(h.take_due(8).is_empty());
+        h.read(2);
+        assert_eq!(h.take_due(8), vec![(k1, a1)]);
     }
 }

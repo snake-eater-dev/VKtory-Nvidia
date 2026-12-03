@@ -169,13 +169,16 @@ impl VulkanBackend {
             // held before.
             if matches!(resolved, ResolvedRef::NotAView(_) | ResolvedRef::Stale) {
                 if let Some(index) = known_index.or_else(|| self.slot_index(addr)) {
-                    // What a view write resets first (below), so the slot is null in every part:
-                    // as victory-gpu's `HostHeap::make_at` with no view kept (`null_for`, then
-                    // `twin_made(index, false)`, `keep(index, None)`). Until 2026-11-27 this path
-                    // left the slot's twin and stride entries, so a nulled slot that had shown a
-                    // depth texture's twin still marked the twin written at every read.
-                    self.slot_reset(index);
-                    self.write_null_slot(index);
+                    // Clean empty slots need no reset/null job: skip `slot_reset` + `write_null_slot`
+                    // when no hook/image/buffer flag, pending stride zero, or dirty `dbuf0` binding exists.
+                    if u64::from(index) >= SLOT_STRIDES_COUNT
+                        || self.slot_flags.has(index, slotcache::FLAG_HOOK | slotcache::FLAG_IMAGE | slotcache::FLAG_BUFFER)
+                        || self.stride_owed == Some(index)
+                        || self.aside_slot_dirty(index)
+                    {
+                        self.slot_reset(index);
+                        self.write_null_slot(index);
+                    }
                 }
             }
             return Exit::Final("the words resolve to no view; live caches words that are no view (the tag) and tries table misses again (live/slots.rs)");
@@ -352,7 +355,10 @@ impl VulkanBackend {
                     self.hold_lower(id, first, filled, addr - u64::from(index) * 32, index);
                 }
                 if alias.is_none() && !self.images.contains_key(&id) {
-                    let rd = ResourceDesc::from_words(r);
+                    let mut rd = ResourceDesc::from_words(r);
+                    if unordered && rd.format == 67 && !fmt::e5b9g9r9_rw_supported() {
+                        rd.flags |= 4;
+                    }
                     // A copy let go because its source went (srclife.rs), whose memory is not back: null, tried again.
                     if self.lazy_source_gone(id) {
                         self.write_null_slot(index);
@@ -453,7 +459,7 @@ impl VulkanBackend {
                     return Exit::Retry;
                 }
             };
-            let vfmt = if desc[0] == 0 || img.depth { img.fmt } else { fmt::dxgi(desc[0], false).map_or(img.fmt, |f| f.0) };
+            let vfmt = if desc[0] == 0 || img.depth { img.fmt } else { fmt::view_format_for(desc[0], img.desc.format, img.fmt) };
             // ResourceMinLODClamp, as vkd3d-proton's vkd3d_setup_texture_view (resource.c:5806-5830): the clamp
             // is absolute; past the view's last level the view is null; above its first level it becomes the
             // view's minLod (VK_EXT_image_view_min_lod), else the first level rounds down to it. A streaming

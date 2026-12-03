@@ -1,9 +1,9 @@
-# Creator message (02-12-2026)
+# Creator message (04-12-2026)
 
-Weekly Gemini limit is used, the project is stalled. 
+Back on track. Trying to fix Series S black screen issue
 
 
-Run a Series X test. Data captured from the cell segment:
+Previous Series X test from 02-12-2026. Data captured from the cell segment:
 
 Average FPS: 2.9. Average Ms: 340.0 ms
 P99: 1798.8
@@ -22,10 +22,10 @@ Specifications:
 Videocard: RTX 3070 8 GB
 CPU: AMD Ryzen 5 5600X 6-Core
 RAM: 16 GB
-Disc: HDD
+Disc: SSD
 
 
-Final verdict: runs bad as hell. Will do another test when a proper SSD will arrive
+Final verdict: runs bad as hell
 
 Now for the Gemini part of the Readme
 
@@ -185,8 +185,47 @@ Common `play.ps1` switches: `-Console series-x|series-s`, `-RunSecs <N>`, `-Stri
 ### Recommended 8 GB VRAM Setup (e.g., RTX 3070)
 
 - **Series X + 1080p/1440p Render Patch (recommended visual/VRAM balance):** Keep `Console = series-x` and enable `VICTORY_RENDER_1080P=1` (*1440p Output, 1080p Scene*). Avoids the heavy 4K temporal targets while preserving Series X behavior.
-- **Series S Profile (`-Console series-s`):** Keep `VICTORY_RENDER_1080P` and `VICTORY_NATIVE_1440P` **off** (`Console Native`), since `victory.exe` rejects 1440p patches under `series-s` with `Error: 1440p output needs the Series X profile`. If launching via `play.ps1 -Console series-s` directly, make sure `vktory.local.ps1` does not set `$env:VICTORY_RENDER_1080P = "1"` or `$env:VICTORY_NATIVE_1440P = "1"`.
+- **Series S Profile (`-Console series-s`):** Puts the title on its 8 GB / non-RT preset (no standalone `VICTORY_RENDER_1080P` patch needed, see quirks below).
 - **Ray Tracing:** There is no standalone live emulator flag to strip ray tracing (`VKB_NO_RTBUILD` applies only to `vk-replay`). Running `series-s` puts the title on its Series S preset (RT off by default), or you can select the non-RT *Performance* mode inside the game's graphics settings.
+
+### Xbox Series S Profile: Quirks & Fixes (Launcher & CLI)
+
+Running `-Console series-s` exercises several Series S–only code paths in the title (`amd_fidelityfx_upscaler_xbox.dll` / FSR 4, tighter memory/streaming budgets, and different GPU formats). Use the settings below when launching **Series S**:
+
+1. **1440p / 1080p Series X render patches are rejected under `series-s`**
+   - **Symptom:** `victory.exe` exits immediately with `Error: 1440p output needs the Series X profile`.
+   - **Launcher:** On **Display, Input & Console**, set **Console Profile (`VKTORY_CONSOLE`)** to `Series S — 8 GB / lower res` and **Resolution / Render Patch** to `Console Native (no patch)`.
+   - **CLI:** Pass `-Console series-s` and make sure neither `vktory.local.ps1` nor your shell sets `VICTORY_RENDER_1080P=1` or `VICTORY_NATIVE_1440P=1` (or pass `-NoLocalConfig`).
+
+2. **Display mode defaults to `1920x1080` on Series S (do not force `3840x2160`)**
+   - **Quirk:** `VICTORY_DISPLAY_MODE` automatically defaults to `1920x1080` when `series-s` is active (keeping `3840x2160` on `series-x`). Explicitly leaving `3840x2160` set wastes scarce 8 GB VRAM/GTT headroom. *(Note: the title may still allocate a `3840x2160` presentation surface while reporting `1920x1080` display mode.)*
+   - **Launcher:** On **Display, Input & Console**, leave **Display Mode (`VICTORY_DISPLAY_MODE`)** blank (auto) or set it to `1920x1080`.
+   - **CLI:** Leave `$env:VICTORY_DISPLAY_MODE` unset or set `$env:VICTORY_DISPLAY_MODE = "1920x1080"`.
+
+3. **Fast SSD DirectStorage / page-mapping streaming race crashes during loading**
+   - **Symptom:** Crashes/breakpoint traps during archive loading (`+0x4da6315` / `+0x4f8377c`) on fast NVMe/SATA SSDs under the Series S memory profile, or OOM/early termination if lazy commits are disabled on 16 GB RAM PCs.
+   - **Launcher:** On **Run Behavior & Diagnostics** → **Extra Environment Variables (KEY=VALUE per line, # comments ignored)**, add:
+     ```ini
+     VICTORY_DSTORAGE_WORKERS=1
+     VICTORY_MAP_THREADS=1
+     ```
+     On **GPU, Memory & Performance**, keep **Lazy Commit Chunk MB (`UMEM_LAZY_COMMIT_MB`)** at `4` (do **not** set `0` on 16 GB RAM machines).
+   - **CLI:**
+     ```powershell
+     $env:VICTORY_DSTORAGE_WORKERS = "1"
+     $env:VICTORY_MAP_THREADS = "1"
+     .\tools\play.ps1 -Console series-s
+     ```
+
+4. **Valid binary `bcpack-tables.bin` is required**
+   - **Symptom:** Unpacked/wrong-format (e.g., JSON) tables fail `Tables::parse` in `bcpack.rs`, causing texture corruption or startup/streaming failures.
+   - **Launcher:** On **Paths & Setup** → **BCPack Tables (`VICTORY_BCPACK_TABLES`)**, point to your **79,002-byte binary** `bcpack-tables.bin`.
+   - **CLI:** Set `$env:VICTORY_BCPACK_TABLES = "F:\path\to\bcpack-tables.bin"` in `vktory.local.ps1` or your shell.
+
+5. **First-run FSR 4 shader stalls & NVIDIA black screen on world entry**
+   - **Quirk:** Series S loads `amd_fidelityfx_upscaler_xbox.dll` (FSR 4, 29 compute passes), which Series X does not. The first run compiles those extra shaders at world entry (cached in SQLite for subsequent runs). On NVIDIA GPUs, Series S also relies on a `VK_FORMAT_B10G11R11_UFLOAT_PACK32` stand-in for `DXGI_FORMAT_R9G9B9E5_SHAREDEXP` (DXGI `67`) RT/UAV targets and `ClearUnorderedAccessViewUint`/`Float` (`0x1a8`/`0x1b0`) support—older builds without both render a black 3D scene after the intro videos.
+   - **Launcher:** Click **Rebuild** after pulling updates, then click **Warm Shaders** before **Launch Game**.
+   - **CLI:** Run `.\tools\build.ps1`, then launch with `.\tools\play.ps1 -Console series-s` (runs shader warming by default unless `-NoStoreWarm` / `STORE_WARM=0` is passed).
 
 ### In-Game Hotkeys & Overlays
 
@@ -247,7 +286,7 @@ All `greenfield/` and `crates/victory-gpu/` toggles are also tracked in [greenfi
 | `VICTORY_NATIVE_SIZE` | `2560x1440` | Custom `WxH` target resolution used with `VICTORY_NATIVE_1440P` / `VICTORY_MENU_RES` |
 | `VICTORY_NATIVE_WIDE` | unset | `1` = experimental ultrawide aspect scaling at 1440p height |
 | `VICTORY_DISPLAY` | `borderless` | Startup window mode: `borderless`, `fullscreen`, or `windowed` |
-| `VICTORY_DISPLAY_MODE` | `3840x2160` | Reported console display dimensions |
+| `VICTORY_DISPLAY_MODE` | `3840x2160` (`series-x`) / `1920x1080` (`series-s`) | Reported console display dimensions |
 | `VICTORY_FULLSCREEN` | `keep` | Fullscreen aspect handling: `keep`, `fill`, or `stretch` |
 | `VICTORY_FULLSCREEN_BARS` | `1` | `0` = disable aspect letterbox/pillarbox bars in fullscreen |
 | `VICTORY_FRAME_INTERVAL_MS` | Title default | Target frame pacer interval in ms (e.g. `16.667` for 60 fps, `0` = uncapped) |
@@ -344,7 +383,9 @@ All `greenfield/` and `crates/victory-gpu/` toggles are also tracked in [greenfi
 | `VICTORY_QUIET_WATCHDOG` | `1` | `1` = suppress periodic watchdog log spam |
 | `VICTORY_STARTUP_PRIORITIES` / `VICTORY_TITLE_AFFINITY` / `VICTORY_TITLE_SLOW_SPREAD` | defaults | Title thread scheduling & CPU affinity (`fast`/`free`/`keep`) in `kernel.rs` |
 | `VICTORY_FILE_BUFFERED` / `VICTORY_READ_BOUNCE` | `0` | File I/O buffering and 8 MiB user bounce buffer options in `files.rs` |
-| `VICTORY_DSTORAGE_*` | defaults | DirectStorage staging/queue controls (`_STAGING_MB`, `_STAGING_NEXT`, `_WORKERS`, `_PRIORITY`, `_POLL_WAIT_US`, `_BUFFERS`, `_BUFFER_BUDGET`) |
+| `VICTORY_DSTORAGE_WORKERS` | auto | Number of DirectStorage worker threads (set `1` to serialize fast-SSD streaming on Series S) |
+| `VICTORY_MAP_THREADS` | auto | Number of parallel page-mapping threads in `xmem` (set `1` alongside `VICTORY_DSTORAGE_WORKERS=1` to avoid SSD mapping races) |
+| `VICTORY_DSTORAGE_*` | defaults | DirectStorage staging/queue controls (`_STAGING_MB`, `_STAGING_NEXT`, `_PRIORITY`, `_POLL_WAIT_US`, `_BUFFERS`, `_BUFFER_BUDGET`) |
 
 ### Diagnostics & Debugging
 

@@ -87,6 +87,12 @@ impl<W: Write> Backend for LogBackend<W> {
     fn clear_dsv(&mut self, t: TargetRef, f: u32, d: f32, s: u8, _r: &[Rect]) {
         self.line(format!("clear_dsv {:#x} flags {f} depth {d} stencil {s}", t.resource));
     }
+    fn clear_uav_uint(&mut self, r: Id, _d: Option<[u32; 10]>, v: [u32; 4], rects: &[Rect]) {
+        self.line(format!("clear_uav_uint {r:#x} {v:?} rects {}", rects.len()));
+    }
+    fn clear_uav_float(&mut self, r: Id, _d: Option<[u32; 10]>, v: [f32; 4], rects: &[Rect]) {
+        self.line(format!("clear_uav_float {r:#x} {v:?} rects {}", rects.len()));
+    }
     fn copy_buffer_region(&mut self, d: Id, dof: u64, s: Id, sof: u64, l: u64) {
         self.line(format!("copy_buffer_region {d:#x}+{dof:#x} <- {s:#x}+{sof:#x} len {l:#x}"));
     }

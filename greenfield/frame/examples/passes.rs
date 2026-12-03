@@ -52,7 +52,7 @@ fn main() {
                         Call::Dispatch { .. } => p.disp += 1,
                         Call::DispatchMesh { .. } | Call::DispatchMeshX { .. } => p.mesh += 1,
                         Call::ExecuteIndirect { .. } => p.indirect += 1,
-                        Call::ClearRtv { .. } => p.clears += 1,
+                        Call::ClearRtv { .. } | Call::ClearUavUint { .. } | Call::ClearUavFloat { .. } => p.clears += 1,
                         Call::ClearDsv { .. } => p.dclears += 1,
                         Call::BarrierGroupsFull { .. } | Call::Barrier(_) => p.barriers += 1,
                         Call::SetPipeline(x) => { p.pipes.insert(x); }
@@ -81,7 +81,7 @@ fn main() {
             if let Ok(r) = scan.log.decode(&scan.log.calls[i]) { match r.call {
                 Call::Draw{..} => k[0]+=1, Call::DrawIndexed{..} => k[1]+=1, Call::Dispatch{..} => k[2]+=1,
                 Call::DispatchMesh{..}|Call::DispatchMeshX{..} => k[3]+=1, Call::ExecuteIndirect{..} => k[4]+=1,
-                Call::ClearRtv{..} => k[5]+=1, Call::ClearDsv{..} => k[6]+=1,
+                Call::ClearRtv{..} | Call::ClearUavUint{..} | Call::ClearUavFloat{..} => k[5]+=1, Call::ClearDsv{..} => k[6]+=1,
                 Call::CopyBufferRegion{..}|Call::CopyTextureRegion{..}|Call::CopyResource{..} => k[7]+=1, _ => {} } }
         }
         lists.push((v.len(), scan.log.calls[v[0]].this, v[0], *v.last().unwrap(), k, *exec_idx));

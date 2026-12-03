@@ -366,6 +366,16 @@ impl Backend for PassBuilder<'_> {
         p.clears += 1;
         p.writes.insert(Res::Obj(t.resource));
     }
+    fn clear_uav_uint(&mut self, r: Id, _d: Option<[u32; 10]>, _v: [u32; 4], _r: &[Rect]) {
+        let p = self.pass(PassKind::Clear);
+        p.clears += 1;
+        p.writes.insert(Res::Obj(r));
+    }
+    fn clear_uav_float(&mut self, r: Id, _d: Option<[u32; 10]>, _v: [f32; 4], _r: &[Rect]) {
+        let p = self.pass(PassKind::Clear);
+        p.clears += 1;
+        p.writes.insert(Res::Obj(r));
+    }
     fn copy_buffer_region(&mut self, d: Id, _do: u64, s: Id, _so: u64, _l: u64) {
         let (dr, sr) = (self.tex_res(d), self.tex_res(s));
         let p = self.pass(PassKind::Copy);

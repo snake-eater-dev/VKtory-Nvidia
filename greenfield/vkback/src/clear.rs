@@ -2,9 +2,98 @@
 //! vkd3d-proton (the D3D12 path hands both to it: victory-gpu list.rs:1369-1470 `clear_rtv`,
 //! `clear_dsv` call ClearRenderTargetView / ClearDepthStencilView with the title's rects).
 
-use crate::fmt;
+use crate::{fmt, viewdesc};
 use ash::vk;
 use frame::backend::TargetRef;
+
+/// Clear values for `ClearUnorderedAccessViewUint` and `ClearUnorderedAccessViewFloat`.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum UavClear {
+    Uint([u32; 4]),
+    Float([f32; 4]),
+}
+
+/// 32-bit fill word for clearing a buffer UAV with `vkCmdFillBuffer`.
+pub(crate) fn uav_buffer_word(desc: Option<&[u32; 10]>, clear: UavClear) -> u32 {
+    match clear {
+        UavClear::Float(v) => {
+            if v == [0.0; 4] {
+                0
+            } else {
+                v[0].to_bits()
+            }
+        }
+        UavClear::Uint(v) => {
+            if v == [0; 4] {
+                return 0;
+            }
+            let fmt = desc.map_or(0, |d| d[0]);
+            match fmt {
+                60..=65 => (v[0] & 0xff) * 0x0101_0101,
+                48..=52 => (v[0] & 0xff) | ((v[1] & 0xff) << 8) | (((v[0] & 0xff) | ((v[1] & 0xff) << 8)) << 16),
+                27..=32 | 87..=93 => (v[0] & 0xff) | ((v[1] & 0xff) << 8) | ((v[2] & 0xff) << 16) | ((v[3] & 0xff) << 24),
+                53..=59 => (v[0] & 0xffff) * 0x0001_0001,
+                33..=38 => (v[0] & 0xffff) | ((v[1] & 0xffff) << 16),
+                _ => v[0],
+            }
+        }
+    }
+}
+
+/// Converts `ClearUnorderedAccessViewUint` values into a `vk::ClearColorValue` appropriate for `fmt`.
+pub(crate) fn uav_uint_color_value(fmt: vk::Format, values: [u32; 4]) -> vk::ClearColorValue {
+    use vk::Format as F;
+    match fmt {
+        F::R8_UINT
+        | F::R8G8_UINT
+        | F::R8G8B8A8_UINT
+        | F::R16_UINT
+        | F::R16G16_UINT
+        | F::R16G16B16A16_UINT
+        | F::R32_UINT
+        | F::R32G32_UINT
+        | F::R32G32B32_UINT
+        | F::R32G32B32A32_UINT
+        | F::A2B10G10R10_UINT_PACK32 => vk::ClearColorValue { uint32: values },
+        F::R8_SINT
+        | F::R8G8_SINT
+        | F::R8G8B8A8_SINT
+        | F::R16_SINT
+        | F::R16G16_SINT
+        | F::R16G16B16A16_SINT
+        | F::R32_SINT
+        | F::R32G32_SINT
+        | F::R32G32B32_SINT
+        | F::R32G32B32A32_SINT => vk::ClearColorValue { int32: values.map(|v| v as i32) },
+        F::R8_UNORM | F::A8_UNORM_KHR | F::R8G8_UNORM | F::R8G8B8A8_UNORM | F::R8G8B8A8_SRGB | F::B8G8R8A8_UNORM | F::B8G8R8A8_SRGB => {
+            vk::ClearColorValue { float32: values.map(|v| (v & 0xff) as f32 / 255.0) }
+        }
+        F::R16_UNORM | F::R16G16_UNORM | F::R16G16B16A16_UNORM => {
+            vk::ClearColorValue { float32: values.map(|v| (v & 0xffff) as f32 / 65535.0) }
+        }
+        F::A2B10G10R10_UNORM_PACK32 => vk::ClearColorValue {
+            float32: [
+                (values[0] & 0x3ff) as f32 / 1023.0,
+                (values[1] & 0x3ff) as f32 / 1023.0,
+                (values[2] & 0x3ff) as f32 / 1023.0,
+                (values[3] & 0x3) as f32 / 3.0,
+            ],
+        },
+        F::R8_SNORM | F::R8G8_SNORM | F::R8G8B8A8_SNORM => {
+            vk::ClearColorValue { float32: values.map(|v| ((v as i8) as f32 / 127.0).clamp(-1.0, 1.0)) }
+        }
+        F::R16_SNORM | F::R16G16_SNORM | F::R16G16B16A16_SNORM => {
+            vk::ClearColorValue { float32: values.map(|v| ((v as i16) as f32 / 32767.0).clamp(-1.0, 1.0)) }
+        }
+        _ => {
+            if values == [0; 4] {
+                vk::ClearColorValue { float32: [0.0; 4] }
+            } else {
+                vk::ClearColorValue { float32: values.map(f32::from_bits) }
+            }
+        }
+    }
+}
 
 /// What vkd3d-proton makes of the four floats ClearRenderTargetView takes, for a view of format
 /// `fmt` (command.c:15856 `d3d12_command_list_ClearRenderTargetView`): integer formats get the
@@ -209,6 +298,127 @@ impl crate::VulkanBackend {
         }
         true
     }
+
+    /// `ClearUnorderedAccessViewUint` / `ClearUnorderedAccessViewFloat`.
+    pub(crate) fn clear_uav(&mut self, resource: frame::backend::Id, desc: Option<[u32; 10]>, clear: UavClear, rects: &[frame::d3d::Rect]) {
+        let Some(cb) = self.cb else { return };
+        if resource == 0 {
+            self.note("clear uav of null resource (skipped)", || String::new());
+            return;
+        }
+        if let Some(&(base, rsize)) = self.buffers.get(&resource) {
+            let (start, byte_len) = match desc {
+                Some(d) if d[1] == 1 => {
+                    let (first, num, stride, raw) = viewdesc::buffer(false, &d);
+                    let elem = if raw || d[0] == 39 {
+                        4
+                    } else if stride != 0 {
+                        u64::from(stride)
+                    } else {
+                        u64::from(fmt::dxgi(d[0], false).map_or(4, |f| f.1))
+                    };
+                    let off = first.saturating_mul(elem);
+                    let start = base.saturating_add(off);
+                    let avail = rsize.saturating_sub(off);
+                    let len = if num != 0 { num.saturating_mul(elem).min(avail) } else { avail };
+                    (start, len)
+                }
+                _ => (base, rsize),
+            };
+            let word = uav_buffer_word(desc.as_ref(), clear);
+            let mut addr = start;
+            let mut rem = byte_len & !3;
+            if rem == 0 {
+                return;
+            }
+            if !addr.is_multiple_of(4) {
+                self.note("clear uav buffer not 4-byte aligned (skipped)", || format!("{resource:#x} at {addr:#x}"));
+                return;
+            }
+            let cb = self.pre_op(cb, "op: clear uav");
+            while rem > 0 {
+                let Some(loc) = self.tm.as_ref().and_then(|t| t.locate(addr)) else {
+                    self.note("clear uav buffer over uncommitted memory", || format!("{resource:#x} at {addr:#x}"));
+                    break;
+                };
+                let n = rem.min(loc.remaining) & !3;
+                if n == 0 {
+                    break;
+                }
+                unsafe { self.vk.cmd_fill_buffer(cb, loc.buffer, loc.offset, n, word) };
+                addr += n;
+                rem -= n;
+            }
+            self.dirty = true;
+            self.sync_op(|| format!("clear uav buf {resource:#x} {start:#x}+{byte_len:#x}"));
+            return;
+        }
+
+        if !self.images.contains_key(&resource) && self.lazy.contains_key(&resource) {
+            let _ = self.ensure_image_or(resource, true);
+        }
+        let Some((image, img_fmt, img_desc_fmt, dim, img_mips, img_layers, is_depth, width, height)) =
+            self.images.get(&resource).map(|img| (img.image, img.fmt, img.desc.format, img.desc.dimension, img.mips, img.layers, img.depth, img.desc.width, img.desc.height))
+        else {
+            self.note("clear uav of unknown resource (skipped)", || format!("{resource:#x}"));
+            return;
+        };
+        if is_depth {
+            self.note("clear uav of depth texture (skipped)", || format!("{resource:#x}"));
+            return;
+        }
+        let default_layers = if dim == 4 { 1 } else { img_layers.max(1) };
+        let (mip, layer, layers) = match desc.and_then(|d| viewdesc::range(false, &d, img_mips, img_layers)) {
+            Some((_, m, _, l, n)) => {
+                let m = m.min(img_mips.saturating_sub(1));
+                let total = if dim == 4 { 1 } else { img_layers.max(1) };
+                let l = l.min(total - 1);
+                let n = if n == 0 || n == u32::MAX { total - l } else { n.min(total - l) }.max(1);
+                (m, l, n)
+            }
+            None => (0, 0, default_layers),
+        };
+        let view_fmt = desc.map_or(img_fmt, |d| fmt::view_format_for(d[0], img_desc_fmt, img_fmt));
+        let c = match clear {
+            UavClear::Float(v) => {
+                if self.clear_convert {
+                    color_value(view_fmt, v)
+                } else {
+                    vk::ClearColorValue { float32: v }
+                }
+            }
+            UavClear::Uint(v) => uav_uint_color_value(view_fmt, v),
+        };
+        self.clear_att = Some(resource);
+        let cb = self.pre_op(cb, "op: clear uav");
+        if !self.touched.contains(&resource) {
+            self.touched.push(resource);
+        }
+        let ext = vk::Extent2D { width: ((width as u32) >> mip).max(1), height: (height >> mip).max(1) };
+        if let Some(r) = clip(rects, ext) {
+            let color_att_ok = unsafe { self.d.instance.get_physical_device_format_properties(self.d.phys, img_fmt) }
+                .optimal_tiling_features
+                .contains(vk::FormatFeatureFlags::COLOR_ATTACHMENT);
+            if color_att_ok && mip == 0 && layer == 0 && layers == 1 {
+                let t = TargetRef { handle: 0, resource, desc: None, depth: false };
+                if self.clear_rects(cb, &t, vk::ImageAspectFlags::COLOR, vk::ClearValue { color: c }, &r, false) {
+                    self.dirty = true;
+                    self.sync_op(|| format!("clear uav rects {resource:#x}"));
+                    return;
+                }
+            }
+            self.note("clear uav partial rects: clearing whole subresource", || format!("{resource:#x} {img_fmt:?} mip {mip}"));
+        }
+        let range = vk::ImageSubresourceRange::default()
+            .aspect_mask(vk::ImageAspectFlags::COLOR)
+            .base_mip_level(mip)
+            .level_count(1)
+            .base_array_layer(layer)
+            .layer_count(layers);
+        unsafe { self.vk.cmd_clear_color_image(cb, image, vk::ImageLayout::GENERAL, &c, &[range]) };
+        self.dirty = true;
+        self.sync_op(|| format!("clear uav img {resource:#x}"));
+    }
 }
 
 #[cfg(test)]
@@ -245,5 +455,31 @@ mod tests {
         assert!(clip(&[Rect { left: -5, top: 0, right: 200, bottom: 50 }], ext).is_none());
         let r = clip(&[Rect { left: 10, top: -3, right: 120, bottom: 20 }, Rect { left: 30, top: 30, right: 30, bottom: 40 }], ext).unwrap();
         assert_eq!(r, vec![vk::Rect2D { offset: vk::Offset2D { x: 10, y: 0 }, extent: vk::Extent2D { width: 90, height: 20 } }]);
+    }
+
+    #[test]
+    fn uav_buffer_word_packs_zeros_and_typed_widths() {
+        assert_eq!(uav_buffer_word(None, UavClear::Uint([0; 4])), 0);
+        assert_eq!(uav_buffer_word(None, UavClear::Float([0.0; 4])), 0);
+        assert_eq!(uav_buffer_word(None, UavClear::Float([1.0, 0.0, 0.0, 0.0])), 1.0f32.to_bits());
+        let mut d = [0u32; 10];
+        d[0] = 62; // R8_UINT
+        assert_eq!(uav_buffer_word(Some(&d), UavClear::Uint([0x12, 0, 0, 0])), 0x1212_1212);
+        d[0] = 30; // R8G8B8A8_UINT
+        assert_eq!(uav_buffer_word(Some(&d), UavClear::Uint([1, 2, 3, 4])), 0x0403_0201);
+        d[0] = 57; // R16_UINT
+        assert_eq!(uav_buffer_word(Some(&d), UavClear::Uint([0xabcd, 0, 0, 0])), 0xabcd_abcd);
+        d[0] = 42; // R32_UINT
+        assert_eq!(uav_buffer_word(Some(&d), UavClear::Uint([0xdead_beef, 1, 2, 3])), 0xdead_beef);
+    }
+
+    #[test]
+    fn uav_uint_color_value_matches_format_semantics() {
+        let u = uav_uint_color_value(vk::Format::R32_UINT, [7, 0, 0, 0]);
+        assert_eq!(unsafe { u.uint32 }, [7, 0, 0, 0]);
+        let u8n = uav_uint_color_value(vk::Format::R8G8B8A8_UNORM, [255, 0, 255, 0]);
+        assert_eq!(unsafe { u8n.float32 }, [1.0, 0.0, 1.0, 0.0]);
+        let fz = uav_uint_color_value(vk::Format::R16G16B16A16_SFLOAT, [0, 0, 0, 0]);
+        assert_eq!(unsafe { fz.float32 }, [0.0, 0.0, 0.0, 0.0]);
     }
 }

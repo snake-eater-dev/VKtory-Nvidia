@@ -523,6 +523,12 @@ impl Aside {
         Some(mask)
     }
 
+    /// Returns whether slot `index` currently has any dirty non-null bindings in `dbuf0`.
+    #[inline]
+    pub(crate) fn slot_dirty(&self, index: u32) -> bool {
+        self.dirty.get(index) != 0
+    }
+
     /// The collected jobs as the next batch for the helper (`into`: an emptied vector to collect
     /// into from here on), None when there is nothing to send. Collecting stays as it is: what
     /// is written while the helper has this batch must come after it.
@@ -650,6 +656,11 @@ impl VulkanBackend {
             umem::loud::invariant("resource descriptor buffer written past the dirty-binding marks", || format!("+{off:#x} len {}: use queue_desc or a descriptor job", bytes.len()));
         }
         self.queue_write_raw(buf, off, bytes);
+    }
+
+    #[inline]
+    pub(crate) fn aside_slot_dirty(&self, index: u32) -> bool {
+        self.aside.borrow().slot_dirty(index)
     }
 
     #[inline]

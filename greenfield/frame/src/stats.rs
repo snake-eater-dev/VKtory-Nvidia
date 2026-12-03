@@ -437,6 +437,12 @@ impl Backend for StatsBackend<'_> {
             self.issues.note("clear of an unresolved target", || format!("{:#x}", t.handle));
         }
     }
+    fn clear_uav_uint(&mut self, _r: Id, _d: Option<[u32; 10]>, _v: [u32; 4], _rects: &[Rect]) {
+        self.n("clear_uav_uint");
+    }
+    fn clear_uav_float(&mut self, _r: Id, _d: Option<[u32; 10]>, _v: [f32; 4], _rects: &[Rect]) {
+        self.n("clear_uav_float");
+    }
     fn copy_buffer_region(&mut self, _d: Id, _do: u64, _s: Id, _so: u64, _l: u64) {
         self.n("copy_buffer_region");
     }

@@ -149,6 +149,8 @@ pub trait Backend {
     fn execute_indirect(&mut self, _sig: Id, _max: u32, _args: Id, _args_offset: u64, _count: Id, _count_offset: u64) {}
     fn clear_rtv(&mut self, _target: TargetRef, _color: [f32; 4], _rects: &[Rect]) {}
     fn clear_dsv(&mut self, _target: TargetRef, _flags: u32, _depth: f32, _stencil: u8, _rects: &[Rect]) {}
+    fn clear_uav_uint(&mut self, _resource: Id, _desc: Option<[u32; 10]>, _values: [u32; 4], _rects: &[Rect]) {}
+    fn clear_uav_float(&mut self, _resource: Id, _desc: Option<[u32; 10]>, _values: [f32; 4], _rects: &[Rect]) {}
     fn copy_buffer_region(&mut self, _dst: Id, _dst_offset: u64, _src: Id, _src_offset: u64, _len: u64) {}
     fn copy_texture_region(&mut self, _dst: Option<TexLoc>, _x: u32, _y: u32, _z: u32, _src: Option<TexLoc>, _b: Option<Box3>) {}
     fn copy_resource(&mut self, _dst: Id, _src: Id) {}

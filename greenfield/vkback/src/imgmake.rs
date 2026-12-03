@@ -17,8 +17,7 @@ impl VulkanBackend {
                 return Ok(img);
             }
         }
-        let depth_cap = desc.flags & 2 != 0;
-        let (fmt, bpp) = fmt::dxgi(desc.format, depth_cap).ok_or_else(|| format!("DXGI format {} unmapped", desc.format))?;
+        let (fmt, bpp) = fmt::image_format(desc.format, desc.flags).ok_or_else(|| format!("DXGI format {} unmapped", desc.format))?;
         let is_depth = fmt::is_depth(fmt);
         let (ty, extent, layers) = match desc.dimension {
             2 => (vk::ImageType::TYPE_1D, vk::Extent3D { width: desc.width as u32, height: 1, depth: 1 }, u32::from(desc.depth_or_array)),
@@ -169,6 +168,9 @@ impl VulkanBackend {
             return Ok(None);
         }
         let uav = desc.flags & UNORDERED != 0;
+        if desc.format == 67 && uav && !fmt::e5b9g9r9_rw_supported() {
+            return Ok(None);
+        }
         let Some((fmt, bpp)) = fmt::dxgi(desc.format, false) else { return Ok(None) };
         if fmt::is_depth(fmt) || fmt::is_bc(fmt) {
             return Ok(None);

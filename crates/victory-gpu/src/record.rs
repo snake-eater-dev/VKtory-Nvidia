@@ -105,6 +105,8 @@ pub enum Entry {
     /// `BarrierGroups` with the groups and their barriers as memory
     /// (`barrier_groups`); `BarrierGroups` recordings hold the pointer only.
     BarrierGroupsFull = 49,
+    ClearUavUint = 50,
+    ClearUavFloat = 51,
     // Queues.
     Execute = 100,
     Signal = 101,
@@ -166,7 +168,7 @@ impl Entry {
     /// The entry with the number `n`, for readers of the file.
     pub fn from_u16(n: u16) -> Option<Entry> {
         use Entry::*;
-        const ALL: [Entry; 89] = [
+        const ALL: [Entry; 91] = [
             ListClose, ListReset, Draw, DrawIndexed, Dispatch, CopyBufferRegion, CopyTextureRegion,
             CopyResource, Resolve, Topology, Viewports, Scissors, BlendFactor, StencilRef,
             SetPipeline, Barrier, Heaps, ComputeTable, GraphicsTable, ComputeConstant,
@@ -174,8 +176,9 @@ impl Entry {
             IndexBuffer, VertexBuffers, Targets, ClearDsv, ClearRtv, ExecuteIndirect, CopyMemory,
             DepthBounds, Write32, Write64, WaitValue, WaitValue64, CopyTextureRegionX,
             CopyResourceX, DispatchMesh, QueryMark, ResolveQueries, DispatchX, DispatchMeshX, Sync,
-            ListResetX, BarrierGroups, AllocateUpload, BarrierGroupsFull, Execute, Signal, Wait, Present,
-            CopyPageMappings, CopyPageMappingsRanges, CreateQueue, CreateQueueX, CreateAllocator,
+            ListResetX, BarrierGroups, AllocateUpload, BarrierGroupsFull, ClearUavUint,
+            ClearUavFloat, Execute, Signal, Wait, Present, CopyPageMappings,
+            CopyPageMappingsRanges, CreateQueue, CreateQueueX, CreateAllocator,
             CreateList, CreateListX,
             CreateFence, CreateQueryHeap, CreateSignature, CreateRoot, CreateDescriptorHeap,
             CreateHeap, CreateCommitted, CreateCommitted3, CreatePlaced, CreateAtAddress,

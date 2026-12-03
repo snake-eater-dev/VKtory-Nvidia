@@ -224,6 +224,11 @@ impl Dev {
                 .optimal_tiling_features
                 .contains(vk::FormatFeatureFlags::DEPTH_STENCIL_ATTACHMENT);
             crate::fmt::set_d16s8_supported(d16s8_ok);
+            let e5b9g9r9_ok = instance
+                .get_physical_device_format_properties(phys, vk::Format::E5B9G9R9_UFLOAT_PACK32)
+                .optimal_tiling_features
+                .contains(vk::FormatFeatureFlags::COLOR_ATTACHMENT | vk::FormatFeatureFlags::STORAGE_IMAGE);
+            crate::fmt::set_e5b9g9r9_rw_supported(e5b9g9r9_ok);
             crate::pipejob::set_subgroup_range(subgroup_range.0, subgroup_range.1);
             let sampler_pool = SamplerPool::new(dev.clone());
             Ok(Dev { entry, instance, phys, dev, queue, family, mem, pool, name, vendor_id, subgroup_range, bar_heap_size, limits, m5, min_lod: false, depth_bounds, mesh_queries: mesh.mesh_shader_queries == vk::TRUE, conservative: false, custom_border: false, sampler_pool, keep: None })
@@ -260,6 +265,11 @@ impl Dev {
                 .optimal_tiling_features
                 .contains(vk::FormatFeatureFlags::DEPTH_STENCIL_ATTACHMENT);
             crate::fmt::set_d16s8_supported(d16s8_ok);
+            let e5b9g9r9_ok = instance
+                .get_physical_device_format_properties(phys, vk::Format::E5B9G9R9_UFLOAT_PACK32)
+                .optimal_tiling_features
+                .contains(vk::FormatFeatureFlags::COLOR_ATTACHMENT | vk::FormatFeatureFlags::STORAGE_IMAGE);
+            crate::fmt::set_e5b9g9r9_rw_supported(e5b9g9r9_ok);
             crate::pipejob::set_subgroup_range(subgroup_range.0, subgroup_range.1);
             let depth_bounds = instance.get_physical_device_features(phys).depth_bounds == vk::TRUE;
             let sampler_pool = SamplerPool::new(dev.clone());

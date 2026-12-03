@@ -362,6 +362,9 @@ impl VulkanBackend {
         let now = Instant::now();
         let began = *self.hold.stall_began.get_or_insert(now);
         self.workers_busy(true);
+        if let Some(t) = self.tm.as_ref() {
+            t.m.set_evict_paused(true);
+        }
         self.maybe_save_pcache();
         let menu_on = crate::present::settings::menu_open();
         if (!self.hold.on && !menu_on)
@@ -517,6 +520,10 @@ impl VulkanBackend {
         self.hold.prewarm_seen.clear();
         self.hold.last_line = None;
         self.frame_no += 1;
+        if let Some(t) = self.tm.as_ref() {
+            t.m.set_evict_paused(false);
+            t.m.note_present();
+        }
         if self.live {
             self.let_go_idle();
             self.source_sweep();

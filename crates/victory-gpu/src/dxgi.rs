@@ -230,22 +230,27 @@ struct Mode {
 }
 const _: () = assert!(size_of::<Mode>() == 32);
 
+/// Resolves the reported display dimensions from `VICTORY_DISPLAY_MODE` or console defaults
+/// (`1920x1080` for Series S, `3840x2160` for Series X).
+fn resolve_display_size(asked: Option<&str>, console: crate::console::Console) -> (u32, u32) {
+    let parsed = asked.and_then(|v| {
+        let (w, h) = v.trim().split_once(['x', 'X'])?;
+        Some((w.trim().parse::<u32>().ok()?, h.trim().parse::<u32>().ok()?))
+    });
+    match parsed {
+        Some((w, h)) if (640..=7680).contains(&w) && (360..=4320).contains(&h) => (w, h),
+        _ if console == crate::console::Console::SeriesS => (1920, 1080),
+        _ => (3840, 2160),
+    }
+}
+
 /// The size of the display the console reports: `VICTORY_DISPLAY_MODE=WxH`
-/// if set (as a console reports the television it is plugged into: a
-/// Series X on a 1080p set lists a 1080p mode), else 3840x2160.
-/// shortcut: not yet the host display's own size by default; make it so
-/// once a title is seen to render for the mode it is given.
+/// if set, else `1920x1080` under the Series S profile or `3840x2160` under Series X.
 fn display_size() -> (u32, u32) {
     static SIZE: std::sync::OnceLock<(u32, u32)> = std::sync::OnceLock::new();
     *SIZE.get_or_init(|| {
-        let asked = std::env::var("VICTORY_DISPLAY_MODE").ok().and_then(|v| {
-            let (w, h) = v.trim().split_once(['x', 'X'])?;
-            Some((w.trim().parse::<u32>().ok()?, h.trim().parse::<u32>().ok()?))
-        });
-        let size = match asked {
-            Some((w, h)) if (640..=7680).contains(&w) && (360..=4320).contains(&h) => (w, h),
-            _ => (3840, 2160),
-        };
+        let env = std::env::var("VICTORY_DISPLAY_MODE").ok();
+        let size = resolve_display_size(env.as_deref(), crate::console::current());
         tracing::info!(width = size.0, height = size.1, "display mode reported to the title");
         size
     })
@@ -363,5 +368,15 @@ mod tests {
             assert_eq!(enumerate(object, 1, &mut out), NOT_FOUND, "{method}");
             assert!(out.is_null(), "{method} left a stale output pointer");
         }
+    }
+
+    #[test]
+    fn series_s_defaults_to_1080p_unless_display_mode_is_set() {
+        use crate::console::Console;
+        assert_eq!(resolve_display_size(None, Console::SeriesS), (1920, 1080));
+        assert_eq!(resolve_display_size(None, Console::SeriesX), (3840, 2160));
+        assert_eq!(resolve_display_size(Some("2560x1440"), Console::SeriesS), (2560, 1440));
+        assert_eq!(resolve_display_size(Some("invalid"), Console::SeriesS), (1920, 1080));
+        assert_eq!(resolve_display_size(Some("invalid"), Console::SeriesX), (3840, 2160));
     }
 }

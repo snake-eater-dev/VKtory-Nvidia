@@ -13,6 +13,32 @@ pub fn set_d16s8_supported(ok: bool) {
     D16S8_SUPPORTED.store(ok, Ordering::Relaxed);
 }
 
+/// Whether the live Vulkan device supports both `COLOR_ATTACHMENT` and `STORAGE_IMAGE` on
+/// `VK_FORMAT_E5B9G9R9_UFLOAT_PACK32` (DXGI 67). Xbox RDNA2 and AMD RADV support both, whereas
+/// NVIDIA treats `E5B9G9R9_UFLOAT_PACK32` as sampled-only, which would strip attachment/storage
+/// usage and drop Series S UAVs to null. When `false`, GPU-written DXGI 67 targets/UAVs and RT
+/// formats stand in with `VK_FORMAT_B10G11R11_UFLOAT_PACK32` (4 bpp, same HDR RGB float class),
+/// while read-only textures and `R32_UINT` aliases keep `E5B9G9R9_UFLOAT_PACK32`.
+static E5B9G9R9_RW_SUPPORTED: AtomicBool = AtomicBool::new(true);
+
+pub fn set_e5b9g9r9_rw_supported(ok: bool) {
+    E5B9G9R9_RW_SUPPORTED.store(ok, Ordering::Relaxed);
+}
+
+#[inline]
+pub fn e5b9g9r9_rw_supported() -> bool {
+    E5B9G9R9_RW_SUPPORTED.load(Ordering::Relaxed)
+}
+
+#[inline]
+pub fn e5b9g9r9_rw_format() -> F {
+    if e5b9g9r9_rw_supported() {
+        F::E5B9G9R9_UFLOAT_PACK32
+    } else {
+        F::B10G11R11_UFLOAT_PACK32
+    }
+}
+
 #[inline]
 fn d16s8_format() -> F {
     if D16S8_SUPPORTED.load(Ordering::Relaxed) {
@@ -20,6 +46,38 @@ fn d16s8_format() -> F {
     } else {
         F::D32_SFLOAT_S8_UINT
     }
+}
+
+/// Image creation format for `dxgi_fmt` and `D3D12_RESOURCE_FLAGS` (`flags`). Promotes GPU-written
+/// DXGI 67 (`ALLOW_RENDER_TARGET | ALLOW_UNORDERED_ACCESS`, `flags & 5 != 0`) to
+/// `B10G11R11_UFLOAT_PACK32` when the host GPU cannot render or store to `E5B9G9R9_UFLOAT_PACK32`.
+pub fn image_format(dxgi_fmt: u32, flags: u32) -> Option<(F, u32)> {
+    if dxgi_fmt == 67 && flags & 5 != 0 && !e5b9g9r9_rw_supported() {
+        return Some((F::B10G11R11_UFLOAT_PACK32, 4));
+    }
+    dxgi(dxgi_fmt, flags & 2 != 0)
+}
+
+/// Render-target format for graphics pipelines (`rt_formats[i]`): promotes DXGI 67 when the host
+/// GPU cannot attach `E5B9G9R9_UFLOAT_PACK32`.
+pub fn rt_format(dxgi_fmt: u32) -> Option<(F, u32)> {
+    if dxgi_fmt == 67 && !e5b9g9r9_rw_supported() {
+        return Some((F::B10G11R11_UFLOAT_PACK32, 4));
+    }
+    dxgi(dxgi_fmt, false)
+}
+
+/// View format over an image whose console DXGI format is `img_dxgi` and resolved Vulkan format is
+/// `img_fmt`: keeps the `B10G11R11_UFLOAT_PACK32` stand-in when viewing a promoted DXGI 67 target
+/// as DXGI 67, while preserving `E5B9G9R9_UFLOAT_PACK32` when aliasing e.g. `R32_UINT` (`42`).
+pub fn view_format_for(view_dxgi: u32, img_dxgi: u32, img_fmt: F) -> F {
+    if view_dxgi == 0 {
+        return img_fmt;
+    }
+    if view_dxgi == 67 && img_dxgi == 67 && img_fmt == F::B10G11R11_UFLOAT_PACK32 {
+        return F::B10G11R11_UFLOAT_PACK32;
+    }
+    dxgi(view_dxgi, false).map_or(img_fmt, |f| f.0)
 }
 
 /// (Vulkan format, bytes per texel). `depth_ok`: the resource may be a depth
@@ -356,6 +414,31 @@ mod tests {
         set_d16s8_supported(prev);
     }
 
+    #[test]
+    fn e5b9g9r9_rw_falls_back_to_b10g11r11_when_unsupported() {
+        let prev = E5B9G9R9_RW_SUPPORTED.load(Ordering::Relaxed);
+        set_e5b9g9r9_rw_supported(true);
+        assert_eq!(e5b9g9r9_rw_format(), F::E5B9G9R9_UFLOAT_PACK32);
+        assert_eq!(image_format(67, 4), Some((F::E5B9G9R9_UFLOAT_PACK32, 4)));
+        assert_eq!(rt_format(67), Some((F::E5B9G9R9_UFLOAT_PACK32, 4)));
+
+        set_e5b9g9r9_rw_supported(false);
+        assert_eq!(e5b9g9r9_rw_format(), F::B10G11R11_UFLOAT_PACK32);
+        assert_eq!(image_format(67, 0), Some((F::E5B9G9R9_UFLOAT_PACK32, 4)));
+        assert_eq!(image_format(67, 1), Some((F::B10G11R11_UFLOAT_PACK32, 4)));
+        assert_eq!(image_format(67, 4), Some((F::B10G11R11_UFLOAT_PACK32, 4)));
+        assert_eq!(rt_format(67), Some((F::B10G11R11_UFLOAT_PACK32, 4)));
+        assert_eq!(
+            view_format_for(67, 67, F::B10G11R11_UFLOAT_PACK32),
+            F::B10G11R11_UFLOAT_PACK32
+        );
+        assert_eq!(
+            view_format_for(67, 42, F::R32_UINT),
+            F::E5B9G9R9_UFLOAT_PACK32
+        );
+        set_e5b9g9r9_rw_supported(prev);
+    }
+
     #[cfg(windows)]
     #[test]
     fn host_gpu_supports_resolved_d16s8_format() {
@@ -363,6 +446,12 @@ mod tests {
         let (f, _) = dxgi(118, true).expect("DXGI 118 mapped");
         let feats = unsafe { d.instance.get_physical_device_format_properties(d.phys, f) }.optimal_tiling_features;
         assert!(feats.contains(ash::vk::FormatFeatureFlags::DEPTH_STENCIL_ATTACHMENT), "resolved DXGI 118 format {f:?} must support DEPTH_STENCIL_ATTACHMENT");
+        let rw67 = e5b9g9r9_rw_format();
+        let rw67_feats = unsafe { d.instance.get_physical_device_format_properties(d.phys, rw67) }.optimal_tiling_features;
+        assert!(
+            rw67_feats.contains(ash::vk::FormatFeatureFlags::COLOR_ATTACHMENT | ash::vk::FormatFeatureFlags::STORAGE_IMAGE),
+            "resolved DXGI 67 RW format {rw67:?} must support COLOR_ATTACHMENT and STORAGE_IMAGE"
+        );
         // Every non-96-bit (RGB32) mapped DXGI format must be supported for optimal tiling on the host GPU.
         for code in 1..=120u32 {
             if matches!(code, 5..=8) {

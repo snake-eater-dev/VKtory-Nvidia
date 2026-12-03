@@ -817,6 +817,16 @@ impl Memory {
         self.cfg.full_features && unsafe { self.instance.enumerate_device_extension_properties(self.pdev) }
             .is_ok_and(|v| v.iter().any(|e| e.extension_name_as_c_str() == Ok(ash::khr::maintenance5::NAME)))
     }
+    /// Advances the eviction frame generation counter (called once per presented frame).
+    pub fn note_present(&self) {
+        self.touch.note_present();
+    }
+
+    /// Pauses or resumes active background eviction (e.g. while stalling on shader/pipeline compiles).
+    pub fn set_evict_paused(&self, paused: bool) {
+        self.touch.set_evict_paused(paused);
+    }
+
     /// VK_EXT_device_fault enabled on the device (full_features, offered, and supported).
     pub fn has_device_fault(&self) -> bool {
         self.device_fault.is_some()

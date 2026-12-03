@@ -718,6 +718,18 @@ impl<'a> Replayer<'a> {
                     let t = self.target(be, handle, true, seq);
                     be.clear_dsv(t, flags, depth, stencil, &rects)
                 }
+                Call::ClearUavUint { resource, desc, values, rects, .. } => {
+                    if resource != 0 {
+                        self.resource(be, resource, seq, "clear uav");
+                    }
+                    be.clear_uav_uint(resource, desc, values, &rects)
+                }
+                Call::ClearUavFloat { resource, desc, values, rects, .. } => {
+                    if resource != 0 {
+                        self.resource(be, resource, seq, "clear uav");
+                    }
+                    be.clear_uav_float(resource, desc, values, &rects)
+                }
                 Call::ExecuteIndirect { signature, max, args, offset, count, count_offset } => {
                     self.obj(be, signature, seq, "indirect signature");
                     self.resource(be, args, seq, "indirect args");

@@ -440,6 +440,79 @@ pub(crate) extern "system" fn clear_dsv(
     changed(this);
 }
 
+#[cfg(all(windows, feature = "diagnostics"))]
+fn uav_desc_for(cpu_handle: u64, gpu_handle: u64) -> Option<[u32; 10]> {
+    match crate::descriptor::view(cpu_handle).or_else(|| crate::descriptor::view(gpu_handle)) {
+        Some(crate::descriptor::View::Unordered(_, _, desc)) => desc,
+        Some(crate::descriptor::View::Placed(true, _, d16)) => Some(std::array::from_fn(|i| d16[i])),
+        _ => None,
+    }
+}
+
+pub(crate) extern "system" fn clear_uav_uint(
+    this: This,
+    gpu_handle: u64,
+    cpu_handle: u64,
+    resource: This,
+    values: *const [u32; 4],
+    count: u32,
+    rects: *const Rect,
+) {
+    #[cfg(all(windows, feature = "diagnostics"))]
+    {
+        let desc = uav_desc_for(cpu_handle, gpu_handle);
+        let desc_bytes = match desc.as_ref() {
+            Some(d) => crate::record::Bytes::of(d, 1),
+            None => crate::record::Bytes(std::ptr::null(), 0),
+        };
+        crate::record::call!(
+            crate::record::Entry::ClearUavUint,
+            this,
+            gpu_handle,
+            cpu_handle,
+            resource,
+            desc_bytes,
+            crate::record::Bytes::of(values, 1),
+            count,
+            crate::record::Bytes::of(rects, count as usize)
+        );
+    }
+    let _ = (gpu_handle, cpu_handle, resource, values, count, rects);
+    changed(this);
+}
+
+pub(crate) extern "system" fn clear_uav_float(
+    this: This,
+    gpu_handle: u64,
+    cpu_handle: u64,
+    resource: This,
+    values: *const [f32; 4],
+    count: u32,
+    rects: *const Rect,
+) {
+    #[cfg(all(windows, feature = "diagnostics"))]
+    {
+        let desc = uav_desc_for(cpu_handle, gpu_handle);
+        let desc_bytes = match desc.as_ref() {
+            Some(d) => crate::record::Bytes::of(d, 1),
+            None => crate::record::Bytes(std::ptr::null(), 0),
+        };
+        crate::record::call!(
+            crate::record::Entry::ClearUavFloat,
+            this,
+            gpu_handle,
+            cpu_handle,
+            resource,
+            desc_bytes,
+            crate::record::Bytes::of(values, 1),
+            count,
+            crate::record::Bytes::of(rects, count as usize)
+        );
+    }
+    let _ = (gpu_handle, cpu_handle, resource, values, count, rects);
+    changed(this);
+}
+
 pub(crate) extern "system" fn copy_memory(this: This, dst: u64, src: u64, len: u64, _flags: u32) {
     #[cfg(all(windows, feature = "diagnostics"))]
     crate::record::call!(crate::record::Entry::CopyMemory, this, dst, src, len, _flags);
@@ -979,7 +1052,7 @@ pub(crate) extern "system" fn write64(this: This, address: u64, value: u64, _flu
 /// layout): IUnknown 3, object 4, device child 1, list 1, graphics list 96
 /// (59 as on PC, then console ones), then versions 1-6 (6 + 1 + 1 + 11 + 3
 /// + 13): 140 slots.
-const METHODS: [(usize, *const ()); 52] = [
+const METHODS: [(usize, *const ()); 54] = [
     (0, list_query as *const ()),
     (2, list_release as *const ()),
     (7, object::parent_device as *const ()),      // 0x38
@@ -1020,6 +1093,8 @@ const METHODS: [(usize, *const ()); 52] = [
     (50, state::targets as *const ()),            // 0x190
     (51, clear_dsv as *const ()),                 // 0x198
     (52, clear_rtv as *const ()),                 // 0x1a0
+    (53, clear_uav_uint as *const ()),            // 0x1a8
+    (54, clear_uav_float as *const ()),           // 0x1b0
     (59, execute_indirect as *const ()),          // 0x1d8 indirect
     (60, copy_memory as *const ()),               // 0x1e0
     (68, state::depth_bounds as *const ()),       // 0x220 depth bounds
@@ -1166,6 +1241,15 @@ mod tests {
         let release = |o: This| slot::<extern "system" fn(This) -> u32>(o, 0x10)(o);
         for object in [buffer, list, allocator] {
             assert_eq!(release(object), 0);
+        }
+    }
+
+    #[test]
+    fn clear_uav_slots_are_bound_on_both_list_tables() {
+        for newer in [false, true] {
+            let table = list_table(newer);
+            assert_eq!(table[53], clear_uav_uint as *const (), "0x1a8 slot (newer={newer})");
+            assert_eq!(table[54], clear_uav_float as *const (), "0x1b0 slot (newer={newer})");
         }
     }
 }

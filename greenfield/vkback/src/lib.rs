@@ -2552,9 +2552,10 @@ impl VulkanBackend {
             // The view's format where it is the image's size class (MUTABLE_FORMAT images);
             // depth images keep their own (the D3D12 path's DSV formats map to the same).
             if d[0] != 0 && !img.depth {
-                if let Some((f, bpp)) = fmt::dxgi(pc_format(d[0]), false) {
+                let vd = pc_format(d[0]);
+                if let Some((_, bpp)) = fmt::dxgi(vd, false) {
                     if bpp == img.bpp {
-                        fmt = f;
+                        fmt = fmt::view_format_for(vd, img.desc.format, img.fmt);
                     }
                 }
             }
@@ -3580,6 +3581,12 @@ impl Backend for VulkanBackend {
     }
     fn clear_dsv(&mut self, t: TargetRef, flags: u32, depth: f32, stencil: u8, rects: &[frame::d3d::Rect]) {
         self.clear_depth(t, flags, depth, stencil, rects);
+    }
+    fn clear_uav_uint(&mut self, resource: Id, desc: Option<[u32; 10]>, values: [u32; 4], rects: &[frame::d3d::Rect]) {
+        self.clear_uav(resource, desc, clear::UavClear::Uint(values), rects);
+    }
+    fn clear_uav_float(&mut self, resource: Id, desc: Option<[u32; 10]>, values: [f32; 4], rects: &[frame::d3d::Rect]) {
+        self.clear_uav(resource, desc, clear::UavClear::Float(values), rects);
     }
 
     fn draw(&mut self, vertex_count: u32, instance_count: u32, start_vertex: u32, start_instance: u32) {

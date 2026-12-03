@@ -338,12 +338,12 @@ pub(crate) fn past_line(usage: u64, kept: u64, free: u64, line: u64) -> i64 {
     (usage + kept).saturating_sub(free) as i64 - line as i64
 }
 
-/// VRAM line check with an 88% real-WDDM usage ceiling on `< 12 GiB` GPUs so stranded free space
+/// VRAM line check with an 82% real-WDDM usage ceiling on `< 12 GiB` GPUs so stranded free space
 /// inside arena blocks cannot mask real WDDM VRAM pressure and stall `vkBindImageMemory`.
 pub(crate) fn vram_over_line(usage: u64, kept: u64, vram_free: u64, budget: u64, line: u64) -> i64 {
     let base = past_line(usage, kept, vram_free, line);
     if budget > 0 && budget < (12 << 30) {
-        let wddm_ceiling = (budget * 88 / 100) as i64;
+        let wddm_ceiling = (budget * 82 / 100) as i64;
         base.max(usage as i64 - wddm_ceiling)
     } else {
         base
@@ -421,12 +421,12 @@ mod tests {
         const MIB: u64 = 1 << 20;
         let budget = 7250 * MIB;
         let line = (budget * 75) / 100;
-        // Stranded arena free space keeps `past_line` negative, yet 88% WDDM usage (~6380 MiB) triggers overflow.
+        // Stranded arena free space keeps `past_line` negative, yet 82% WDDM usage (~5945 MiB) triggers overflow.
         let usage = 6956 * MIB;
         let free = 812 * MIB;
         assert!(past_line(usage, 0, free, line) > 0);
-        assert!(past_line(6000 * MIB, 0, 900 * MIB, line) < 0);
-        assert!(vram_over_line(6000 * MIB, 0, 900 * MIB, line * 100 / 75, line) < 0);
-        assert!(vram_over_line(6600 * MIB, 0, 1500 * MIB, budget, line) > 0);
+        assert!(past_line(5800 * MIB, 0, 900 * MIB, line) < 0);
+        assert!(vram_over_line(5800 * MIB, 0, 900 * MIB, line * 100 / 75, line) < 0);
+        assert!(vram_over_line(6100 * MIB, 0, 1500 * MIB, budget, line) > 0);
     }
 }

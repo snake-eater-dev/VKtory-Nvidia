@@ -396,7 +396,7 @@ fn make_gfx(dev: &ash::Device, cache: vk::PipelineCache, gx: &Gfx, sci: &[vk::Pi
     // state and keeps only RT 0 active (state.c:5670-5679), so they are not written (dualsrc.rs).
     let dual = crate::dualsrc::is_dual_source(&g.blend[0]);
     for i in 0..g.rt_count as usize {
-        let f = fmt::dxgi(g.rt_formats[i], false).map_or_else(
+        let f = fmt::rt_format(g.rt_formats[i]).map_or_else(
             || {
                 if g.rt_formats[i] != 0 {
                     umem::loud::fail("pipeline render target format not mapped (target not written)", || format!("vkback: target {i} DXGI format {}", g.rt_formats[i]));

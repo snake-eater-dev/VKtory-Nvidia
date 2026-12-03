@@ -69,6 +69,8 @@ pub enum Call<'a> {
     Targets { count: u32, handles: Vec<u64>, single: bool, depth: Option<u64> },
     ClearDsv { handle: u64, flags: u32, depth: f32, stencil: u8, rects: Vec<Rect> },
     ClearRtv { handle: u64, color: [f32; 4], rects: Vec<Rect> },
+    ClearUavUint { gpu_handle: u64, cpu_handle: u64, resource: Obj, desc: Option<[u32; 10]>, values: [u32; 4], rects: Vec<Rect> },
+    ClearUavFloat { gpu_handle: u64, cpu_handle: u64, resource: Obj, desc: Option<[u32; 10]>, values: [f32; 4], rects: Vec<Rect> },
     /// `args` and `count` are resource objects, not addresses.
     ExecuteIndirect { signature: Obj, max: u32, args: Obj, offset: u64, count: Obj, count_offset: u64 },
     CopyMemory { dst: u64, src: u64, len: u64, flags: u32 },
@@ -296,6 +298,24 @@ pub fn decode_call<'a>(entry: u16, this: u64, args: &'a [u8]) -> Result<CallRec<
             let color = [f32_at(c, 0), f32_at(c, 4), f32_at(c, 8), f32_at(c, 12)];
             let _n = a.u32();
             Call::ClearRtv { handle, color, rects: rects(a.bytes()) }
+        }
+        ClearUavUint => {
+            let gpu_handle = a.u64();
+            let cpu_handle = a.u64();
+            let resource = a.u64();
+            let desc = a.bytes().filter(|b| b.len() >= 40).map(|b| std::array::from_fn(|i| u32_at(b, i * 4)));
+            let values = a.bytes().map_or([0; 4], |v| [u32_at(v, 0), u32_at(v, 4), u32_at(v, 8), u32_at(v, 12)]);
+            let _n = a.u32();
+            Call::ClearUavUint { gpu_handle, cpu_handle, resource, desc, values, rects: rects(a.bytes()) }
+        }
+        ClearUavFloat => {
+            let gpu_handle = a.u64();
+            let cpu_handle = a.u64();
+            let resource = a.u64();
+            let desc = a.bytes().filter(|b| b.len() >= 40).map(|b| std::array::from_fn(|i| u32_at(b, i * 4)));
+            let values = a.bytes().map_or([0.0; 4], |v| [f32_at(v, 0), f32_at(v, 4), f32_at(v, 8), f32_at(v, 12)]);
+            let _n = a.u32();
+            Call::ClearUavFloat { gpu_handle, cpu_handle, resource, desc, values, rects: rects(a.bytes()) }
         }
         ExecuteIndirect => Call::ExecuteIndirect {
             signature: a.u64(),
@@ -530,6 +550,66 @@ mod pipeline_builder_tests {
         a.extend_from_slice(&1u32.to_le_bytes());
         let r = decode_call(Entry::PipelineBuilder as u16, 0, &a).unwrap();
         assert_eq!(r.call, Call::PipelineBuilder { pipeline: 0x5b09_d440, builder: true });
+        assert_eq!(r.leftover, 0);
+    }
+
+    #[test]
+    fn decodes_clear_uav_uint_and_float() {
+        let mut a = Vec::new();
+        a.extend_from_slice(&0x1000u64.to_le_bytes());
+        a.extend_from_slice(&0x2000u64.to_le_bytes());
+        a.extend_from_slice(&0x3000u64.to_le_bytes());
+        a.extend_from_slice(&40u32.to_le_bytes());
+        let desc: [u32; 10] = [42, 1, 0, 0, 16, 0, 0, 0, 0, 0];
+        for w in desc {
+            a.extend_from_slice(&w.to_le_bytes());
+        }
+        a.extend_from_slice(&16u32.to_le_bytes());
+        for v in [1u32, 2, 3, 4] {
+            a.extend_from_slice(&v.to_le_bytes());
+        }
+        a.extend_from_slice(&1u32.to_le_bytes());
+        a.extend_from_slice(&16u32.to_le_bytes());
+        for v in [0i32, 1, 10, 20] {
+            a.extend_from_slice(&v.to_le_bytes());
+        }
+        let r = decode_call(Entry::ClearUavUint as u16, 0x55, &a).unwrap();
+        assert_eq!(
+            r.call,
+            Call::ClearUavUint {
+                gpu_handle: 0x1000,
+                cpu_handle: 0x2000,
+                resource: 0x3000,
+                desc: Some(desc),
+                values: [1, 2, 3, 4],
+                rects: vec![Rect { left: 0, top: 1, right: 10, bottom: 20 }],
+            }
+        );
+        assert_eq!(r.leftover, 0);
+
+        let mut b = Vec::new();
+        b.extend_from_slice(&0x1000u64.to_le_bytes());
+        b.extend_from_slice(&0x2000u64.to_le_bytes());
+        b.extend_from_slice(&0x4000u64.to_le_bytes());
+        b.extend_from_slice(&u32::MAX.to_le_bytes());
+        b.extend_from_slice(&16u32.to_le_bytes());
+        for v in [0.5f32, 1.0, 2.0, -1.0] {
+            b.extend_from_slice(&v.to_le_bytes());
+        }
+        b.extend_from_slice(&0u32.to_le_bytes());
+        b.extend_from_slice(&u32::MAX.to_le_bytes());
+        let r = decode_call(Entry::ClearUavFloat as u16, 0x55, &b).unwrap();
+        assert_eq!(
+            r.call,
+            Call::ClearUavFloat {
+                gpu_handle: 0x1000,
+                cpu_handle: 0x2000,
+                resource: 0x4000,
+                desc: None,
+                values: [0.5, 1.0, 2.0, -1.0],
+                rects: vec![],
+            }
+        );
         assert_eq!(r.leftover, 0);
     }
 }
