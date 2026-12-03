@@ -109,7 +109,8 @@ if (-not $NoStoreWarm -and $env:STORE_WARM -ne "0") {
     $WarmLog = Join-Path $RunDir "store-warm.txt"
     $prevEap = $ErrorActionPreference
     $ErrorActionPreference = "Continue"
-    & (Join-Path $PSScriptRoot "store-warm.ps1") -BinDir $BinDir *> $WarmLog
+    # play.ps1 already loaded vktory.local.ps1 above (unless -NoLocalConfig), so don't let store-warm.ps1 re-apply it.
+    & (Join-Path $PSScriptRoot "store-warm.ps1") -BinDir $BinDir -NoLocalConfig *> $WarmLog
     $warmRc = $LASTEXITCODE
     $ErrorActionPreference = $prevEap
     if ($warmRc -ne 0) {

@@ -4,7 +4,8 @@
     Warms the VKtory shader store natively on Windows using vk-store.exe.
 #>
 param(
-    [string]$BinDir = ""
+    [string]$BinDir = "",
+    [switch]$NoLocalConfig
 )
 
 $ErrorActionPreference = "Stop"
@@ -12,7 +13,7 @@ $env:Path = [System.Environment]::GetEnvironmentVariable("Path", "Machine") + ";
 
 $Root = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
 $LocalConf = Join-Path $Root "vktory.local.ps1"
-if (Test-Path $LocalConf) { . $LocalConf }
+if (-not $NoLocalConfig -and (Test-Path $LocalConf)) { . $LocalConf }
 
 if ($env:STORE_WARM -eq "0") {
     Write-Host "store warm skipped (STORE_WARM=0)"

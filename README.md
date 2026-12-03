@@ -185,7 +185,7 @@ Common `play.ps1` switches: `-Console series-x|series-s`, `-RunSecs <N>`, `-Stri
 ### Recommended 8 GB VRAM Setup (e.g., RTX 3070)
 
 - **Series X + 1080p/1440p Render Patch (recommended visual/VRAM balance):** Keep `Console = series-x` and enable `VICTORY_RENDER_1080P=1` (*1440p Output, 1080p Scene*). Avoids the heavy 4K temporal targets while preserving Series X behavior.
-- **Series S Profile (`-Console series-s`):** Sets `VICTORY_RENDER_1080P` and `VICTORY_NATIVE_1440P` **off** (`Console Native`), since `victory.exe` rejects 1440p patches under `series-s` with `Error: 1440p output needs the Series X profile`. If switching to Series S in the GUI launcher while `Warm Shaders` is enabled, click **Export `vktory.local.ps1`** (or comment out `$env:VICTORY_RENDER_1080P = "1"` in `vktory.local.ps1`) so `store-warm.ps1` does not re-inject it.
+- **Series S Profile (`-Console series-s`):** Keep `VICTORY_RENDER_1080P` and `VICTORY_NATIVE_1440P` **off** (`Console Native`), since `victory.exe` rejects 1440p patches under `series-s` with `Error: 1440p output needs the Series X profile`. If launching via `play.ps1 -Console series-s` directly, make sure `vktory.local.ps1` does not set `$env:VICTORY_RENDER_1080P = "1"` or `$env:VICTORY_NATIVE_1440P = "1"`.
 - **Ray Tracing:** There is no standalone live emulator flag to strip ray tracing (`VKB_NO_RTBUILD` applies only to `vk-replay`). Running `series-s` puts the title on its Series S preset (RT off by default), or you can select the non-RT *Performance* mode inside the game's graphics settings.
 
 ### In-Game Hotkeys & Overlays

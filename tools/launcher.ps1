@@ -1912,7 +1912,7 @@ $ctrl.BtnWarm.Add_Click({
     foreach ($k in $spec.EnvSet.Keys) { $warmEnv[$k] = $spec.EnvSet[$k] }
     $warmEnv["STORE_WARM"] = "1"
     $warmScript = Join-Path $ToolsDir "store-warm.ps1"
-    $cmd = "& $(Quote-PsSingle $warmScript) -BinDir $(Quote-PsSingle $eff.BinDir); exit `$LASTEXITCODE"
+    $cmd = "& $(Quote-PsSingle $warmScript) -BinDir $(Quote-PsSingle $eff.BinDir) -NoLocalConfig; exit `$LASTEXITCODE"
     & $appendLog "=== Warming shader store ==="
     & $startTask "Warming" "#713F12" "#EAB308" "#FEF9C3" "powershell.exe" (Build-PowerShellEncodedArgs $cmd) $warmEnv $spec.EnvRemove
 })
