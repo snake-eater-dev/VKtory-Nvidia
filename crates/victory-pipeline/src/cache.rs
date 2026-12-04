@@ -78,6 +78,9 @@ impl Cache {
         let published = written.and_then(|()| std::fs::rename(&tmp, &path));
         if published.is_err() {
             let _ = std::fs::remove_file(&tmp);
+            if std::fs::metadata(&path).is_ok_and(|m| m.is_file()) {
+                return Ok(path);
+            }
         }
         published?;
         Ok(path)
@@ -101,9 +104,12 @@ impl Cache {
             if !dir.file_type().is_ok_and(|t| t.is_dir()) {
                 continue;
             }
+            let stale_tmp_age = max_age.min(Duration::from_secs(24 * 60 * 60));
             for entry in std::fs::read_dir(dir.path()).into_iter().flatten().flatten() {
                 let staging = entry.file_name().to_string_lossy().starts_with(".tmp-");
-                let old = !staging && ready && age(&entry.path()).is_some_and(|a| a > max_age);
+                let old = age(&entry.path()).is_some_and(|a| {
+                    if staging { a > stale_tmp_age } else { ready && a > max_age }
+                });
                 if old && std::fs::remove_file(entry.path()).is_ok() {
                     pruned += 1;
                 } else {

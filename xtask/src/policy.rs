@@ -248,10 +248,8 @@ mod tests {
             !check("data.bin", b"hello").is_empty(),
             "extension not allowed"
         );
-        assert!(
-            !check("a.rs", &vec![b'a'; 600 * 1024]).is_empty(),
-            "too big"
-        );
+        let errs = check("a.rs", &vec![b' '; super::MAX_FILE_SIZE + 1]);
+        assert!(errs.iter().any(|e| e.contains("exceeds the")), "expected size error: {errs:?}");
     }
 
     #[test]

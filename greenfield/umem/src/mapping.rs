@@ -322,7 +322,8 @@ impl Memory {
         for &(dst, len, chunk, chunk_off, _, lazy) in &pieces[..mapped] {
             // A CPU view replaced by a GPU-only one leaves its old CPU mapping behind; the callers unview
             // first (victory-hle xmem `hide`), so that is our own bookkeeping gone wrong (rule 32).
-            let old = self.carve(&mut st, dst, dst + len as usize, false)?;
+            let unbind = st.chunks[&chunk].memory == ash::vk::DeviceMemory::null();
+            let old = self.carve(&mut st, dst, dst + len as usize, unbind)?;
             if !cpu && old.iter().any(|r| r.2) {
                 crate::loud::fail("umem: GPU-only view over a CPU-mapped range (its CPU mapping stays)", || format!("{dst:#x}+{len:#x}"));
             }
@@ -394,7 +395,16 @@ impl Memory {
     /// Carves every mapping of `chunks` (queueing their unbinds) and claims the removed ranges; the
     /// caller frees the chunks next, still under the lock, and calls `finish_unmap` after it.
     fn carve_chunks(&self, st: &mut State, chunks: &[u32]) -> Result<(Vec<(usize, u64, bool)>, Claim)> {
-        let hits: Vec<(usize, u64)> = st.maps.iter().filter(|(_, m)| chunks.contains(&m.chunk)).map(|(&s, m)| (s, m.len)).collect();
+        let mut hits: Vec<(usize, u64)> = Vec::new();
+        for &cid in chunks {
+            if let Some(c) = st.chunks.get(&cid) {
+                for &s in &c.mappings {
+                    if let Some(m) = st.maps.get(&s) {
+                        hits.push((s, m.len));
+                    }
+                }
+            }
+        }
         let mut removed = vec![];
         for (s, l) in hits {
             removed.extend(self.carve(st, s, s + l as usize, true)?);
@@ -917,8 +927,11 @@ impl Memory {
             }
         }
         st.maps.insert(start, Mapping { len, block, recs, chunk, chunk_off, run, cpu });
-        if !host_only {
-            st.chunks.get_mut(&chunk).unwrap().title_views += 1;
+        if let Some(c) = st.chunks.get_mut(&chunk) {
+            c.mappings.insert(start);
+            if !host_only {
+                c.title_views += 1;
+            }
         }
         st.stats.maps_entered += 1;
         self.set_runs_before(st, start);

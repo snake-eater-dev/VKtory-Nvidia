@@ -316,6 +316,10 @@ fn dedupe_mode() -> u8 {
     *MODE.get_or_init(|| if std::env::var("VICTORY_VKBACK_DEDUPE").as_deref() == Ok("check") { 2 } else { 1 })
 }
 
+pub(crate) fn dedupe_check() -> bool {
+    dedupe_mode() == 2
+}
+
 /// Appends one 20-byte slot read (`handle`, three descriptor words) to `out`.
 fn append_slot(out: &mut Vec<u8>, handle: u64, words: [u32; 3]) {
     out.extend_from_slice(&handle.to_le_bytes());

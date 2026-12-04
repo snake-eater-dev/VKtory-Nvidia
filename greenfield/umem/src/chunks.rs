@@ -133,7 +133,7 @@ impl Memory {
         bindlog::line(format_args!("chunk new {id} mem={:#x} buf={:#x} da={da:#x} size={size:#x} {kind:?}",
             vk::Handle::as_raw(memory), vk::Handle::as_raw(buffer)));
         st.chunks.insert(id, Chunk { kind, memory, buffer, backing, size, device_address: da,
-            free: FreeList::new(size), dedicated, pinned: false, from_pool: false, device_local: false, title_views: 0 });
+            free: FreeList::new(size), dedicated, pinned: false, from_pool: false, device_local: false, title_views: 0, mappings: BTreeSet::new() });
         self.touch.ensure(id);
         st.by_kind[kind.index()].push(id);
         if memory != vk::DeviceMemory::null() {
@@ -154,7 +154,7 @@ impl Memory {
         let mut free = FreeList::new(size);
         free.alloc(size, PAGE).unwrap();
         st.chunks.insert(id, Chunk { kind, memory, buffer, backing, size, device_address: da,
-            free, dedicated: true, pinned: false, from_pool: true, device_local: true, title_views: 0 });
+            free, dedicated: true, pinned: false, from_pool: true, device_local: true, title_views: 0, mappings: BTreeSet::new() });
         self.touch.ensure(id);
         self.touch.record(id, crate::evict::TOUCH_VRAM);
         st.by_kind[kind.index()].push(id);

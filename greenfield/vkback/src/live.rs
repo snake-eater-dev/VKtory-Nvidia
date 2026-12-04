@@ -311,6 +311,7 @@ impl Live {
     }
 
     pub fn new(mut be: VulkanBackend, log: Box<dyn FnMut(&str) + Send>) -> Live {
+        crate::present::settings::init_from_env();
         // The frame decoders' rule-32 errors (short struct reads) go where vkback's do.
         let _ = frame::rd::FAIL.set(|kind, detail| {
             umem::loud::fail(kind, || detail);
@@ -1334,17 +1335,19 @@ fn provide(meta: &Mutex<HashMap<u64, ResMeta>>, k: &TexKey) -> Option<(TextureIn
         // Placed textures come and go by the thousand with a few descriptions: the layout is built
         // once per description (1.3 ms each in tex-r13) and moved to the new address.
         (TexKey::Placed { desc: words, .. }, Some(at)) if at != 0 => {
-            static INFOS: Mutex<Option<HashMap<[u32; 14], TextureInfo>>> = Mutex::new(None);
+            static INFOS: Mutex<Option<HashMap<([u32; 14], bool), TextureInfo>>> = Mutex::new(None);
             let mut m = umem::lockwait::lock(&INFOS).unwrap_or_else(|e| e.into_inner());
             let m = m.get_or_insert_with(HashMap::new);
-            let mut info = match m.get(words) {
+            let series_s = frame::tiling::series_s();
+            let cache_key = (*words, series_s);
+            let mut info = match m.get(&cache_key) {
                 Some(i) => i.clone(),
                 None => {
                     let i = TextureInfo::build(*k, desc, address, None, 0)?;
                     if m.len() >= 4096 {
                         m.clear();
                     }
-                    m.insert(*words, i.clone());
+                    m.insert(cache_key, i.clone());
                     i
                 }
             };

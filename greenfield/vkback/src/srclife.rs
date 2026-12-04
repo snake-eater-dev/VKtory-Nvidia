@@ -98,7 +98,7 @@ impl VulkanBackend {
         if self.room_for_textures() {
             return Place::Vram;
         }
-        let gtt_room = self.over_line().is_none_or(|(_, g, _)| g < 0);
+        let gtt_room = self.over_line().is_none_or(|(_, g, _, _)| g < 0);
         if gtt_room {
             self.life.next_in_gtt = true;
             return Place::Gtt;

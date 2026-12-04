@@ -129,6 +129,7 @@ MESA_VK_TRACE                    external  pipeline cache off under a trace
 USERPROFILE                      external  Windows user profile fallback
 XDG_CACHE_HOME                   external
 
+VKTORY_CONSOLE                           option console hardware profile (series-x / series-s; present/settings.rs)
 # --- crates/victory-gpu
 VICTORY_ASK_NORESET                      gpu
 VICTORY_BVH_BOUNDS                       gpu
@@ -192,6 +193,9 @@ VICTORY_VIEW_INLINE                      gpu
 VICTORY_VIEW_THREADS                     gpu
 VICTORY_VKBACK_DEDUPE                    gpu
 VICTORY_VKBACK_FENCE_LOG                 gpu
+VICTORY_WATER_ALL_WRITE                  gpu
+VICTORY_WATER_LOCAL_PLAIN                gpu
+VICTORY_WATER_TILE_APPEND                gpu
 VICTORY_WAVE_DEEP_SKIPS                  gpu
 VICTORY_WAVE_FOLDED                      gpu
 VICTORY_WAVE_FOLDED_ONLY                 gpu

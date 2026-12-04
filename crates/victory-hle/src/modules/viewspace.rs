@@ -68,6 +68,16 @@ pub(crate) fn reserved(at: usize, len: usize, protect: u32) {
     state().spaces.insert(at, (len, class(protect)));
 }
 
+/// The title released a reservation at or spanning `at`.
+pub(crate) fn released(at: usize) {
+    let mut s = state();
+    if s.spaces.remove(&at).is_none()
+        && let Some(&b) = s.spaces.range(..=at).next_back().filter(|&(&b, &(l, _))| at < b + l).map(|(b, _)| b)
+    {
+        s.spaces.remove(&b);
+    }
+}
+
 fn class_in(spaces: &BTreeMap<usize, (usize, u8)>, at: usize) -> u8 {
     match spaces.range(..=at).next_back() {
         Some((&b, &(l, c))) if at < b + l => c,

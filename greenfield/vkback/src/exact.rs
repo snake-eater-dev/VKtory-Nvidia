@@ -83,18 +83,23 @@ pub(crate) struct Homes {
 impl Homes {
     /// Slot `index` shows `key` from now on: the offset of its home, `None` when it gets none (too
     /// large, or no room). What the slot showed before is let go (`detach`).
+    #[cfg(test)]
     pub(crate) fn attach(&mut self, index: u32, key: Key, serial: u64) -> Option<u64> {
+        self.attach_in(index, key, SIZE, serial)
+    }
+
+    pub(crate) fn attach_in(&mut self, index: u32, key: Key, cap: u64, serial: u64) -> Option<u64> {
         self.detach(index, serial);
         if !self.started {
             self.started = true;
-            self.free.insert(0, SIZE);
+            self.free.insert(0, cap);
         }
         if let Some(h) = self.homes.get_mut(&key) {
             h.refs += 1;
             self.slots.insert(index, key);
             return Some(h.off);
         }
-        if key.len == 0 || key.len > MOST {
+        if key.len == 0 || key.len > (cap / 4).min(MOST) {
             return None;
         }
         let off = crate::arena::take(&mut self.free, key.span(), 256)?;
@@ -235,6 +240,7 @@ impl VulkanBackend {
             }
             return;
         }
+        let cap = if self.arena.block_size <= (128 << 20) { 64 << 20 } else { SIZE };
         if self.exact_buf.is_none() {
             let usage = vk::BufferUsageFlags::STORAGE_BUFFER
                 | vk::BufferUsageFlags::UNIFORM_BUFFER
@@ -242,7 +248,7 @@ impl VulkanBackend {
                 | vk::BufferUsageFlags::STORAGE_TEXEL_BUFFER
                 | vk::BufferUsageFlags::TRANSFER_DST
                 | vk::BufferUsageFlags::TRANSFER_SRC;
-            match self.d.buffer(SIZE, usage, false) {
+            match self.d.buffer(cap, usage, false) {
                 Ok(b) => self.exact_buf = Some(b),
                 Err(e) => {
                     self.fail("buffer view not on 4 bytes: no buffer for copies (null)", || e);
@@ -250,7 +256,7 @@ impl VulkanBackend {
                 }
             }
         }
-        let Some(off) = self.exact.attach(index, key, self.serial + 1) else {
+        let Some(off) = self.exact.attach_in(index, key, cap, self.serial + 1) else {
             self.fail("buffer view not on 4 bytes without room for a copy (null)", || format!("{:#x} len {}", key.addr, key.len));
             return;
         };

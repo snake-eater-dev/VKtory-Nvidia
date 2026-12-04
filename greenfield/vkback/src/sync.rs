@@ -11,7 +11,7 @@ impl VulkanBackend {
         match class {
             "op: dispatch" => (vk::PipelineStageFlags2::COMPUTE_SHADER, vk::AccessFlags2::SHADER_WRITE),
             "op: draw" => (vk::PipelineStageFlags2::ALL_GRAPHICS, vk::AccessFlags2::SHADER_WRITE | vk::AccessFlags2::COLOR_ATTACHMENT_WRITE | vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE),
-            "op: clear" | "op: copy" => (vk::PipelineStageFlags2::ALL_TRANSFER | vk::PipelineStageFlags2::ALL_GRAPHICS, vk::AccessFlags2::TRANSFER_WRITE | vk::AccessFlags2::COLOR_ATTACHMENT_WRITE | vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE),
+            "op: clear" | "op: clear uav" | "op: copy" => (vk::PipelineStageFlags2::ALL_TRANSFER | vk::PipelineStageFlags2::ALL_GRAPHICS, vk::AccessFlags2::TRANSFER_WRITE | vk::AccessFlags2::COLOR_ATTACHMENT_WRITE | vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE),
             // indirect: the draw/dispatch it issues registers itself
             _ => (vk::PipelineStageFlags2::NONE, vk::AccessFlags2::NONE),
         }
@@ -81,7 +81,7 @@ impl VulkanBackend {
         }
         let atts: Vec<u64> = match class {
             "op: draw" => self.rec.targets.iter().chain(self.rec.depth_target.iter()).map(|t| t.resource).collect(),
-            "op: clear" => self.clear_att.take().into_iter().collect(),
+            "op: clear" | "op: clear uav" => self.clear_att.take().into_iter().collect(),
             _ => vec![],
         };
         let continuing = class == "op: draw" && self.merge_pass && self.same_pass();

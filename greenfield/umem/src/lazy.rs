@@ -287,11 +287,15 @@ impl Memory {
         self.held[got_kind.index()].fetch_add(size, Relaxed);
 
         let mappings: Vec<(usize, u64, u64, bool, Vec<(u32, u64, u64)>)> = st
-            .maps
-            .iter()
-            .filter(|(_, m)| m.chunk == chunk_id)
-            .map(|(&ms, m)| (ms, m.len, m.chunk_off, m.cpu, m.recs.clone()))
-            .collect();
+            .chunks
+            .get(&chunk_id)
+            .map(|c| {
+                c.mappings
+                    .iter()
+                    .filter_map(|&ms| st.maps.get(&ms).map(|m| (ms, m.len, m.chunk_off, m.cpu, m.recs.clone())))
+                    .collect()
+            })
+            .unwrap_or_default();
 
         let mut view_err = Ok(());
         for (ms, len, chunk_off, cpu, recs) in mappings {
@@ -352,11 +356,15 @@ impl Memory {
         if committed.is_ok() && st.chunks.get(&chunk_id).is_some_and(|c| c.memory == vk::DeviceMemory::null()) {
             st.cpu_only.insert(chunk_id);
             let views: Vec<(usize, u64)> = st
-                .maps
-                .iter()
-                .filter(|(_, m)| m.chunk == chunk_id && m.cpu)
-                .map(|(&ms, m)| (ms, m.len))
-                .collect();
+                .chunks
+                .get(&chunk_id)
+                .map(|c| {
+                    c.mappings
+                        .iter()
+                        .filter_map(|&ms| st.maps.get(&ms).filter(|m| m.cpu).map(|m| (ms, m.len)))
+                        .collect()
+                })
+                .unwrap_or_default();
             for (ms, len) in views {
                 let _ = unsafe { crate::os::commit_view(ms, len) };
             }
@@ -384,8 +392,16 @@ impl Memory {
         if !st.cpu_only.insert(chunk_id) {
             return;
         }
-        let views: Vec<(usize, u64)> =
-            st.maps.iter().filter(|(_, m)| m.chunk == chunk_id && m.cpu).map(|(&ms, m)| (ms, m.len)).collect();
+        let views: Vec<(usize, u64)> = st
+            .chunks
+            .get(&chunk_id)
+            .map(|c| {
+                c.mappings
+                    .iter()
+                    .filter_map(|&ms| st.maps.get(&ms).filter(|m| m.cpu).map(|m| (ms, m.len)))
+                    .collect()
+            })
+            .unwrap_or_default();
         let failed = views.iter().filter(|&&(ms, len)| unsafe { crate::os::commit_view(ms, len) }.is_err()).count();
         let n = CPU_ONLY_FALLBACKS.fetch_add(1, Relaxed) + 1;
         if n <= 8 || n % 64 == 0 || failed > 0 {

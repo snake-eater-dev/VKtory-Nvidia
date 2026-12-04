@@ -133,7 +133,7 @@ impl VulkanBackend {
                     }
                 }
             })?;
-            if !live && crate::fmt::is_bc(fmt) { self.clear_compressed(image, desc, mips, layers)?; }
+            if !live && crate::fmt::is_bc(fmt) { self.clear_compressed(image, desc, extent, mips, layers)?; }
             let _ = aspect;
             let img = Img { image, mem, desc: *desc, fmt, bpp, layers, mips, depth: is_depth, base };
             let t0 = crate::tick::Tick::now();
@@ -141,7 +141,7 @@ impl VulkanBackend {
             self.pf("img:  upload (provider, fill prepare, record)", t0);
             if live && !self.tex_filled(id) {
                 if crate::fmt::is_bc(fmt) {
-                    self.clear_compressed(image, desc, mips, layers)?;
+                    self.clear_compressed(image, desc, extent, mips, layers)?;
                 } else {
                     self.record_setup(|d, cb| {
                         if is_depth {

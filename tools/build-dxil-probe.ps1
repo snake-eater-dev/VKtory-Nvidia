@@ -7,17 +7,26 @@
     builds dxil-probe.exe, and installs both into $VktoryData\vkback (default: %LOCALAPPDATA%\victory\vkback).
 #>
 param(
-    [string]$DataDir = $(if ($env:VKTORY_DATA) { $env:VKTORY_DATA } else { Join-Path $env:LOCALAPPDATA "victory" }),
-    [string]$Commit = $(if ($env:DXIL_SPIRV_COMMIT) { $env:DXIL_SPIRV_COMMIT } else { "b540c8a2484eecc7c2155994c806bbd8a8706f41" }),
-    [int]$Jobs = $(if ($env:VKTORY_JOBS) { [int]$env:VKTORY_JOBS } else { 6 })
+    [string]$DataDir = "",
+    [string]$Commit = "",
+    [int]$Jobs = 0,
+    [switch]$NoLocalConfig
 )
 
 $ErrorActionPreference = "Stop"
 
-# Refresh PATH from registry so newly installed tools (cmake, git) are visible.
-$env:Path = [System.Environment]::GetEnvironmentVariable("Path", "Machine") + ";" + [System.Environment]::GetEnvironmentVariable("Path", "User")
+# Merge Machine/User PATH segments without clobbering session-local PATH entries.
+foreach ($seg in (@([System.Environment]::GetEnvironmentVariable("Path", "Machine"), [System.Environment]::GetEnvironmentVariable("Path", "User")) -join ';').Split(';') | Where-Object { $_ -and $_.Trim() -ne "" }) {
+    if ($seg -notin $env:Path.Split(';')) { $env:Path = "$env:Path;$seg" }
+}
 
 $Root = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
+$LocalConf = Join-Path $Root "vktory.local.ps1"
+if (-not $NoLocalConfig -and (Test-Path $LocalConf)) { . $LocalConf }
+
+if (-not $DataDir) { $DataDir = if ($env:VKTORY_DATA) { $env:VKTORY_DATA } else { Join-Path $env:LOCALAPPDATA "victory" } }
+if (-not $Commit)  { $Commit  = if ($env:DXIL_SPIRV_COMMIT) { $env:DXIL_SPIRV_COMMIT } else { "b540c8a2484eecc7c2155994c806bbd8a8706f41" } }
+if ($Jobs -le 0)   { $Jobs    = if ($env:VKTORY_JOBS) { [int]$env:VKTORY_JOBS } else { 6 } }
 $Deps = Join-Path $DataDir "deps"
 $Src = Join-Path $Deps "dxil-spirv"
 $BuildDir = Join-Path $Src "build-win64"
@@ -30,7 +39,10 @@ if (-not (Test-Path (Join-Path $Src ".git"))) {
     if ($LASTEXITCODE -ne 0) { throw "git clone dxil-spirv failed" }
 }
 
+$prevEap = $ErrorActionPreference
+$ErrorActionPreference = "Continue"
 git -C $Src fetch --quiet origin 2>$null
+$ErrorActionPreference = $prevEap
 git -C $Src checkout --quiet $Commit
 if ($LASTEXITCODE -ne 0) { throw "git checkout $Commit failed" }
 git -C $Src submodule update --init --recursive
@@ -44,9 +56,11 @@ Write-Host "Building dxil-spirv-c-shared ($Jobs jobs)..."
 cmake --build $BuildDir --config Release --target dxil-spirv-c-shared --parallel $Jobs
 if ($LASTEXITCODE -ne 0) { throw "cmake build dxil-spirv-c-shared failed" }
 
-# Locate the built import library and DLL.
-$Lib = Get-ChildItem -Path $BuildDir -Recurse -Filter "dxil-spirv-c-shared.lib" | Select-Object -First 1
-$Dll = Get-ChildItem -Path $BuildDir -Recurse -Filter "dxil-spirv-c-shared.dll" | Select-Object -First 1
+# Locate the built Release import library and DLL.
+$Lib = Get-ChildItem -Path $BuildDir -Recurse -Filter "dxil-spirv-c-shared.lib" | Where-Object { $_.Directory.Name -eq "Release" } | Select-Object -First 1
+if (-not $Lib) { $Lib = Get-ChildItem -Path $BuildDir -Recurse -Filter "dxil-spirv-c-shared.lib" | Select-Object -First 1 }
+$Dll = Get-ChildItem -Path $BuildDir -Recurse -Filter "dxil-spirv-c-shared.dll" | Where-Object { $_.Directory.Name -eq "Release" } | Select-Object -First 1
+if (-not $Dll) { $Dll = Get-ChildItem -Path $BuildDir -Recurse -Filter "dxil-spirv-c-shared.dll" | Select-Object -First 1 }
 if (-not $Lib -or -not $Dll) {
     throw "dxil-spirv-c-shared.lib/.dll not found under $BuildDir"
 }
@@ -74,7 +88,7 @@ $OutExe = Join-Path $OutDir "dxil-probe.exe"
 $OutObj = Join-Path $BuildDir "probe.obj"
 
 Write-Host "Compiling dxil-probe.exe..."
-$Cmd = "`"$VcVars`" >nul && cl /nologo /O2 /std:c++17 /EHsc /I`"$Src`" `"$ProbeCpp`" /Fo`"$OutObj`" /Fe`"$OutExe`" /link `"$($Lib.FullName)`""
+$Cmd = "call `"$VcVars`" >nul && cl /nologo /O2 /std:c++17 /EHsc /I`"$Src`" `"$ProbeCpp`" /Fo`"$OutObj`" /Fe`"$OutExe`" /link `"$($Lib.FullName)`""
 cmd.exe /c $Cmd
 if ($LASTEXITCODE -ne 0) { throw "cl.exe failed compiling probe.cpp" }
 

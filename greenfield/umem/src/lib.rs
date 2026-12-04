@@ -268,6 +268,7 @@ struct Chunk {
     from_pool: bool,
     device_local: bool,
     title_views: u32,
+    mappings: BTreeSet<usize>,
 }
 
 struct ExtentState { block_off: u64, len: u64, chunk: u32, chunk_off: u64 }
@@ -1138,6 +1139,9 @@ impl Memory {
                 if let Some(c) = st.chunks.get_mut(&m.chunk) {
                     c.title_views = c.title_views.saturating_sub(1);
                 }
+            }
+            if let Some(c) = st.chunks.get_mut(&m.chunk) {
+                c.mappings.remove(&ms);
             }
             removed.push((ms.max(s), (me.min(e) - ms.max(s)) as u64, m.cpu));
             crate::timeline::unmapped(ms.max(s) as u64, (me.min(e) - ms.max(s)) as u64);

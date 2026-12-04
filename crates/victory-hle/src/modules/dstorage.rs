@@ -149,7 +149,9 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
     // SAFETY: a handle we just opened and nobody else owns.
     let file = unsafe { std::fs::File::from_raw_handle(handle) };
     let files = Files::new(file, Io::chosen());
-    let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), File { files });
+    let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), File { files, walls_key: 0 });
+    // SAFETY: `Instance::create` just allocated `Instance<File>`.
+    unsafe { (*file.cast::<Instance<File>>()).state.walls_key = file as usize };
     if stream_log::on() {
         stream_log::line(format_args!("F\t{:x}\t{kept}", file as usize));
     }
@@ -290,6 +292,37 @@ static FACTORY_VTABLE: Methods<16> = Methods([
 
 struct File {
     files: Files,
+    walls_key: usize,
+}
+
+impl Drop for File {
+    fn drop(&mut self) {
+        if self.walls_key != 0 {
+            WALLS_FILES.lock().unwrap_or_else(|e| e.into_inner()).retain(|&(k, _)| k != self.walls_key);
+        }
+    }
+}
+
+struct FileRef(Option<*mut Instance<File>>);
+
+impl FileRef {
+    fn from_request(req: &Request) -> Self {
+        if req.options & MEMORY_SOURCE == 0 && !req.source.is_null() {
+            let f = req.source as *mut Instance<File>;
+            add_ref_instance(f);
+            Self(Some(f))
+        } else {
+            Self(None)
+        }
+    }
+}
+
+impl Drop for FileRef {
+    fn drop(&mut self) {
+        if let Some(f) = self.0.take() {
+            release(f);
+        }
+    }
 }
 
 /// How files are read (`VICTORY_DSTORAGE_IO`).
@@ -655,6 +688,7 @@ struct Job {
     lane: u64,
     seq: u64,
     request: Request,
+    _file: FileRef,
     note: Note,
     staging: u64,
     /// For the log: workers running a request, and reads waiting, when this
@@ -889,7 +923,10 @@ impl Lanes {
         }
         let lane = self.lanes.get_mut(&id)?;
         let class = lane.class;
-        let &(seq, Read { request, note }) = lane.reads.front()?;
+        let (seq, request, note) = {
+            let (seq, r) = lane.reads.front()?;
+            (*seq, r.request, r.note)
+        };
         let staging = staging_bytes(&request);
         if self.staged > 0 && self.staged + staging > self.staging {
             self.starved = true;
@@ -897,7 +934,7 @@ impl Lanes {
             stream_log::REFUSED.fetch_add(1, Ordering::Relaxed);
             return None;
         }
-        lane.reads.pop_front();
+        let (_, read) = lane.reads.pop_front().unwrap();
         lane.running.insert(seq);
         self.staged += staging;
         let running = stream_log::RUNNING.fetch_add(1, Ordering::Relaxed);
@@ -912,6 +949,7 @@ impl Lanes {
             lane: id,
             seq,
             request,
+            _file: read.file,
             note,
             staging,
             running,
@@ -1114,10 +1152,10 @@ enum Command {
     Status(Status),
 }
 
-/// An enqueued request, and what the trace knows of it.
-#[derive(Clone, Copy)]
+/// An enqueued request, and what the trace knows of it (holding a ref to `IDStorageFile` if file-backed).
 struct Read {
     request: Request,
+    file: FileRef,
     note: Note,
 }
 
@@ -1348,7 +1386,8 @@ extern "system" fn enqueue_request(this: QueueRef, request: *const Request) {
     // Frame flight recorder (vkback frec.rs): requests and bytes of this frame.
     victory_gpu::FRAME_IO[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     victory_gpu::FRAME_IO[1].fetch_add(u64::from(request.destination_size), std::sync::atomic::Ordering::Relaxed);
-    queue(this, Command::Read(Read { request, note }));
+    let file = FileRef::from_request(&request);
+    queue(this, Command::Read(Read { request, file, note }));
 }
 
 extern "system" fn enqueue_status(this: QueueRef, array: Array, index: u32) {
@@ -1885,6 +1924,7 @@ fn into_destination(
         // (the comment there names raw reads). It was the A/B switch
         // `VICTORY_DSTORAGE_USER_COPY`, removed in the merge (rule 28; notice + copy
         // 445 -> 183-289 us a request, kept under rule 26, dstorage.md).
+        let reading = timed(Stage::Notice, victory_gpu::title_memory_reading);
         let kernel = request.options & (ZLIB | BCPACK | MEMORY_SOURCE) == 0;
         let writing = if kernel {
             Some(timed(Stage::Notice, || victory_gpu::kernel_writing(request.destination as usize, len)))
@@ -1895,12 +1935,12 @@ fn into_destination(
             timed(Stage::Notice, || victory_gpu::kernel_will_write(request.destination as usize, len));
             None
         };
-        // SAFETY: the title's destination holds `destination_size` bytes, at
-        // least `len`, and nothing else writes it until completion.
+        // SAFETY: `_reading` holds `MAPPING.read()`, keeping mapped title memory valid through the write.
         let out = unsafe { std::slice::from_raw_parts_mut(request.destination.cast::<u8>(), len) };
         let filled = fill(out).map(drop);
         timed(Stage::Notice, || {
             drop(writing);
+            drop(reading);
             // Again now that the bytes are there: a texture looked at in between
             // was uploaded without them (`xmem::pages_written`).
             if super::xmem::stream_notice() {
@@ -2524,7 +2564,7 @@ mod tests {
         (r.destination_size, r.source_size) = (size, size);
         let lane = lanes.lanes.get_mut(&id).unwrap();
         let note = Note::default();
-        lane.unsubmitted.push(Command::Read(Read { request: r, note }));
+        lane.unsubmitted.push(Command::Read(Read { request: r, file: FileRef(None), note }));
     }
 
     #[test]

@@ -59,7 +59,7 @@ impl VulkanBackend {
     /// (74 % of a 16 GB card), the GTT line a tenth or 2 GiB, whichever is more. GTT has a line too: with
     /// every kind forced to GTT (`UMEM_PLACE=gtt`, before placement by attribute) the title's memory was GTT (about 11.7 of the stock TTM limit's 16 GB) and
     /// command submission fails past it. `None`: no budget known.
-    pub(crate) fn over_line(&self) -> Option<(i64, i64, u64)> {
+    pub(crate) fn over_line(&self) -> Option<(i64, i64, u64, u64)> {
         let tm = self.tm.as_ref()?;
         let line = |budget: u64, vram: bool| {
             let free = if vram {
@@ -95,7 +95,7 @@ impl VulkanBackend {
         let gtt_free = self.arena.free_where(|ty| !self.device_local(ty));
         let ov = vram_over_line(v.heap_usage, kept, vram_free, v.heap_budget, line(v.heap_budget, true));
         let og = if g.heap_budget == 0 { i64::MIN / 2 } else { past_line(g.heap_usage, 0, gtt_free, line(g.heap_budget, false)) };
-        Some((ov, og, v.heap_budget))
+        Some((ov, og, v.heap_budget, g.heap_budget))
     }
 
     /// Whether textures filled from title memory may be made now (under both lines). Asked at most
@@ -111,7 +111,7 @@ impl VulkanBackend {
         // The card's line alone: a texture made now goes into VRAM (`texture_place`), which takes no GTT. Asking for
         // GTT's line too refused VRAM textures whenever GTT was full, and GTT holds mostly title memory (13.3 of
         // 15.4 GB in GTT with 0.5 GB of it textures), so a full GTT refused textures with the card under its line.
-        let room = self.over_line().is_none_or(|(v, _, _)| v < 0);
+        let room = self.over_line().is_none_or(|(v, _, _, _)| v < 0);
         // Room again: the refused slots are forgotten in Live's slot cache and written again from
         // title memory at the next Execute (`retry_slots`; not before: each refusal is a write,
         // tex-r25 refused 3 million). victory-gpu sends a slot only when the title writes it
@@ -137,26 +137,33 @@ impl VulkanBackend {
     pub(crate) fn let_go_idle(&mut self) {
         static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let sweep_off = *OFF.get_or_init(|| crate::envc!("VKB_TEXTURE_SWEEP").is_ok_and(|v| v == "0"));
-        let Some((ov, og, budget)) = self.over_line() else { return };
-        let pct = (budget / 100) as i64;
+        let Some((ov, og, v_budget, g_budget)) = self.over_line() else { return };
+        let v_pct = (v_budget / 100) as i64;
+        let g_pct = (if g_budget > 0 { g_budget } else { v_budget } / 100) as i64;
         // Each line lets go textures of its own memory: one in VRAM gives nothing back to GTT. With both lines in
         // one `max`, a full GTT (title memory) let go VRAM textures the card had room for, and they were made
         // again at their next use (the churn of a session: 381,786 let go, 1,175,026 refills refused).
         let t0 = crate::tick::Tick::now();
         let swept = if !sweep_off && !self.unnamed.is_empty() {
-            self.let_go_from(ov, pct, false) | self.let_go_from(og, pct, true) | self.back_to_vram(ov, pct)
+            self.let_go_from(ov, v_pct, false) | self.let_go_from(og, g_pct, true) | self.back_to_vram(ov, v_pct)
         } else {
             false
         };
         let done = unsafe { self.d.dev.get_semaphore_counter_value(self.timeline) }.unwrap_or(0);
         let mem = &self.d.mem;
-        let reclaimed = self.arena.reclaim_empty(
+        let reclaimed_vram = self.arena.reclaim_empty(
             &self.d.dev,
             done,
             |ty| mem.memory_types.get(ty as usize).is_some_and(|t| t.property_flags.contains(vk::MemoryPropertyFlags::DEVICE_LOCAL)),
             ov < 0,
         ) > 0;
-        if reclaimed {
+        let reclaimed_gtt = self.arena.reclaim_empty(
+            &self.d.dev,
+            done,
+            |ty| mem.memory_types.get(ty as usize).is_some_and(|t| !t.property_flags.contains(vk::MemoryPropertyFlags::DEVICE_LOCAL)),
+            og < 0,
+        ) > 0;
+        if reclaimed_vram || reclaimed_gtt {
             self.room_at.0 = std::time::Instant::now() - std::time::Duration::from_secs(1);
         }
         if !swept {

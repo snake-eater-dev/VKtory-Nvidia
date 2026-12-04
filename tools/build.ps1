@@ -15,15 +15,18 @@
 param(
     [string]$OutDir = "",
     [int]$Jobs = 0,
-    [switch]$Release
+    [switch]$Release,
+    [switch]$NoLocalConfig
 )
 
 $ErrorActionPreference = "Stop"
-$env:Path = [System.Environment]::GetEnvironmentVariable("Path", "Machine") + ";" + [System.Environment]::GetEnvironmentVariable("Path", "User")
+foreach ($seg in (@([System.Environment]::GetEnvironmentVariable("Path", "Machine"), [System.Environment]::GetEnvironmentVariable("Path", "User")) -join ';').Split(';') | Where-Object { $_ -and $_.Trim() -ne "" }) {
+    if ($seg -notin $env:Path.Split(';')) { $env:Path = "$env:Path;$seg" }
+}
 
 $Root = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
 $LocalConf = Join-Path $Root "vktory.local.ps1"
-if (Test-Path $LocalConf) { . $LocalConf }
+if (-not $NoLocalConfig -and (Test-Path $LocalConf)) { . $LocalConf }
 
 $DataDir = if ($env:VKTORY_DATA) { $env:VKTORY_DATA } else { Join-Path $env:LOCALAPPDATA "victory" }
 if (-not $OutDir) { $OutDir = if ($env:VKTORY_BIN) { $env:VKTORY_BIN } else { Join-Path $DataDir "bin" } }

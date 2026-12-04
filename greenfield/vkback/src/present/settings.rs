@@ -74,7 +74,7 @@ static LAST_ACTION_STATUS: AtomicU8 = AtomicU8::new(0);
 static PAD_EVENT_QUEUE: Mutex<std::collections::VecDeque<Option<u16>>> = Mutex::new(std::collections::VecDeque::new());
 static WHEEL_DELTA: AtomicI32 = AtomicI32::new(0);
 
-fn init_from_env() {
+pub(crate) fn init_from_env() {
     INIT_ONCE.get_or_init(|| {
         if let Ok(v) = std::env::var("VKB_PRESENT_MODE") {
             PRESENT_MODE.store(PresentModeChoice::parse(&v) as u8, Relaxed);
@@ -98,6 +98,12 @@ fn init_from_env() {
         }
         if let Ok(v) = std::env::var("VICTORY_MENU_FPS") {
             apply_live_fps_str(&v);
+        }
+        if let Ok(v) = std::env::var("VKTORY_CONSOLE")
+            && v.trim().eq_ignore_ascii_case("series-s")
+        {
+            CONSOLE_IS_SERIES_S.store(true, Relaxed);
+            frame::tiling::set_series_s(true);
         }
     });
 }

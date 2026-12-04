@@ -655,11 +655,19 @@ impl Memory {
         st.stats.vram_demotions += 1;
 
         let mappings: Vec<(usize, u64, u64, Vec<u32>)> = st
-            .maps
-            .iter()
-            .filter(|(&ms, m)| m.chunk == chunk_id && !st.in_host(ms, m.len))
-            .map(|(&ms, m)| (ms, m.len, m.chunk_off, m.recs.iter().map(|&(r, _, _)| r).collect()))
-            .collect();
+            .chunks
+            .get(&chunk_id)
+            .map(|c| {
+                c.mappings
+                    .iter()
+                    .filter_map(|&ms| {
+                        st.maps.get(&ms).filter(|m| !st.in_host(ms, m.len)).map(|m| {
+                            (ms, m.len, m.chunk_off, m.recs.iter().map(|&(r, _, _)| r).collect())
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
 
         if let Some((raw, got_kind)) = imported {
             {
@@ -748,6 +756,10 @@ impl Memory {
         };
 
         let now = crate::evict::now_ms();
+        let now_wrapped = now & crate::evict::TOUCH_TIME_MASK;
+        let cur_frame = self.touch.present_gen();
+        let cur_frame_wrapped = cur_frame & crate::evict::FRAME_WRAP_MASK;
+        let allow_viewed = allow_viewed && !self.touch.evict_paused() && !self.order().has_unsubmitted_reader() && cur_frame > 0;
         let mut cands: Vec<(u8, u64, u32)> = {
             let st = crate::lockwait::lock(&self.state).unwrap();
             st.chunks
@@ -760,10 +772,16 @@ impl Memory {
                         return None;
                     }
                     let t = self.touch.get(id);
+                    if (t & crate::evict::TOUCH_PINNED) != 0 {
+                        return None;
+                    }
                     let last = t & crate::evict::TOUCH_TIME_MASK;
+                    let age_ms = now_wrapped.wrapping_sub(last) & crate::evict::TOUCH_TIME_MASK;
+                    let last_frame = (t & crate::evict::TOUCH_FRAME_MASK) >> crate::evict::TOUCH_FRAME_SHIFT;
+                    let age_frames = cur_frame_wrapped.wrapping_sub(last_frame) & crate::evict::FRAME_WRAP_MASK;
                     if c.title_views == 0 {
                         Some((1u8, last, id))
-                    } else if allow_viewed && now.saturating_sub(last) >= 1000 {
+                    } else if allow_viewed && age_ms >= 1000 && age_frames >= 4 {
                         Some((2u8, last, id))
                     } else {
                         None

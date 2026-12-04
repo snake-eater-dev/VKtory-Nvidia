@@ -39,7 +39,7 @@ pub(crate) const TOUCH_PINNED: u64 = 1 << 61;
 pub(crate) const TOUCH_VRAM: u64 = 1 << 60;
 /// Bit shift where the 24-bit present frame generation sits inside each `TouchTable` entry.
 pub(crate) const TOUCH_FRAME_SHIFT: u32 = 36;
-const FRAME_WRAP_MASK: u64 = (1 << 24) - 1;
+pub(crate) const FRAME_WRAP_MASK: u64 = (1 << 24) - 1;
 /// Bits 36..60 store the 24-bit frame generation of the last touch.
 pub(crate) const TOUCH_FRAME_MASK: u64 = FRAME_WRAP_MASK << TOUCH_FRAME_SHIFT;
 /// Low 36 bits store `now_ms()` of the last GPU lookup or materialization (~2.18 year wrap).
@@ -280,13 +280,16 @@ impl Memory {
             self.unbind_stale(st, cid, 0, u64::MAX);
         }
 
-        // Single pass over `st.maps` for all victim chunks rather than one full scan per chunk.
-        let to_unbind: Vec<(usize, u64, Vec<u32>)> = st
-            .maps
-            .iter()
-            .filter(|(&ms, m)| victim_set.contains(&m.chunk) && !st.in_host(ms, m.len))
-            .map(|(&ms, m)| (ms, m.len, m.recs.iter().map(|&(r, _, _)| r).collect()))
-            .collect();
+        let mut to_unbind: Vec<(usize, u64, Vec<u32>)> = Vec::new();
+        for &(cid, _, _, _, _) in &victims {
+            if let Some(c) = st.chunks.get(&cid) {
+                for &ms in &c.mappings {
+                    if let Some(m) = st.maps.get(&ms).filter(|m| !st.in_host(ms, m.len)) {
+                        to_unbind.push((ms, m.len, m.recs.iter().map(|&(r, _, _)| r).collect()));
+                    }
+                }
+            }
+        }
 
         for &(ms, len, _) in &to_unbind {
             self.queue_bind(st, ms, len, vk::DeviceMemory::null(), 0)?;
@@ -478,7 +481,7 @@ impl Memory {
             let first = self.evict_chunks_locked(&mut st, &cands, 64, target, 6);
             let res = match first {
                 Ok((0, _, _, _)) => {
-                    let all_cands = self.collect_evict_candidates(&st, now, cur_frame, exclude, true, true, 0, 250, 0, 0);
+                    let all_cands = self.collect_evict_candidates(&st, now, cur_frame, exclude, true, true, 0, 250, 1, 1);
                     self.evict_chunks_locked(&mut st, &all_cands, 64, target, 6)
                 }
                 other => other,

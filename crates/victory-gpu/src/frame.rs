@@ -30,6 +30,72 @@ const ORIGIN: u32 = 0;
 /// frame early).
 const TOKEN_ON_TIMEOUT: u32 = 2;
 const SIXTIETH: Duration = Duration::from_micros(16_667);
+static TITLE_INTERVAL_NS: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(windows)]
+fn sleep_precise(dur: Duration) {
+    if dur.is_zero() {
+        return;
+    }
+    let deadline = Instant::now() + dur;
+    // Leave a 500 us tail to absorb wakeup jitter without burning CPU on long waits.
+    if let Some(coarse) = dur.checked_sub(Duration::from_micros(500))
+        && !coarse.is_zero()
+    {
+        use core::ffi::c_void;
+        use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+        use windows_sys::Win32::System::Threading::{
+            CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateWaitableTimerExW, INFINITE,
+            SetWaitableTimer, TIMER_ALL_ACCESS, WaitForSingleObject,
+        };
+        struct HighResTimer(HANDLE);
+        impl Drop for HighResTimer {
+            fn drop(&mut self) {
+                if !self.0.is_null() {
+                    // SAFETY: valid handle owned by TLS slot.
+                    unsafe { CloseHandle(self.0) };
+                }
+            }
+        }
+        std::thread_local! {
+            static TIMER: HighResTimer = HighResTimer(unsafe {
+                CreateWaitableTimerExW(
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                    TIMER_ALL_ACCESS,
+                )
+            });
+        }
+        let waited = TIMER.with(|t| {
+            if t.0.is_null() {
+                return false;
+            }
+            let due_100ns = -((coarse.as_nanos() / 100).max(1) as i64);
+            // SAFETY: thread-local high-resolution timer handle; single-use wait.
+            let ok = unsafe {
+                SetWaitableTimer(t.0, &due_100ns, 0, None, std::ptr::null::<c_void>(), 0) != 0
+            };
+            if ok {
+                unsafe { WaitForSingleObject(t.0, INFINITE) };
+            }
+            ok
+        });
+        if !waited {
+            std::thread::sleep(coarse);
+        }
+    }
+    while Instant::now() < deadline {
+        std::hint::spin_loop();
+    }
+}
+
+#[cfg(not(windows))]
+fn sleep_precise(dur: Duration) {
+    if !dur.is_zero() {
+        std::thread::sleep(dur);
+    }
+}
 
 /// `VICTORY_FRAME_INTERVAL_MS`: the interval asked for in place of the
 /// title's (zero: no wait). Read once.
@@ -97,13 +163,17 @@ fn configured_interval() -> Option<Duration> {
         .or_else(startup_menu_fps)
 }
 
-/// Applies a live FPS cap pushed from the Vulkan F1 menu (`u32::MAX` = uncapped / NONE).
+/// Applies a live FPS cap pushed from the Vulkan F1 menu (`0` = restore title/env default, `u32::MAX` = uncapped / NONE).
 pub fn set_live_fps_cap(fps: u32) {
     let prev = LIVE_FPS_CAP.swap(fps, Ordering::Relaxed);
     if prev == fps {
         return;
     }
-    let Some(wanted) = fps_to_interval(fps) else { return };
+    let wanted = configured_interval().or_else(|| {
+        let ns = TITLE_INTERVAL_NS.load(Ordering::Relaxed);
+        (ns > 0).then(|| Duration::from_nanos(ns))
+    });
+    let Some(wanted) = wanted else { return };
     let mut clock = clock();
     if let Some(c) = clock.as_mut() {
         if c.interval != wanted {
@@ -210,6 +280,7 @@ pub(crate) extern "system" fn set_interval(
         0 => SIXTIETH,
         us => Duration::from_micros(u64::from(us)),
     };
+    TITLE_INTERVAL_NS.store(asked_by_title.as_nanos() as u64, Ordering::Relaxed);
     // VICTORY_FRAME_INTERVAL_MS (with the title's own rate patched to match)
     // first, then VICTORY_FRAME_INTERVAL_US (our clock alone), then VICTORY_MENU_FPS.
     let interval = configured_interval().unwrap_or(asked_by_title);
@@ -315,11 +386,11 @@ pub(crate) extern "system" fn wait(
     }
     let _called = crate::timeline::span("the title's frame wait");
     let hr = if wait > limit {
-        std::thread::sleep(limit);
+        sleep_precise(limit);
         TIMEOUT
     } else {
         if !wait.is_zero() {
-            std::thread::sleep(wait);
+            sleep_precise(wait);
         }
         last(kind).fetch_max(tick, Ordering::Relaxed);
         S_OK

@@ -70,7 +70,7 @@ fn size_sub(sizes: &mut Option<&mut BTreeMap<u64, u32>>, len: u64) {
 }
 
 pub struct Arena {
-    block_size: u64,
+    pub(crate) block_size: u64,
     blocks: Vec<Block>,
     /// Images made while batches submitted before them may still run: image -> the renderer serial
     /// when made (`made`, `VulkanBackend::hold_new`).
@@ -479,6 +479,14 @@ impl Ring {
         self.head = start + len;
         self.live.push_back((start, start + len, tag));
         Some(start)
+    }
+
+    /// Reverts the most recent allocation when a fill aborts before recording into setup.
+    pub fn cancel_last(&mut self, start: u64, tag: u64) {
+        if self.live.back().is_some_and(|&(s, e, t)| s == start && t == tag && e == self.head) {
+            self.live.pop_back();
+            self.head = start;
+        }
     }
 
     /// The serial the oldest piece in use waits for.

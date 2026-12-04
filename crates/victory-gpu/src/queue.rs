@@ -138,7 +138,8 @@ pub(crate) extern "system" fn execute(this: This, count: u32, lists: *const This
     let _ = this;
 }
 
-/// The start of a present plane: frame token, then the plane's resources.
+/// Prefix (first 24 bytes) of a console `D3D12XBOX_PRESENT_PLANE_PARAMETERS` entry: frame token,
+/// resource count, and resource pointer array. Do not index beyond element 0 (actual stride > 24 B).
 #[repr(C)]
 pub(crate) struct Plane {
     token: u64,
@@ -287,16 +288,30 @@ extern "system" fn present(
 ) -> HRESULT {
     #[cfg(all(windows, feature = "diagnostics"))]
     {
-        let mut res_all: Vec<This> = Vec::new();
+        // Only plane 0's leading descriptor is safe to read directly because `Plane` models the
+        // 24-byte prefix rather than the full console plane struct stride; additional planes
+        // (e.g. Series S 4K UI overlay) are discovered via `vkback` PRESENT barrier hints.
+        let mut res_buf = [0usize; 16];
+        let mut res_len = 0usize;
+        let mut has_p0 = false;
         if planes > 0 && !plane_parameters.is_null() {
-            for p in unsafe { std::slice::from_raw_parts(plane_parameters, (planes as usize).min(8)) } {
-                if !p.resources.is_null() && p.count > 0 {
-                    res_all.extend_from_slice(unsafe { std::slice::from_raw_parts(p.resources, (p.count as usize).min(16)) });
+            let mut p0_raw = [0u8; std::mem::size_of::<Plane>()];
+            if crate::safecopy::read_into(plane_parameters.cast::<u8>(), &mut p0_raw) {
+                has_p0 = true;
+                let p0 = unsafe { p0_raw.as_ptr().cast::<Plane>().read_unaligned() };
+                if !p0.resources.is_null() && p0.count > 0 {
+                    let n = (p0.count as usize).min(res_buf.len());
+                    let byte_dst = unsafe {
+                        std::slice::from_raw_parts_mut(res_buf.as_mut_ptr().cast::<u8>(), n * std::mem::size_of::<This>())
+                    };
+                    if crate::safecopy::read_into(p0.resources.cast::<u8>(), byte_dst) {
+                        res_len = n;
+                    }
                 }
             }
         }
-        let ptr = if res_all.is_empty() { std::ptr::null() } else { res_all.as_ptr() };
-        crate::record::call!(crate::record::Entry::Present, this, planes, crate::record::Bytes::of(plane_parameters, planes as usize), crate::record::Bytes::of(ptr, res_all.len()));
+        let ptr = if res_len == 0 { std::ptr::null() } else { res_buf.as_ptr() };
+        crate::record::call!(crate::record::Entry::Present, this, planes, crate::record::Bytes::of(plane_parameters, usize::from(has_p0)), crate::record::Bytes::of(ptr, res_len));
     }
     let called = crate::timeline::span("the title's Present");
     #[cfg(all(windows, feature = "diagnostics"))]

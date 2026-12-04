@@ -2398,6 +2398,14 @@ impl Module {
                         }
                     },
                     Op::Phi(_) => barriers.reset(),
+                    Op::VolatileLoad(_) => {
+                        shared_const.clear();
+                        shared_dyn.clear();
+                        unknown_loads.clear();
+                        pending_const_stores.clear();
+                        pending_dyn_stores.clear();
+                        barriers.reset();
+                    }
                     _ => {}
                 }
                 kept.push(i);
@@ -3652,7 +3660,7 @@ impl Module {
     /// Whether instruction `i` must stay whatever reads it.
     fn has_effect(&self, effects: &[Effect], i: u32) -> bool {
         match &self.insts[i as usize].op {
-            Op::Store(..) | Op::AtomicRmw(..) | Op::CmpXchg(..) => true,
+            Op::Store(..) | Op::AtomicRmw(..) | Op::CmpXchg(..) | Op::VolatileLoad(_) => true,
             Op::Call(f, _) => effects[*f as usize] == Effect::Writes,
             _ => false,
         }

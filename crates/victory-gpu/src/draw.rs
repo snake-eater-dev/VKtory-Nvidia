@@ -324,17 +324,28 @@ impl State {
     /// The slot reads of the tables the shaders of `p` read go to vkback (`record::slot`), as
     /// the title's words now; repeated tables are left out (`record::slot_left_out`).
     fn bind(&mut self, p: &HostPipeline, compute: bool) {
-        let (reads, left_out) = self.reads(p, compute);
-        for handle in reads {
-            // SAFETY: a descriptor slot in a title heap (`reads` checks).
-            let words = unsafe { (handle as *const [u32; 3]).read_unaligned() };
-            crate::record::slot(handle, words);
+        #[cfg(feature = "diagnostics")]
+        {
+            let (reads, left_out) = self.reads(p, compute);
+            for handle in reads {
+                // SAFETY: a descriptor slot in a title heap (`reads` checks).
+                let words = unsafe { (handle as *const [u32; 3]).read_unaligned() };
+                crate::record::slot(handle, words);
+            }
+            if !left_out.is_empty() {
+                if crate::record::dedupe_check() {
+                    for handle in left_out {
+                        // SAFETY: as above.
+                        let words = unsafe { (handle as *const [u32; 3]).read_unaligned() };
+                        crate::record::slot_left_out(handle, words);
+                    }
+                } else {
+                    crate::record::DEDUPED_READS.fetch_add(left_out.len() as u64, Ordering::Relaxed);
+                }
+            }
         }
-        for handle in left_out {
-            // SAFETY: as above.
-            let words = unsafe { (handle as *const [u32; 3]).read_unaligned() };
-            crate::record::slot_left_out(handle, words);
-        }
+        #[cfg(not(feature = "diagnostics"))]
+        let (_, _) = (p, compute);
     }
 
     /// Standalone: the slot handles a draw's shaders read through tables, as `tables` reads them:
@@ -350,11 +361,13 @@ impl State {
         // The entries of repeated tables left out (`seen`): counted, and checked in the dedupe's
         // check mode (`record::slot_left_out`).
         let mut left_out = Vec::new();
-        let roots = self.roots_ref(compute).clone();
-        let table_of = |slot: u8| match roots.get(usize::from(slot)) {
-            Some(&Root::Table(table)) => Some(table),
-            _ => None,
-        };
+        let mut tables = [None; 64];
+        for (i, r) in self.roots_ref(compute).iter().enumerate().take(tables.len()) {
+            if let Root::Table(t) = *r {
+                tables[i] = Some(t);
+            }
+        }
+        let table_of = |slot: u8| tables.get(usize::from(slot)).copied().flatten();
         for stage in &p.stages {
             let t = stage.translated();
             let tables = |u: &&UsedResource| u.root == RootType::Table;

@@ -233,6 +233,10 @@ impl Order {
         self.dirty.store(false, Ordering::Release);
     }
 
+    pub(crate) fn has_unsubmitted_reader(&self) -> bool {
+        self.reader_reserved.load(Ordering::Acquire) > self.reader_submitted.load(Ordering::Acquire)
+    }
+
     pub(crate) fn snapshot_waits(&self) -> (u64, u64, u64, vk::Semaphore) {
         (
             self.queued.load(Ordering::Acquire),

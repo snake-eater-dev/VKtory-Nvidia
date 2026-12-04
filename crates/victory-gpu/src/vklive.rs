@@ -460,18 +460,37 @@ fn hand_over(mut b: std::sync::MutexGuard<'_, Vec<u8>>, queue: bool) {
         let Some((mut batch, queue)) = next else { break };
         send(&mut batch, queue);
         let mut t = TAKEN.lock().unwrap_or_else(|e| e.into_inner());
-        if t.1.len() < 4 {
+        if t.1.len() < 4 && batch.capacity() <= (1 << 20) {
             t.1.push(batch);
         }
     }
 }
 
+fn dispatch_events_buf(c: &Client, buf: &[u8]) {
+    let mut call = Call::default();
+    call.a[0] = buf.as_ptr() as u64;
+    call.a[1] = buf.len() as u64;
+    // SAFETY: the dispatcher with the library's table; `call` and `buf` outlive it.
+    let st = unsafe { crate::unixgate::dispatch(c.dispatch, c.funcs, OP_LIVE_EVENTS, (&raw mut call).cast()) };
+    if st != 0 || call.ret != 0 {
+        if REFUSED.fetch_add(1, Relaxed) == 0 {
+            tracing::warn!(status = st, ret = call.ret, "vkback live: the renderer refused events (stopped?)");
+        }
+    } else {
+        SENT.fetch_add(buf.len() as u64, Relaxed);
+    }
+}
+
 /// Texture writes for vkback (`crate::watch` live guards): takes the ranges vkback wants guarded,
-/// then puts what was written since the last batch in front of this one, so its textures are
-/// filled again before the batch's lists run.
-fn written_first(c: &Client, b: &mut Vec<u8>, take_written: bool) {
+/// then sends what was written since the last batch ahead of `b` under [`SENDING`], so its textures
+/// are filled again before the batch's lists run.
+fn written_first(c: &Client, b: &Vec<u8>, take_written: bool) {
     const CAP: usize = 1024;
-    let mut pairs = vec![0u64; 2 * CAP];
+    static GUARD_PAIRS: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+    let mut pairs = GUARD_PAIRS.lock().unwrap_or_else(|e| e.into_inner());
+    if pairs.len() < 2 * CAP {
+        pairs.resize(2 * CAP, 0);
+    }
     loop {
         let mut call = Call::default();
         call.a[0] = pairs.as_mut_ptr() as u64;
@@ -488,6 +507,7 @@ fn written_first(c: &Client, b: &mut Vec<u8>, take_written: bool) {
             break;
         }
     }
+    drop(pairs);
     if !take_written {
         return;
     }
@@ -505,7 +525,7 @@ fn written_first(c: &Client, b: &mut Vec<u8>, take_written: bool) {
         head.extend_from_slice(&(s as u64).to_le_bytes());
         head.extend_from_slice(&((e - s) as u64).to_le_bytes());
     }
-    b.splice(0..0, head);
+    dispatch_events_buf(c, &head);
 }
 
 /// Page mappings in queue order (`crate::maporder`): registers remap `seq` with its destination
@@ -586,17 +606,6 @@ fn send(b: &mut Vec<u8>, queue: bool) {
     // `VICTORY_LIVE_REGUARD_AT_SUBMIT` was removed in the merge (rule 28; faults opening a block 227k -> 197k
     // per 45 s of stream-in, kept under rule 26, title-waits.md).
     written_first(c, b, queue);
-    let mut call = Call::default();
-    call.a[0] = b.as_ptr() as u64;
-    call.a[1] = b.len() as u64;
-    // SAFETY: the dispatcher of ntdll with the library's table; `call` and the buffer outlive it.
-    let st = unsafe { crate::unixgate::dispatch(c.dispatch, c.funcs, OP_LIVE_EVENTS, (&raw mut call).cast()) };
-    if st != 0 || call.ret != 0 {
-        if REFUSED.fetch_add(1, Relaxed) == 0 {
-            tracing::warn!(status = st, ret = call.ret, "vkback live: the renderer refused events (stopped?)");
-        }
-    } else {
-        SENT.fetch_add(b.len() as u64, Relaxed);
-    }
+    dispatch_events_buf(c, b);
     b.clear();
 }

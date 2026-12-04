@@ -1804,9 +1804,9 @@ pub fn map_aliases(ranges: &[(u64, u64, u64)]) -> bool {
     }
     let mut ok = true;
     let mut at = 0;
+    let _busy = Busy::begin();
+    let mut physical = physical();
     while at < pages.len() {
-        let _busy = Busy::begin();
-        let mut physical = physical();
         let mut ops: Vec<Op> = Vec::new();
         let mut touched = std::collections::HashSet::new();
         for &(to, from) in &pages[at..] {
@@ -1841,11 +1841,11 @@ pub fn map_aliases(ranges: &[(u64, u64, u64)]) -> bool {
 fn scatter(wanted: &[(usize, usize)]) -> bool {
     let mut ok = true;
     let mut at = 0;
+    let _busy = Busy::begin();
+    let mut physical = physical();
     while at < wanted.len() {
-        let _busy = Busy::begin();
         let mut costed = Costed::begin(None);
         let mut ops: Vec<Op> = Vec::new();
-        let mut physical = physical();
         if let Some(costed) = &mut costed {
             costed.waited = costed.started.elapsed().as_nanos() as u64;
         }
@@ -2087,12 +2087,9 @@ mod pool;
 /// Maps `slice` and the slices after it over `[base, base + len)`, which
 /// must lie in one placeholder.
 fn map(physical: &mut Physical, base: usize, len: usize, slice: Slice) -> bool {
-    let own = physical.holes.remove(&base) == Some(len) && lean();
-    if len > PAGE && !own {
-        // One view per page: a partial unmap then hides only the pages it was
-        // asked to unmap. A single view over several pages used to be hidden
-        // whole and re-mapped, briefly unmapping pages that had to stay and
-        // dropping a title thread's concurrent write to one of them.
+    physical.holes.remove(&base);
+    if len > PAGE {
+        // Always one view per page so a partial unmap never unmaps surviving neighbor pages.
         for i in 0..len / PAGE {
             let at = base + i * PAGE;
             let part = Slice { index: slice.index + i, section: slice.section.clone() };
@@ -2102,7 +2099,7 @@ fn map(physical: &mut Physical, base: usize, len: usize, slice: Slice) -> bool {
         }
         return true;
     }
-    map_view(physical, base, len, slice, own)
+    map_view(physical, base, len, slice, lean())
 }
 
 fn map_view(physical: &mut Physical, base: usize, len: usize, slice: Slice, own: bool) -> bool {
@@ -2187,22 +2184,22 @@ fn show_pool(base: usize, len: usize, offset: u64) -> bool {
     if gpu_only_space(base, len) {
         // A view in a GPU-only space: the GPU's mapping alone ([`gpu_only_space`]). No Wine call: the
         // placeholder stays as it is, and no CPU mapping is made.
-        super::viewspace::shown(base, len, offset);
         if !super::umem::pool_show_gpu_only(offset, len, base) {
             tracing::warn!(address = format_args!("{base:#x}"), len, "pool pages not shown (GPU-only view)");
             return false;
         }
+        super::viewspace::shown(base, len, offset);
         victory_gpu::title_gpu_only_mapped(base, len, true);
         return true;
     }
     if !on_wine() {
         // Native Windows: map the umem pool section directly into the Win32 placeholder via MapViewOfFile3
         // (no Wine private-commit overlay needed).
-        super::viewspace::shown(base, len, offset);
         if !super::umem::pool_show(offset, len, base) {
             tracing::warn!(address = format_args!("{base:#x}"), len, "pool pages not shown (native Windows)");
             return false;
         }
+        super::viewspace::shown(base, len, offset);
         victory_gpu::title_umem_mapped(base, len, true);
         return true;
     }
@@ -2231,7 +2228,6 @@ fn show_pool(base: usize, len: usize, offset: u64) -> bool {
         return false;
     }
     let mut old = 0;
-    super::viewspace::shown(base, len, offset);
     let shown = super::umem::pool_show(offset, len, base)
         // SAFETY: the commit just made; Wine opens umem's mapping over it.
         && unsafe { VirtualProtect(base as *const c_void, len, PAGE_READWRITE, &mut old) } != 0;
@@ -2242,6 +2238,7 @@ fn show_pool(base: usize, len: usize, offset: u64) -> bool {
         unsafe { VirtualFree(base as *mut c_void, len, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER) };
         return false;
     }
+    super::viewspace::shown(base, len, offset);
     // Private memory as far as Windows says: watched by the guards like a view.
     victory_gpu::title_umem_mapped(base, len, true);
     true
@@ -2310,9 +2307,13 @@ pub(crate) fn write_title(at: usize, data: &[u8]) -> bool {
     while done < data.len() {
         let a = at + done;
         let n = (PAGE - a % PAGE).min(data.len() - done);
+        let _held_slice = if gpu_only_space(a, n) {
+            physical().slice_at(a).filter(|s| s.section.pool.is_some())
+        } else {
+            None
+        };
         let target = if gpu_only_space(a, n) {
-            let slice = physical().slice_at(a).filter(|s| s.section.pool.is_some());
-            match slice.and_then(|s| s.section.window(s.index, 1)) {
+            match _held_slice.as_ref().and_then(|s| s.section.window(s.index, 1)) {
                 Some(w) => Some(w + a % PAGE),
                 None => {
                     crate::loud::fail("write into a GPU-only address that shows no pool page (not written)", || format!("at {a:#x}, {n} bytes"));
@@ -2324,8 +2325,8 @@ pub(crate) fn write_title(at: usize, data: &[u8]) -> bool {
             Some(a)
         };
         if let Some(t) = target {
-            // SAFETY: the pool window's committed bytes of that page, or a title address that is CPU-mapped
-            // (not GPU-only); the title's other uses race as on the console.
+            // SAFETY: `_held_slice` keeps the backing section alive for the whole copy, or `t`
+            // is a CPU-mapped title address.
             unsafe { std::ptr::copy_nonoverlapping(data[done..].as_ptr(), t as *mut u8, n) };
         }
         done += n;
@@ -2474,9 +2475,13 @@ pub extern "system" fn XMemGetWorkingSetStatistics(_which: u32, out: *mut Workin
     // SAFETY: our own process and a sized structure.
     unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, counters.cb) };
     let (gpu_optimal, standard) = victory_gpu::console::current().title_memory();
+    let phys_bytes = page_table().pages.len() * PAGE;
+    let whole_bytes = if commit_whole() { committed_whole().values().copied().sum() } else { 0 };
+    let tracked = phys_bytes.saturating_add(whole_bytes);
+    let title_used = if tracked > 0 { tracked.min(counters.PagefileUsage) } else { counters.PagefileUsage };
     let stats = WorkingSet {
         title_limit: gpu_optimal + standard - TRANSFERRED.load(Ordering::Relaxed),
-        title_used: counters.PagefileUsage,
+        title_used,
         gpu_optimal_limit: gpu_optimal,
         ..Default::default()
     };
@@ -2540,6 +2545,9 @@ extern "system" fn title_virtual_free(address: *mut c_void, size: usize, kind: u
         if let Some((base, bytes)) = found {
             if kind & MEM_RELEASE != 0 {
                 whole.remove(&base);
+                drop(whole);
+                super::viewspace::released(base);
+                LOW_RESERVATIONS.lock().unwrap_or_else(|e| e.into_inner()).retain(|&(at, _)| at != base);
                 super::umem::free_range(base, 0, true);
             } else {
                 let end = if size == 0 { base + bytes } else { at.saturating_add(size).min(base + bytes) };
@@ -2573,10 +2581,15 @@ extern "system" fn title_virtual_free(address: *mut c_void, size: usize, kind: u
     }
     if kind & (MEM_PRESERVE_PLACEHOLDER | MEM_COALESCE_PLACEHOLDERS) == 0 {
         if kind & MEM_RELEASE != 0 {
+            let at = address as usize;
             // A reservation umem backs from its commit at once (`XMemVirtualAlloc` with
             // MEM_COMMIT, e.g. `XMemAllocDefault`'s GPU memory types) gives its buffer object back;
             // nothing for other addresses (`free_range` looks up blocks by their start).
-            super::umem::free_range(address as usize, 0, true);
+            super::viewspace::released(at);
+            LOW_RESERVATIONS.lock().unwrap_or_else(|e| e.into_inner()).retain(|&(r, _)| r != at);
+            super::umem::free_range(at, 0, true);
+        } else if kind & MEM_DECOMMIT != 0 {
+            super::umem::free_range(address as usize, size, false);
         }
         victory_gpu::title_memory_freed(address as usize, size);
     }

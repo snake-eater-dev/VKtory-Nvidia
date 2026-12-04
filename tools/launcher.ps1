@@ -258,11 +258,11 @@ function Parse-EnvAssignmentValue([string]$raw) {
     if ($v -match '^Join-Path\s+\$env:LOCALAPPDATA\s+"([^"]*)"') {
         return (Join-Path $env:LOCALAPPDATA $Matches[1])
     }
-    if ($v -match '^"([^"]*)"(\s*#.*)?$') {
-        return $Matches[1]
+    if ($v -match "^'((?:[^']|'')*)'(\s*#.*)?$") {
+        return ($Matches[1] -replace "''", "'")
     }
-    if ($v -match "^'([^']*)'(\s*#.*)?$") {
-        return $Matches[1]
+    if ($v -match '^"((?:[^"`]|`.)*)"(\s*#.*)?$') {
+        return ($Matches[1] -replace '`"', '"')
     }
     return $null
 }
@@ -408,18 +408,28 @@ function Save-SettingsJson([System.Collections.IDictionary]$s, [string]$path) {
         New-Item -ItemType Directory -Force -Path $dir | Out-Null
     }
     $json = ([pscustomobject]$s) | ConvertTo-Json -Depth 4
-    Set-Content -Path $path -Value $json -Encoding UTF8
+    $tmp = "$path.tmp." + [Guid]::NewGuid().ToString("N")
+    try {
+        Set-Content -Path $tmp -Value $json -Encoding UTF8
+        Move-Item -Force -Path $tmp -Destination $path
+    } finally {
+        if (Test-Path $tmp) { Remove-Item -Force $tmp -ErrorAction SilentlyContinue }
+    }
 }
 
 function Load-SettingsJson([string]$path, [System.Collections.IDictionary]$baseSettings) {
     if (-not (Test-Path $path)) { return $baseSettings }
-    $raw = Get-Content -Path $path -Raw -Encoding UTF8
-    if (-not $raw -or -not $raw.Trim()) { return $baseSettings }
-    $obj = $raw | ConvertFrom-Json
-    foreach ($prop in $obj.PSObject.Properties) {
-        if ($baseSettings.Contains($prop.Name)) {
-            $baseSettings[$prop.Name] = $prop.Value
+    try {
+        $raw = Get-Content -Path $path -Raw -Encoding UTF8
+        if (-not $raw -or -not $raw.Trim()) { return $baseSettings }
+        $obj = $raw | ConvertFrom-Json
+        foreach ($prop in $obj.PSObject.Properties) {
+            if ($baseSettings.Contains($prop.Name)) {
+                $baseSettings[$prop.Name] = $prop.Value
+            }
         }
+    } catch {
+        Write-Warning "Failed to parse launcher config '$path' (using defaults): $($_.Exception.Message)"
     }
     return $baseSettings
 }
@@ -723,9 +733,8 @@ function Format-LocalConfScript([System.Collections.IDictionary]$s) {
     $lines.Add("")
     $addVar = {
         param([string]$k, [string]$v)
-        if ($null -ne $v -and $v.Trim() -ne "") {
-            $esc = $v.Trim() -replace '"', '`"'
-            $lines.Add("`$env:$k = `"$esc`"")
+        if ($k -match '^[A-Za-z_][A-Za-z0-9_]*$' -and $null -ne $v -and $v.Trim() -ne "") {
+            $lines.Add("`$env:$k = $(Quote-PsSingle $v.Trim())")
         }
     }
     & $addVar "VKTORY_GAME_DIR"        $s.GameDir
@@ -793,6 +802,12 @@ function Format-LocalConfScript([System.Collections.IDictionary]$s) {
     if ([bool]$s.VkbLat)                  { & $addVar "VKB_LAT" "1" }
     if ([bool]$s.UmemMemreport)           { & $addVar "UMEM_MEMREPORT" "1" }
     if ([bool]$s.VkbDebugUtils)           { & $addVar "VKB_DEBUG_UTILS" "1" }
+    if ($s.VkValidate -in @("standard", "sync")) {
+        & $addVar "VK_INSTANCE_LAYERS" "VK_LAYER_KHRONOS_validation"
+        if ($s.VkValidate -eq "sync") {
+            & $addVar "VK_KHRONOS_VALIDATION_VALIDATE_SYNC" "true"
+        }
+    }
     if ($s.CaptureTool -eq "renderdoc")   { & $addVar "ENABLE_VULKAN_RENDERDOC_CAPTURE" "1" }
     & $addVar "RUST_LOG"                  $s.RustLog
     if ($s.ExtraEnv) {
@@ -2007,7 +2022,7 @@ $ctrl.BtnBuild.Add_Click({
     $jobsInt = 6
     if (-not [int]::TryParse($s.BuildJobs, [ref]$jobsInt) -or $jobsInt -le 0) { $jobsInt = 6 }
     $buildScript = Join-Path $ToolsDir "build.ps1"
-    $cmd = "& $(Quote-PsSingle $buildScript) -OutDir $(Quote-PsSingle $eff.BinDir) -Jobs $jobsInt; exit `$LASTEXITCODE"
+    $cmd = "& $(Quote-PsSingle $buildScript) -OutDir $(Quote-PsSingle $eff.BinDir) -Jobs $jobsInt -NoLocalConfig; exit `$LASTEXITCODE"
     & $appendLog "=== Rebuilding binaries (Jobs=$jobsInt) -> $($eff.BinDir) ==="
     & $startTask "Building" "#1E3A8A" "#3B82F6" "#DBEAFE" "powershell.exe" (Build-PowerShellEncodedArgs $cmd) $spec.EnvSet $spec.EnvRemove
 })

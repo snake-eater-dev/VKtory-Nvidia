@@ -5,8 +5,8 @@ use crate::{aspect_of, arena, dev, hash_bytes, FillWork, Img, VulkanBackend, GPU
 use ash::vk;
 
 /// A texture's shape for its detile runs: dimensions, width, height, depth, layers, mips, format, swizzle, first
-/// mip, samples: everything `TextureInfo::console_texture` builds the layout from, plus the first level held.
-pub(crate) type RunShape = (u32, u32, u32, u32, u32, u32, u32, Option<u32>, u32, u32);
+/// mip, samples, and Series S tiling mode: everything `TextureInfo::console_texture` builds the layout from.
+pub(crate) type RunShape = (u32, u32, u32, u32, u32, u32, u32, Option<u32>, u32, u32, bool);
 
 /// How [`VulkanBackend::gpu_fill_prepare`] ended. The two refusals are told apart so that the caller
 /// tries again only where that can help (audit A1: one `false` for both, and no caller tried again).
@@ -121,11 +121,11 @@ impl VulkanBackend {
     /// Zeroes a compressed image by copying from the zero buffer: `vkCmdClearColorImage` rejects
     /// compressed formats (VUID-vkCmdClearColorImage-image-00007). Each mip goes in bands of whole
     /// block rows that fit the zero buffer, every band reading it from its start.
-    pub(crate) fn clear_compressed(&mut self, image: vk::Image, desc: &frame::d3d::ResourceDesc, mips: u32, layers: u32) -> Result<(), String> {
+    pub(crate) fn clear_compressed(&mut self, image: vk::Image, desc: &frame::d3d::ResourceDesc, extent: vk::Extent3D, mips: u32, layers: u32) -> Result<(), String> {
         let (zero, _) = self.zeros()?;
-        let (w, h) = (desc.width as u32, desc.height.max(1));
+        let (w, h) = (extent.width.max(1), extent.height.max(1));
         let deep = desc.dimension == 4;
-        let depth = if deep { u32::from(desc.depth_or_array.max(1)) } else { 1 };
+        let depth = if deep { extent.depth.max(1) } else { 1 };
         let block_bytes = u64::from(frame::tiling::format(desc.format).map_or(16, |f| f.bytes));
         let mut regions = Vec::new();
         for m in 0..mips {
@@ -398,7 +398,7 @@ impl VulkanBackend {
         // The runs depend only on the texture's shape: one GPU buffer of them per shape, kept, for
         // textures in one umem piece (most); textures over several pieces split them each time.
         // (With the first level filled: `hold_from` drops the levels below it and packs the rest anew.)
-        let shape = (info.dimensions, info.width, info.height, info.depth, info.layers, info.mips, info.format, info.swizzle, info.subresources.first().map_or(0, |s| s.mip), info.samples);
+        let shape = (info.dimensions, info.width, info.height, info.depth, info.layers, info.mips, info.format, info.swizzle, info.subresources.first().map_or(0, |s| s.mip), info.samples, frame::tiling::series_s());
         let t0 = crate::tick::Tick::now();
         // Runs factored by row (VKB_DETILE_ROWS, default on) for textures in one umem piece: a
         // table of O(width + height) per shape instead of one entry per run (`detile_rows.comp`).
@@ -441,7 +441,7 @@ impl VulkanBackend {
         // reads it; a buffer of its own when the ring is full or the texture larger than it.
         let lin_len = info.contents_bytes.next_multiple_of(4);
         if self.live && self.fill_ring.is_none() {
-            let mb: u64 = 256;
+            let mb: u64 = if self.arena.block_size <= (128 << 20) { 128 } else { 256 };
             if let Ok(b) = self.d.buffer(mb << 20, vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST, false) {
                 self.fill_ring = Some((b, arena::Ring::new(mb << 20)));
             }
@@ -459,6 +459,9 @@ impl VulkanBackend {
             let t1 = crate::tick::Tick::now();
             self.flush_setup();
             let oldest = self.fill_ring.as_ref().and_then(|(_, r)| r.oldest()).unwrap_or(0);
+            if oldest > self.serial {
+                break;
+            }
             let sems = [self.timeline];
             let vals = [oldest.min(self.serial)];
             if unsafe { self.d.dev.wait_semaphores(&vk::SemaphoreWaitInfo::default().semaphores(&sems).values(&vals), 5_000_000_000) }.is_err() {
@@ -469,6 +472,14 @@ impl VulkanBackend {
             tag = self.serial + 1;
             got = self.fill_ring.as_mut().and_then(|(b, r)| r.alloc(lin_len, tag).map(|off| (b.buf, b.addr + off, off)));
         }
+        let ring_alloc = got.map(|(_, _, off)| (off, tag));
+        let cancel_ring = |this: &mut Self| {
+            if let Some((off, t)) = ring_alloc
+                && let Some((_, r)) = this.fill_ring.as_mut()
+            {
+                r.cancel_last(off, t);
+            }
+        };
         let (lin_buf, lin_addr, lin_off) = match got {
             Some(x) => x,
             None => {
@@ -490,7 +501,10 @@ impl VulkanBackend {
             return Ok(self.finish_fill(img, info, address, tiled_bytes, dispatches, vec![], lin_buf, lin_off, lin_len, rec, gaps > 0));
         }
         // (A shape refused above, at this call or an earlier one: counted there.)
-        let Some(Some(set)) = self.runs.flat.get(&shape) else { return Ok(Prepared::Never) };
+        let Some(Some(set)) = self.runs.flat.get(&shape) else {
+            cancel_ring(self);
+            return Ok(Prepared::Never);
+        };
         let (rb_addr, n_all, runs, bytes_runs) = (set.buf.unwrap_or(0), set.runs.len() as u32, &set.runs, set.bytes.clone());
         if n_all == 0 {
             // Byte runs only (a texture of the small levels alone).
@@ -506,11 +520,17 @@ impl VulkanBackend {
         // The byte runs as buffer copies from the umem buffer behind each (few: the small levels).
         let mut byte_copies = Vec::with_capacity(bytes_runs.len());
         if !bytes_runs.is_empty() {
-            let Some(tm) = self.tm.as_ref() else { return Ok(Prepared::Never) };
+            let Some(tm) = self.tm.as_ref() else {
+                cancel_ring(self);
+                return Ok(Prepared::Never);
+            };
             for [t, l, n] in bytes_runs {
                 // A byte run in a part not mapped (a partial fill): zeros from the zero buffer.
                 if gaps > 0 && !tm.m.is_mapped((address + t) as usize) && !tm.m.is_mapped((address + t + n - 1) as usize) {
-                    let Some(z) = self.fill_zeros.as_ref() else { return Ok(Prepared::Never) };
+                    let Some(z) = self.fill_zeros.as_ref() else {
+                        cancel_ring(self);
+                        return Ok(Prepared::Never);
+                    };
                     byte_copies.push((z.buf, vk::BufferCopy { src_offset: 0, dst_offset: lin_off + l, size: n }));
                     continue;
                 }
@@ -518,7 +538,9 @@ impl VulkanBackend {
                 let Some(g) = tm.m.locate_span_oneshot((address + t) as usize, n).filter(|g| g.remaining >= n) else {
                     self.note("texture byte run not in one umem buffer (no GPU fill)", || format!("{address:#x}+{t:#x} len {n} fmt {} {}x{}", info.format, info.width, info.height));
                     // Where its mappings lie can change with the title's next commit.
-                    return Ok(Prepared::NotNow(self.tm.as_ref().map_or(vec![], |t| t.backing_held(address, tiled_bytes))));
+                    let held = self.tm.as_ref().map_or(vec![], |t| t.backing_held(address, tiled_bytes));
+                    cancel_ring(self);
+                    return Ok(Prepared::NotNow(held));
                 };
                 byte_copies.push((g.buffer, vk::BufferCopy { src_offset: g.offset, dst_offset: lin_off + l, size: n }));
             }
@@ -551,7 +573,13 @@ impl VulkanBackend {
                     addr + off
                 }
                 None => {
-                    let rb = self.d.buffer(bytes, vk::BufferUsageFlags::STORAGE_BUFFER, true)?;
+                    let rb = match self.d.buffer(bytes, vk::BufferUsageFlags::STORAGE_BUFFER, true) {
+                        Ok(b) => b,
+                        Err(e) => {
+                            cancel_ring(self);
+                            return Err(e);
+                        }
+                    };
                     unsafe { std::ptr::copy_nonoverlapping(words.as_ptr().cast::<u8>(), rb.ptr, words.len() * 4) };
                     let a = rb.addr;
                     temps.push(rb);

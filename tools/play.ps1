@@ -33,7 +33,24 @@ $ErrorActionPreference = "Stop"
 if ($Nsight -and $Nsys) {
     throw "Cannot combine -Nsight and -Nsys in the same run."
 }
-$env:Path = [System.Environment]::GetEnvironmentVariable("Path", "Machine") + ";" + [System.Environment]::GetEnvironmentVariable("Path", "User")
+foreach ($seg in (@([System.Environment]::GetEnvironmentVariable("Path", "Machine"), [System.Environment]::GetEnvironmentVariable("Path", "User")) -join ';').Split(';') | Where-Object { $_ -and $_.Trim() -ne "" }) {
+    if ($seg -notin $env:Path.Split(';')) { $env:Path = "$env:Path;$seg" }
+}
+
+function Quote-WinArg([string]$a) {
+    if ($null -eq $a -or $a -eq "") { return '""' }
+    if ($a -notmatch '[\s"]') { return $a }
+    $escaped = [regex]::Replace($a, '(\\*)"', '$1$1\"')
+    $escaped = [regex]::Replace($escaped, '(\\*)$', '$1$1')
+    return "`"$escaped`""
+}
+
+$SavedEnv = @{}
+foreach ($item in (Get-ChildItem Env:)) { $SavedEnv[$item.Key] = $item.Value }
+$AutoJob = $null
+$Proc = $null
+$ExitCode = 0
+try {
 
 $Root = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
 $LocalConf = Join-Path $Root "vktory.local.ps1"
@@ -165,6 +182,8 @@ $KeysFile = Join-Path $RunDir "keys.txt"
 if (-not $NoAutoPress -and $env:AUTOPRESS -ne "0") {
     Set-Content -Path $KeysFile -Value "" -Encoding ASCII
     $env:VICTORY_KEYS_FILE = $KeysFile
+} elseif (Test-Path Env:VICTORY_KEYS_FILE) {
+    Remove-Item Env:VICTORY_KEYS_FILE
 }
 
 if (-not $Console -and $env:VKTORY_CONSOLE) { $Console = $env:VKTORY_CONSOLE }
@@ -172,21 +191,16 @@ if ($Console -and $Console -notin @("series-x", "series-s")) {
     throw "Invalid VKTORY_CONSOLE / -Console value '$Console' (expected 'series-x' or 'series-s')"
 }
 
-$VictoryArgs = @("run", "`"$TitleExe`"", "--execute")
-if ($Console) { $VictoryArgs += @("--console", $Console) }
-if ($Unimplemented) { $VictoryArgs += @("--unimplemented", $Unimplemented) }
-if ($Strict) { $VictoryArgs += "--strict" }
+$RawVictoryArgs = @("run", $TitleExe, "--execute")
+if ($Console) { $RawVictoryArgs += @("--console", $Console) }
+if ($Unimplemented) { $RawVictoryArgs += @("--unimplemented", $Unimplemented) }
+if ($Strict) { $RawVictoryArgs += "--strict" }
 $CleanTitleArgs = @($TitleArgs | Where-Object { $_ -ne $null -and $_ -ne "" })
 if ($CleanTitleArgs.Count -gt 0) {
-    $VictoryArgs += "--"
-    foreach ($a in $CleanTitleArgs) {
-        if ($a -match '[\s"]') {
-            $VictoryArgs += "`"$($a -replace '"', '\"')`""
-        } else {
-            $VictoryArgs += $a
-        }
-    }
+    $RawVictoryArgs += "--"
+    $RawVictoryArgs += $CleanTitleArgs
 }
+$VictoryArgs = @($RawVictoryArgs | ForEach-Object { Quote-WinArg $_ })
 
 function Quote-MenuArg([string]$val) {
     if ($null -eq $val) { return "''" }
@@ -239,16 +253,16 @@ if ($Nsys) {
     if (-not $NgfxExe) {
         throw "Nsight Graphics (ngfx.exe) not found under C:\Program Files\NVIDIA Corporation\Nsight Graphics*."
     }
-    $rawTargetArgs = ($VictoryArgs -join " ") -replace '"', '\"'
+    $rawTargetArgs = ($RawVictoryArgs | ForEach-Object { Quote-WinArg $_ }) -join " "
     $StartExe = $NgfxExe
     $StartArgs = @(
-        "--activity", "`"Graphics Capture`"",
-        "--platform", "`"Windows (x86_64)`"",
-        "--output-dir", "`"$RunDir`"",
+        "--activity", (Quote-WinArg "Graphics Capture"),
+        "--platform", (Quote-WinArg "Windows (x86_64)"),
+        "--output-dir", (Quote-WinArg $RunDir),
         "--hotkey-capture",
-        "--exe", "`"$VictoryExe`"",
-        "--dir", "`"$Root`"",
-        "--args", "`"$rawTargetArgs`""
+        "--exe", (Quote-WinArg $VictoryExe),
+        "--dir", (Quote-WinArg $Root),
+        "--args", (Quote-WinArg $rawTargetArgs)
     )
     Write-Host "Nsight Graphics active: press F11 in-game to capture a frame into $RunDir"
 }
@@ -282,7 +296,7 @@ if (-not $NoAutoPress -and $env:AUTOPRESS -ne "0") {
 
 if ($RunSecs -gt 0) {
     if (-not $Proc.WaitForExit($RunSecs * 1000)) {
-        Stop-Process -Id $Proc.Id -Force -ErrorAction SilentlyContinue
+        & taskkill.exe /T /F /PID $($Proc.Id) 2>$null | Out-Null
         $Proc.WaitForExit(5000) | Out-Null
     }
 } else {
@@ -317,6 +331,22 @@ if (Test-Path $LoudScript) {
         if ($env:LOUD_ISSUES -and $env:LOUD_ISSUES -ne "0") { $LoudArgs += "--issues" }
         & $PyCmd.Source @LoudArgs
         $ErrorActionPreference = $prevEap
+    }
+}
+
+} finally {
+    if ($AutoJob) {
+        Stop-Job $AutoJob -ErrorAction SilentlyContinue
+        Remove-Job $AutoJob -Force -ErrorAction SilentlyContinue
+    }
+    if ($Proc) { $Proc.Dispose() }
+    foreach ($curKey in @(Get-ChildItem Env: | ForEach-Object { $_.Key })) {
+        if (-not $SavedEnv.ContainsKey($curKey)) {
+            Remove-Item "Env:$curKey" -ErrorAction SilentlyContinue
+        }
+    }
+    foreach ($kv in $SavedEnv.GetEnumerator()) {
+        Set-Item "Env:$($kv.Key)" $kv.Value -ErrorAction SilentlyContinue
     }
 }
 exit $ExitCode
