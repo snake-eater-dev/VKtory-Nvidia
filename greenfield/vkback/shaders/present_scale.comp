@@ -9,10 +9,13 @@
 layout(local_size_x = 8, local_size_y = 8) in;
 layout(set = 0, binding = 0) uniform texture2D src;
 layout(set = 0, binding = 1, rgba8) uniform writeonly image2D dst;
+layout(set = 0, binding = 2) uniform texture2D ov;
 layout(push_constant) uniform P {
     ivec2 src_size;
     ivec2 dst_size;
-    uint flags; // bit 0: decode sRGB after the fetch (UNORM holding sRGB-encoded values), bit 1: encode the result
+    ivec2 ov_size;
+    uint flags;       // base: bit 0 = UNORM (decode sRGB), bit 1 = encode result
+    uint ov_flags;    // overlay: bit 0 = UNORM (decode sRGB), bit 1 = encode result
     float shadow_lift; // display-space dark lift [0.0..0.3], matching VICTORY_SHADOW_LIFT
 } p;
 
@@ -23,31 +26,68 @@ vec3 encode(vec3 c) {
     return mix(c * 12.92, 1.055 * pow(c, vec3(1.0 / 2.4)) - 0.055, greaterThan(c, vec3(0.0031308)));
 }
 
-void main() {
-    ivec2 o = ivec2(gl_GlobalInvocationID.xy);
-    if (any(greaterThanEqual(o, p.dst_size))) return;
-    vec2 scale = vec2(p.src_size) / vec2(p.dst_size);
-    vec2 lo = vec2(o) * scale;
-    vec2 hi = vec2(o + 1) * scale;
+vec4 decode_plane(vec4 c, uint flags, bool premul) {
+    if ((flags & 1u) == 0u) return c;
+    if (!premul) return vec4(decode(c.rgb), c.a);
+    // Plane 1 UI renders onto [0,0,0,0] as premultiplied sRGB; unpremultiply before linear decode
+    // while keeping additive glows (rgb > a) at least as bright as direct decode(c.rgb).
+    vec3 unpre = c.a > 0.001 ? decode(min(c.rgb / c.a, vec3(1.0))) * c.a : vec3(0.0);
+    return vec4(max(decode(c.rgb), unpre), c.a);
+}
+
+vec4 sample_tex(texture2D tex, ivec2 pos, ivec2 ssz, ivec2 dsz, uint flags, bool premul) {
+    if (ssz.x < dsz.x || ssz.y < dsz.y) {
+        vec2 fc = (vec2(pos) + 0.5) * vec2(ssz) / vec2(dsz) - 0.5;
+        ivec2 i0 = clamp(ivec2(floor(fc)), ivec2(0), ssz - 1);
+        ivec2 i1 = clamp(i0 + 1, ivec2(0), ssz - 1);
+        vec2 f = clamp(fc - floor(fc), vec2(0.0), vec2(1.0));
+        vec4 c00 = decode_plane(texelFetch(tex, i0, 0), flags, premul);
+        vec4 c10 = decode_plane(texelFetch(tex, ivec2(i1.x, i0.y), 0), flags, premul);
+        vec4 c01 = decode_plane(texelFetch(tex, ivec2(i0.x, i1.y), 0), flags, premul);
+        vec4 c11 = decode_plane(texelFetch(tex, i1, 0), flags, premul);
+        return mix(mix(c00, c10, f.x), mix(c01, c11, f.x), f.y);
+    }
+    vec2 scale = vec2(ssz) / vec2(dsz);
+    vec2 lo = vec2(pos) * scale;
+    vec2 hi = vec2(pos + 1) * scale;
     ivec2 j0 = ivec2(floor(lo));
-    ivec2 j1 = min(ivec2(ceil(hi)), p.src_size);
+    ivec2 j1 = min(ivec2(ceil(hi)), ssz);
     vec4 sum = vec4(0.0);
     float wsum = 0.0;
     for (int y = j0.y; y < j1.y; y++) {
         float wy = min(hi.y, float(y + 1)) - max(lo.y, float(y));
         for (int x = j0.x; x < j1.x; x++) {
             float w = (min(hi.x, float(x + 1)) - max(lo.x, float(x))) * wy;
-            vec4 c = texelFetch(src, ivec2(x, y), 0);
-            if ((p.flags & 1u) != 0u) c.rgb = decode(c.rgb);
+            vec4 c = decode_plane(texelFetch(tex, ivec2(x, y), 0), flags, premul);
             sum += c * w;
             wsum += w;
         }
     }
-    vec4 r = sum / wsum;
-    if ((p.flags & 2u) != 0u) r.rgb = encode(clamp(r.rgb, 0.0, 1.0));
-    if (p.shadow_lift > 0.0) {
-        float dark = clamp(1.0 - 2.0 * max(r.r, max(r.g, r.b)), 0.0, 1.0);
-        r.rgb = clamp(r.rgb + p.shadow_lift * dark * dark, 0.0, 1.0);
+    return sum / wsum;
+}
+
+void main() {
+    ivec2 pos = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(pos, p.dst_size))) return;
+    vec4 r = sample_tex(src, pos, p.src_size, p.dst_size, p.flags, false);
+    if (p.ov_size.x > 0 && p.ov_size.y > 0) {
+        if (p.shadow_lift > 0.0) {
+            bool enc = (p.flags & 2u) != 0u;
+            vec3 b = enc ? encode(clamp(r.rgb, 0.0, 1.0)) : clamp(r.rgb, 0.0, 1.0);
+            float dark = clamp(1.0 - 2.0 * max(b.r, max(b.g, b.b)), 0.0, 1.0);
+            b = clamp(b + p.shadow_lift * dark * dark, 0.0, 1.0);
+            r.rgb = enc ? decode(b) : b;
+        }
+        vec4 o = sample_tex(ov, pos, p.ov_size, p.dst_size, p.ov_flags, true);
+        r.rgb = o.rgb + r.rgb * (1.0 - clamp(o.a, 0.0, 1.0));
+        r.a = max(r.a, o.a);
+        if (((p.flags | p.ov_flags) & 2u) != 0u) r.rgb = encode(clamp(r.rgb, 0.0, 1.0));
+    } else {
+        if ((p.flags & 2u) != 0u) r.rgb = encode(clamp(r.rgb, 0.0, 1.0));
+        if (p.shadow_lift > 0.0) {
+            float dark = clamp(1.0 - 2.0 * max(r.r, max(r.g, r.b)), 0.0, 1.0);
+            r.rgb = clamp(r.rgb + p.shadow_lift * dark * dark, 0.0, 1.0);
+        }
     }
-    imageStore(dst, o, r);
+    imageStore(dst, pos, r);
 }

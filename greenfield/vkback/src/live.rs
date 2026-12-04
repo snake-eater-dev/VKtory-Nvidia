@@ -223,9 +223,11 @@ pub struct Live {
     pub wait_stats: (u64, u64),
     /// While `<VKB_LIVE_SHOT>.trace` exists: every list call of the next frame goes to `<shot>.trace.txt`.
     trace: Option<std::fs::File>,
-    /// The texture the frame's last barrier hands to the display (layout 31): what the title
-    /// presents. The Present call's own resource is not the image drawn to (live2-d).
-    present_hint: Option<u64>,
+    /// Textures handed to the display (layout 31 / state 0 PRESENT) since the last present,
+    /// in submission order; `live/present.rs` picks the one actually rendered into this frame.
+    present_hints: Vec<u64>,
+    last_present: Option<u64>,
+    present_pick_logged: Option<(u32, u32, ash::vk::Format, bool, Option<(u32, u32, ash::vk::Format)>)>,
     rdc_on: bool,
     /// `<shot>.toggle`: runtime switches set mid-run (switches.rs).
     toggles: crate::switches::Toggles,
@@ -361,7 +363,9 @@ impl Live {
             label_writes: HashMap::new(),
             wait_stats: (0, 0),
             trace: None,
-            present_hint: None,
+            present_hints: Vec::new(),
+            last_present: None,
+            present_pick_logged: None,
             rdc_on: false,
             toggles: Default::default(),
             triggers: crate::triggers::Triggers::new(crate::triggers::base()),
@@ -1134,7 +1138,15 @@ impl Live {
                 Call::Barrier(b) => {
                     for x in &b {
                         match *x {
-                            ResBarrier::Transition { resource, .. } | ResBarrier::Uav { resource } => {
+                            ResBarrier::Transition { resource, before, after, .. } => {
+                                self.obj(resource, seq);
+                                if after == 0 && before != 0 && crate::envc!("VKB_PRESENT_CALL").ok().map(std::ffi::OsStr::new).is_none()
+                                    && self.present_hints.last() != Some(&resource)
+                                {
+                                    self.present_hints.push(resource);
+                                }
+                            }
+                            ResBarrier::Uav { resource } => {
                                 self.obj(resource, seq);
                             }
                             ResBarrier::Aliasing { before, after } => {
@@ -1153,8 +1165,10 @@ impl Live {
                                 self.obj(resource, seq);
                             }
                             if let GroupBarrier::Texture { resource, layout, .. } = *b {
-                                if layout[1] == 31 && crate::envc!("VKB_PRESENT_CALL").ok().map(std::ffi::OsStr::new).is_none() {
-                                    self.present_hint = Some(resource);
+                                if layout[1] == 31 && crate::envc!("VKB_PRESENT_CALL").ok().map(std::ffi::OsStr::new).is_none()
+                                    && self.present_hints.last() != Some(&resource)
+                                {
+                                    self.present_hints.push(resource);
                                 }
                             }
                         }

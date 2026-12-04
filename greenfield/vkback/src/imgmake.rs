@@ -82,6 +82,7 @@ impl VulkanBackend {
             let t0 = crate::tick::Tick::now();
             let image = self.d.dev.create_image(&ci, None).map_err(|e| format!("create_image {desc:?}: {e}"))?;
             self.pf("img:   of which vkCreateImage", t0);
+            self.name_image(Some(id), image, desc, fmt, extent, mips, layers);
             let tq = crate::tick::Tick::now();
             let req = self.d.dev.get_image_memory_requirements(image);
             self.pf("img:   of which vkGetImageMemoryRequirements", tq);
@@ -218,6 +219,7 @@ impl VulkanBackend {
                 self.d.dev.destroy_image(image, None);
                 return Ok(None);
             }
+            self.name_image(None, image, desc, fmt, vk::Extent3D { width: w, height: h, depth: 1 }, 1, 1);
             // PREINITIALIZED -> GENERAL keeps the contents (the title's).
             self.record_setup(|d, cb| {
                 let b = vk::ImageMemoryBarrier::default()

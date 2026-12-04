@@ -34,7 +34,7 @@ pub use settings::{UiSyncIn, UiSyncOut, add_gpu_busy_us, ui_sync};
 /// What a present shows: the title's frame (with the compile line over it for a moment after a
 /// wait, `line`), or the last one shown with the compile line over it (`pipewait`).
 pub enum Source<'a> {
-    Title { src: vk::Image, w: u32, h: u32, fmt: vk::Format, line: Option<(&'a str, usize, usize)> },
+    Title { src: vk::Image, w: u32, h: u32, fmt: vk::Format, overlay: Option<(vk::Image, u32, u32, vk::Format)>, line: Option<(&'a str, usize, usize)> },
     Overlay { text: &'a str, done: usize, total: usize },
 }
 
@@ -209,8 +209,8 @@ struct Presenter {
     scale: Option<scale::Scale>,
     /// The swapchain's colour space (logged with the title frame's format).
     color_space: vk::ColorSpaceKHR,
-    /// The title frame's (size, format) last logged.
-    src_seen: Option<(u32, u32, vk::Format)>,
+    /// The title frame's (size, format) and optional overlay (size, format) last logged.
+    src_seen: Option<(u32, u32, vk::Format, Option<(u32, u32, vk::Format)>)>,
     /// Screenshots (shot.rs): the mark not taken yet (hotkey.rs; taken at the next title frame), the
     /// readback buffers (made with the swapchain while `VKB_LIVE_SHOT` is set, host-cached), and the copy
     /// recorded in the last blit, handed to the writer threads by the first present that finds its fence done.
@@ -535,20 +535,20 @@ impl Presenter {
         let (ew, eh) = (self.extent.width, self.extent.height);
         unsafe {
             match *what {
-                Source::Title { src, w, h, fmt, line } => {
+                Source::Title { src, w, h, fmt, overlay, line } => {
                     // Keep the aspect ratio: letterbox into the window.
                     let (ww, wh) = (ew as f32, eh as f32);
                     let s = (ww / w as f32).min(wh / h as f32);
                     let (bw, bh) = (((w as f32 * s) as i32).max(1), ((h as f32 * s) as i32).max(1));
                     let (ox, oy) = ((ww as i32 - bw) / 2, (wh as i32 - bh) / 2);
-                    // A shrink goes through the area filter (scale.rs); the same size (nothing to
-                    // filter: a plain copy), an enlargement (bilinear is right for that), a source
-                    // the filter cannot read go through the blit.
+                    // A shrink or 2-plane overlay composite goes through the compute shader (scale.rs);
+                    // single-plane same-size or enlargement without lift uses the blit.
                     let shrink = (bw as u32) < w || (bh as u32) < h;
                     let lift = settings::live_shadow_lift();
-                    let flags = if shrink || lift > 0.0 { scale::flags_for(d, fmt) } else { None };
+                    let ov_ok = overlay.and_then(|(oimg, ow, oh, ofmt)| scale::flags_for(d, ofmt).map(|of| (oimg, ow, oh, ofmt, of)));
+                    let flags = if shrink || lift > 0.0 || ov_ok.is_some() { scale::flags_for(d, fmt) } else { None };
                     let filter = match (self.scale.as_mut(), flags) {
-                        (Some(sc), Some(_)) => match sc.prepare(d, cb, src, fmt, bw as u32, bh as u32) {
+                        (Some(sc), Some(_)) => match sc.prepare(d, cb, src, fmt, ov_ok.map(|(oimg, _, _, ofmt, _)| (oimg, ofmt)), bw as u32, bh as u32) {
                             Ok(()) => true,
                             Err(e) => {
                                 eprintln!("vkback live: {e}; this frame is shrunk with the bilinear blit");
@@ -564,11 +564,20 @@ impl Presenter {
                         .new_layout(vk::ImageLayout::GENERAL)
                         .image(src)
                         .subresource_range(range);
+                    let ov_b = vk::ImageMemoryBarrier::default()
+                        .src_access_mask(vk::AccessFlags::MEMORY_WRITE)
+                        .dst_access_mask(vk::AccessFlags::SHADER_READ)
+                        .old_layout(vk::ImageLayout::GENERAL)
+                        .new_layout(vk::ImageLayout::GENERAL)
+                        .image(ov_ok.map_or(src, |(oimg, ..)| oimg))
+                        .subresource_range(range);
                     // The title's last write to the frame -> the filter's read (or the blit's); the
                     // intermediate's earlier reads (the previous present's copy) are ordered by the
                     // same all-commands source stage.
                     let to = if filter { vk::PipelineStageFlags::TRANSFER | vk::PipelineStageFlags::COMPUTE_SHADER } else { vk::PipelineStageFlags::TRANSFER };
-                    d.dev.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::ALL_COMMANDS, to, vk::DependencyFlags::empty(), &[held_b], &[], &[to_dst, src_b]);
+                    let img_b = [to_dst, src_b, ov_b];
+                    let img_n = if filter && ov_ok.is_some() { 3 } else { 2 };
+                    d.dev.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::ALL_COMMANDS, to, vk::DependencyFlags::empty(), &[held_b], &[], &img_b[..img_n]);
                     if let Some(sc) = self.scale.as_mut() {
                         sc.stamp_begin(cb);
                     }
@@ -601,7 +610,7 @@ impl Presenter {
                         }
                     }
                     if filter {
-                        self.scale.as_ref().unwrap().record(cb, (w, h), (bw as u32, bh as u32), flags.unwrap(), lift);
+                        self.scale.as_ref().unwrap().record(cb, (w, h), (bw as u32, bh as u32), ov_ok.map(|(_, ow, oh, _, of)| (ow, oh, of)), flags.unwrap(), lift);
                         // The filter's write -> the copies' read, and the clears -> the copies.
                         let b = vk::MemoryBarrier::default()
                             .src_access_mask(vk::AccessFlags::SHADER_WRITE | vk::AccessFlags::TRANSFER_WRITE)
@@ -787,9 +796,9 @@ impl Presenter {
 
     fn show(&mut self, d: &Dev, run: &dyn Fn(Box<dyn FnOnce() + Send>), what: Source, tel: &FrameTelemetry, log: &mut dyn FnMut(&str)) -> Result<(), ShowError> {
         // The title frame's source (for a source dump); none for the overlay.
-        let (src, w, h, fmt) = match what {
-            Source::Title { src, w, h, fmt, .. } => (src, w, h, fmt),
-            Source::Overlay { .. } => (vk::Image::null(), 0, 0, vk::Format::UNDEFINED),
+        let (src, w, h, fmt, overlay) = match what {
+            Source::Title { src, w, h, fmt, overlay, .. } => (src, w, h, fmt, overlay),
+            Source::Overlay { .. } => (vk::Image::null(), 0, 0, vk::Format::UNDEFINED, None),
         };
         // The last present's outcome (it ran on the submission thread since).
         let (submitted, presented) = {
@@ -844,10 +853,12 @@ impl Presenter {
                     sc.collect(log, "filter");
                 }
             }
-            if src != vk::Image::null() && self.src_seen != Some((w, h, fmt)) {
-                self.src_seen = Some((w, h, fmt));
+            let ov_seen = overlay.map(|(_, ow, oh, ofmt)| (ow, oh, ofmt));
+            if src != vk::Image::null() && self.src_seen != Some((w, h, fmt, ov_seen)) {
+                self.src_seen = Some((w, h, fmt, ov_seen));
+                let ov_str = ov_seen.map_or_else(String::new, |(ow, oh, ofmt)| format!(" + overlay {ow}x{oh} {ofmt:?}"));
                 log(&format!(
-                    "vkback live: presented title frame {w}x{h} {fmt:?} (display-encoded values, averaged in linear light: {}), window {}x{} {:?} {:?}; shrink: {}",
+                    "vkback live: presented title frame {w}x{h} {fmt:?}{ov_str} (display-encoded values, averaged in linear light: {}), window {}x{} {:?} {:?}; shrink: {}",
                     match scale::flags_for(d, fmt) {
                         Some(0) => "float taken as linear",
                         Some(2) => "sRGB format, decoded by the sampler",

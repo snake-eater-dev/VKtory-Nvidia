@@ -66,6 +66,7 @@ pub struct Fns {
     pub m5: Option<ash::khr::maintenance5::Device>,
     pub mesh: ash::ext::mesh_shader::Device,
     pub dbx: ash::ext::descriptor_buffer::Device,
+    pub debug_utils: Option<ash::ext::debug_utils::Device>,
 }
 
 /// A begin_rendering's info with its attachments owned.
@@ -127,6 +128,9 @@ pub enum Op {
     DepthWriteEnable(bool),
     PrimitiveTopology(vk::PrimitiveTopology),
     PrimitiveRestartEnable(bool),
+    BeginLabel(String, [f32; 4]),
+    EndLabel,
+    InsertLabel(String, [f32; 4]),
 }
 
 /// A command buffer's recorded commands.
@@ -556,6 +560,25 @@ pub unsafe fn replay(f: &Fns, cb: vk::CommandBuffer, op: &Op, bytes: &[u8]) {
             Op::DepthWriteEnable(e) => d.cmd_set_depth_write_enable(cb, *e),
             Op::PrimitiveTopology(t) => d.cmd_set_primitive_topology(cb, *t),
             Op::PrimitiveRestartEnable(e) => d.cmd_set_primitive_restart_enable(cb, *e),
+            Op::BeginLabel(name, color) => {
+                if let Some(du) = &f.debug_utils
+                    && let Ok(c) = std::ffi::CString::new(name.as_str())
+                {
+                    du.cmd_begin_debug_utils_label(cb, &vk::DebugUtilsLabelEXT::default().label_name(&c).color(*color));
+                }
+            }
+            Op::EndLabel => {
+                if let Some(du) = &f.debug_utils {
+                    du.cmd_end_debug_utils_label(cb);
+                }
+            }
+            Op::InsertLabel(name, color) => {
+                if let Some(du) = &f.debug_utils
+                    && let Ok(c) = std::ffi::CString::new(name.as_str())
+                {
+                    du.cmd_insert_debug_utils_label(cb, &vk::DebugUtilsLabelEXT::default().label_name(&c).color(*color));
+                }
+            }
         }
     }
 }
@@ -734,6 +757,26 @@ impl Tape {
     pub unsafe fn cmd_set_primitive_restart_enable(&self, cb: vk::CommandBuffer, e: bool) {
         direct_or_tape!(self, cb, self.f.dev.cmd_set_primitive_restart_enable(cb, e), Op::PrimitiveRestartEnable(e))
     }
+    pub unsafe fn cmd_begin_debug_utils_label(&self, cb: vk::CommandBuffer, name: &str, color: [f32; 4]) {
+        let Some(du) = &self.f.debug_utils else { return };
+        if is_virtual(cb) {
+            self.push(cb, Op::BeginLabel(name.to_owned(), color));
+        } else if let Ok(c) = std::ffi::CString::new(name) {
+            unsafe { du.cmd_begin_debug_utils_label(cb, &vk::DebugUtilsLabelEXT::default().label_name(&c).color(color)) };
+        }
+    }
+    pub unsafe fn cmd_end_debug_utils_label(&self, cb: vk::CommandBuffer) {
+        let Some(du) = &self.f.debug_utils else { return };
+        direct_or_tape!(self, cb, du.cmd_end_debug_utils_label(cb), Op::EndLabel)
+    }
+    pub unsafe fn cmd_insert_debug_utils_label(&self, cb: vk::CommandBuffer, name: &str, color: [f32; 4]) {
+        let Some(du) = &self.f.debug_utils else { return };
+        if is_virtual(cb) {
+            self.push(cb, Op::InsertLabel(name.to_owned(), color));
+        } else if let Ok(c) = std::ffi::CString::new(name) {
+            unsafe { du.cmd_insert_debug_utils_label(cb, &vk::DebugUtilsLabelEXT::default().label_name(&c).color(color)) };
+        }
+    }
 }
 
 
@@ -828,5 +871,18 @@ mod tests {
         let v = s.open();
         let r = vk::CommandBuffer::from_raw(0x7f00_0000_1000);
         assert_eq!(real(&[v, r]), [r]);
+    }
+
+    #[test]
+    fn debug_label_ops_record_in_order() {
+        let s = Store::default();
+        let cb = s.open();
+        s.push(cb, Op::BeginLabel("RP 1920x1080".into(), [0.2, 0.8, 0.9, 1.0]));
+        s.push(cb, Op::InsertLabel("op: draw pipe:0x1".into(), [0.3, 0.7, 1.0, 1.0]));
+        s.push(cb, Op::EndLabel);
+        let ops = s.ops_of(cb);
+        assert!(matches!(ops[0], Op::BeginLabel(ref n, _) if n == "RP 1920x1080"));
+        assert!(matches!(ops[1], Op::InsertLabel(ref n, _) if n == "op: draw pipe:0x1"));
+        assert!(matches!(ops[2], Op::EndLabel));
     }
 }

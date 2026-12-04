@@ -20,10 +20,19 @@ param(
     [switch]$NoStoreWarm,
     [switch]$NoAutoPress,
     [switch]$NoMenu,
-    [switch]$ClearShaders
+    [switch]$ClearShaders,
+    [switch]$DebugUtils,
+    [ValidateSet("", "standard", "sync")]
+    [string]$Validate = "",
+    [switch]$RenderDoc,
+    [switch]$Nsight,
+    [switch]$Nsys
 )
 
 $ErrorActionPreference = "Stop"
+if ($Nsight -and $Nsys) {
+    throw "Cannot combine -Nsight and -Nsys in the same run."
+}
 $env:Path = [System.Environment]::GetEnvironmentVariable("Path", "Machine") + ";" + [System.Environment]::GetEnvironmentVariable("Path", "User")
 
 $Root = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
@@ -128,6 +137,30 @@ $env:VKB_LIVE_LOG  = Join-Path $RunDir "vk.log"
 $env:VKB_LIVE_SHOT = Join-Path $RunDir "shot"
 if (-not $env:VKB_STATS) { $env:VKB_STATS = "1" }
 
+if ($DebugUtils -or $Validate -or $RenderDoc -or $Nsight -or $Nsys) {
+    $env:VKB_DEBUG_UTILS = "1"
+}
+if ($RenderDoc) {
+    $env:ENABLE_VULKAN_RENDERDOC_CAPTURE = "1"
+}
+if ($Validate) {
+    $curLayers = @($env:VK_INSTANCE_LAYERS -split ';' | Where-Object { $_ -and $_.Trim() -ne "" })
+    if ("VK_LAYER_KHRONOS_validation" -notin $curLayers) { $curLayers += "VK_LAYER_KHRONOS_validation" }
+    $env:VK_INSTANCE_LAYERS = ($curLayers -join ';')
+    $env:VK_KHRONOS_VALIDATION_DEBUG_ACTION = "VK_DBG_LAYER_ACTION_LOG_MSG"
+    $env:VK_KHRONOS_VALIDATION_LOG_FILENAME = Join-Path $RunDir "vk-validation.log"
+    $env:VK_KHRONOS_VALIDATION_REPORT_FLAGS = "error,warn"
+    $env:VK_LAYER_DUPLICATE_MESSAGE_LIMIT = "10"
+    if ($Validate -eq "sync") {
+        $env:VK_KHRONOS_VALIDATION_VALIDATE_SYNC = "true"
+        $curEnables = @($env:VK_LAYER_ENABLES -split ';' | Where-Object { $_ -and $_.Trim() -ne "" })
+        if ("VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT" -notin $curEnables) {
+            $curEnables += "VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT"
+        }
+        $env:VK_LAYER_ENABLES = ($curEnables -join ';')
+    }
+}
+
 $KeysFile = Join-Path $RunDir "keys.txt"
 if (-not $NoAutoPress -and $env:AUTOPRESS -ne "0") {
     Set-Content -Path $KeysFile -Value "" -Encoding ASCII
@@ -169,6 +202,11 @@ if ($Unimplemented) { $MenuArgParts.Add("-Unimplemented $(Quote-MenuArg $Unimple
 if ($Strict) { $MenuArgParts.Add("-Strict") }
 if ($NoStoreWarm) { $MenuArgParts.Add("-NoStoreWarm") }
 if ($NoAutoPress) { $MenuArgParts.Add("-NoAutoPress") }
+if ($DebugUtils)  { $MenuArgParts.Add("-DebugUtils") }
+if ($Validate)    { $MenuArgParts.Add("-Validate $(Quote-MenuArg $Validate)") }
+if ($RenderDoc)   { $MenuArgParts.Add("-RenderDoc") }
+if ($Nsight)      { $MenuArgParts.Add("-Nsight") }
+if ($Nsys)        { $MenuArgParts.Add("-Nsys") }
 if ($CleanTitleArgs.Count -gt 0) {
     $quotedMenuTitleArgs = ($CleanTitleArgs | ForEach-Object { Quote-MenuArg $_ }) -join ", "
     $MenuArgParts.Add("-TitleArgs @($quotedMenuTitleArgs)")
@@ -178,11 +216,48 @@ $env:VICTORY_MENU_PLAY = $MyInvocation.MyCommand.Path
 $env:VICTORY_MENU_CWD  = $Root
 $env:VICTORY_MENU_ARGS = ($MenuArgParts -join " ")
 
+$StartExe  = $VictoryExe
+$StartArgs = $VictoryArgs
+$NsysExe   = $null
+$NsysOut   = $null
+if ($Nsys) {
+    $NsysExe = Get-Command nsys -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source
+    if (-not $NsysExe) {
+        $NsysExe = Get-ChildItem "C:\Program Files\NVIDIA Corporation\Nsight Systems*\target-windows-x64\nsys.exe" -ErrorAction SilentlyContinue |
+            Sort-Object FullName -Descending | Select-Object -First 1 -ExpandProperty FullName
+    }
+    if (-not $NsysExe) {
+        throw "Nsight Systems (nsys.exe) not found. Install NVIDIA Nsight Systems or add nsys.exe to PATH."
+    }
+    $NsysOut = Join-Path $RunDir "profile"
+    $StartExe = $NsysExe
+    $StartArgs = @("profile", "--trace=vulkan,osrt", "--sample=cpu", "--force-overwrite=true", "-o", "`"$NsysOut`"", "`"$VictoryExe`"") + $VictoryArgs
+    Write-Host "Nsight Systems active: capturing Vulkan + OSRT timeline to $NsysOut.nsys-rep"
+} elseif ($Nsight) {
+    $NgfxExe = Get-ChildItem "C:\Program Files\NVIDIA Corporation\Nsight Graphics*\host\windows-desktop-nomad-x64\ngfx.exe" -ErrorAction SilentlyContinue |
+        Sort-Object FullName -Descending | Select-Object -First 1 -ExpandProperty FullName
+    if (-not $NgfxExe) {
+        throw "Nsight Graphics (ngfx.exe) not found under C:\Program Files\NVIDIA Corporation\Nsight Graphics*."
+    }
+    $rawTargetArgs = ($VictoryArgs -join " ") -replace '"', '\"'
+    $StartExe = $NgfxExe
+    $StartArgs = @(
+        "--activity", "`"Graphics Capture`"",
+        "--platform", "`"Windows (x86_64)`"",
+        "--output-dir", "`"$RunDir`"",
+        "--hotkey-capture",
+        "--exe", "`"$VictoryExe`"",
+        "--dir", "`"$Root`"",
+        "--args", "`"$rawTargetArgs`""
+    )
+    Write-Host "Nsight Graphics active: press F11 in-game to capture a frame into $RunDir"
+}
+
 $LogPath = Join-Path $RunDir "log.txt"
 Write-Host "Run folder: $RunDir"
 
-$Proc = Start-Process -FilePath $VictoryExe `
-    -ArgumentList $VictoryArgs `
+$Proc = Start-Process -FilePath $StartExe `
+    -ArgumentList $StartArgs `
     -RedirectStandardOutput $LogPath `
     -RedirectStandardError (Join-Path $RunDir "stderr.txt") `
     -PassThru
@@ -222,6 +297,15 @@ if ($AutoJob) {
 $ExitCode = if ($Proc.HasExited) { $Proc.ExitCode } else { 124 }
 Add-Content -Path $LogPath -Value "`nEXIT $ExitCode"
 Write-Host "Exited with code $ExitCode (logs: $LogPath, $($env:VKB_LIVE_LOG))"
+
+if ($Nsys -and $NsysExe -and $NsysOut -and (Test-Path "$NsysOut.nsys-rep")) {
+    $NsysStatsPath = Join-Path $RunDir "nsys-stats.txt"
+    Write-Host "Nsight Systems report: $NsysOut.nsys-rep (generating stats -> $NsysStatsPath)"
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    & $NsysExe stats --report vulkan_api_sum,vulkan_gpu_marker_sum,osrt_sum "$NsysOut.nsys-rep" *> $NsysStatsPath
+    $ErrorActionPreference = $prevEap
+}
 
 $LoudScript = Join-Path $Root "greenfield\tools\loud\loud-summary.py"
 if (Test-Path $LoudScript) {

@@ -244,6 +244,9 @@ function Get-DefaultSettings {
         VkbNoPipelineCache = $false
         VkbLat             = $false
         UmemMemreport      = $false
+        VkbDebugUtils      = $false
+        VkValidate         = ""
+        CaptureTool        = ""
         RustLog            = ""
         ExtraEnv           = ""
     }
@@ -364,6 +367,21 @@ function Apply-LocalConfToSettings([System.Collections.IDictionary]$s, [string]$
     if ($envMap.ContainsKey("VKB_NO_PIPELINE_CACHE"))     { $s.VkbNoPipelineCache = ($envMap["VKB_NO_PIPELINE_CACHE"] -eq "1"); $known["VKB_NO_PIPELINE_CACHE"] = $true }
     if ($envMap.ContainsKey("VKB_LAT"))                   { $s.VkbLat = ($envMap["VKB_LAT"] -eq "1"); $known["VKB_LAT"] = $true }
     if ($envMap.ContainsKey("UMEM_MEMREPORT"))            { $s.UmemMemreport = ($envMap["UMEM_MEMREPORT"] -eq "1"); $known["UMEM_MEMREPORT"] = $true }
+    if ($envMap.ContainsKey("VKB_DEBUG_UTILS"))           { $s.VkbDebugUtils = ($envMap["VKB_DEBUG_UTILS"] -eq "1"); $known["VKB_DEBUG_UTILS"] = $true }
+    if ($envMap.ContainsKey("ENABLE_VULKAN_RENDERDOC_CAPTURE")) {
+        if ($envMap["ENABLE_VULKAN_RENDERDOC_CAPTURE"] -eq "1") { $s.CaptureTool = "renderdoc" }
+        $known["ENABLE_VULKAN_RENDERDOC_CAPTURE"] = $true
+    }
+    if ($envMap.ContainsKey("VK_INSTANCE_LAYERS")) {
+        if ($envMap["VK_INSTANCE_LAYERS"] -match 'VK_LAYER_KHRONOS_validation') {
+            $s.VkValidate = if ($envMap["VK_KHRONOS_VALIDATION_VALIDATE_SYNC"] -eq "true") { "sync" } else { "standard" }
+        }
+        $known["VK_INSTANCE_LAYERS"] = $true
+    }
+    if ($envMap.ContainsKey("VK_KHRONOS_VALIDATION_VALIDATE_SYNC")) {
+        if ($envMap["VK_KHRONOS_VALIDATION_VALIDATE_SYNC"] -eq "true") { $s.VkValidate = "sync" }
+        $known["VK_KHRONOS_VALIDATION_VALIDATE_SYNC"] = $true
+    }
     if ($envMap.ContainsKey("RUST_LOG"))                  { $s.RustLog = $envMap["RUST_LOG"]; $known["RUST_LOG"] = $true }
 
     $extras = New-Object System.Collections.Generic.List[string]
@@ -541,6 +559,9 @@ function Build-LaunchSpec([System.Collections.IDictionary]$s) {
         "VICTORY_ALLOW_MODDED", "VICTORY_SKIP_FILE_CHECK", "VICTORY_ARCHIVE_CHECK", "VICTORY_TITLE_WATCHDOG",
         "STORE_WARM", "AUTOPRESS", "VKB_STATS", "VKB_STRICT", "UMEM_STRICT",
         "VKB_SYNC_OPS", "VKB_SYNC", "VKB_NO_PIPELINE_CACHE", "VKB_LAT", "UMEM_MEMREPORT",
+        "VKB_DEBUG_UTILS", "ENABLE_VULKAN_RENDERDOC_CAPTURE", "VK_INSTANCE_LAYERS", "VK_LAYER_ENABLES",
+        "VK_LAYER_DUPLICATE_MESSAGE_LIMIT", "VK_KHRONOS_VALIDATION_DEBUG_ACTION", "VK_KHRONOS_VALIDATION_LOG_FILENAME",
+        "VK_KHRONOS_VALIDATION_REPORT_FLAGS", "VK_KHRONOS_VALIDATION_VALIDATE_SYNC",
         "RUST_LOG"
     )
     $envRemove = New-Object System.Collections.Generic.List[string]
@@ -623,6 +644,7 @@ function Build-LaunchSpec([System.Collections.IDictionary]$s) {
     if ([bool]$s.VkbNoPipelineCache) { $envSet["VKB_NO_PIPELINE_CACHE"] = "1" }
     if ([bool]$s.VkbLat)             { $envSet["VKB_LAT"] = "1" }
     if ([bool]$s.UmemMemreport)      { $envSet["UMEM_MEMREPORT"] = "1" }
+    if ([bool]$s.VkbDebugUtils)      { $envSet["VKB_DEBUG_UTILS"] = "1" }
     & $setIfNonEmpty "RUST_LOG" $s.RustLog
 
     if ($s.ExtraEnv) {
@@ -665,6 +687,17 @@ function Build-LaunchSpec([System.Collections.IDictionary]$s) {
     }
     if (-not [bool]$s.AutoPress) {
         $parts.Add("-NoAutoPress")
+    }
+    if ([bool]$s.VkbDebugUtils) {
+        $parts.Add("-DebugUtils")
+    }
+    if ($s.VkValidate -in @("standard", "sync")) {
+        $parts.Add("-Validate $(Quote-PsSingle $s.VkValidate)")
+    }
+    switch ($s.CaptureTool) {
+        "renderdoc" { $parts.Add("-RenderDoc") }
+        "nsight"    { $parts.Add("-Nsight") }
+        "nsys"      { $parts.Add("-Nsys") }
     }
     $titleArgs = Split-TitleArgs $s.TitleArgs
     if ($titleArgs.Count -gt 0) {
@@ -759,6 +792,8 @@ function Format-LocalConfScript([System.Collections.IDictionary]$s) {
     if ([bool]$s.VkbNoPipelineCache)      { & $addVar "VKB_NO_PIPELINE_CACHE" "1" }
     if ([bool]$s.VkbLat)                  { & $addVar "VKB_LAT" "1" }
     if ([bool]$s.UmemMemreport)           { & $addVar "UMEM_MEMREPORT" "1" }
+    if ([bool]$s.VkbDebugUtils)           { & $addVar "VKB_DEBUG_UTILS" "1" }
+    if ($s.CaptureTool -eq "renderdoc")   { & $addVar "ENABLE_VULKAN_RENDERDOC_CAPTURE" "1" }
     & $addVar "RUST_LOG"                  $s.RustLog
     if ($s.ExtraEnv) {
         foreach ($rawLine in ($s.ExtraEnv -split "`r?`n")) {
@@ -1259,12 +1294,18 @@ $WindowXaml = @"
                                     <CheckBox x:Name="ChkVkbNoPipeCache" Content="Disable Vulkan pipeline cache (VKB_NO_PIPELINE_CACHE=1)"/>
                                     <CheckBox x:Name="ChkVkbLat" Content="Latency trace (VKB_LAT=1)"/>
                                     <CheckBox x:Name="ChkUmemMemreport" Content="Memory report by owner (UMEM_MEMREPORT=1)"/>
+                                    <CheckBox x:Name="ChkVkbDebugUtils" Content="Vulkan debug labels &amp; object names (VKB_DEBUG_UTILS=1 / -DebugUtils)"/>
                                 </UniformGrid>
                                 <Grid Margin="0,6,0,0">
                                     <Grid.ColumnDefinitions>
                                         <ColumnDefinition Width="220"/>
                                         <ColumnDefinition Width="*"/>
                                     </Grid.ColumnDefinitions>
+                                    <Grid.RowDefinitions>
+                                        <RowDefinition Height="Auto"/>
+                                        <RowDefinition Height="Auto"/>
+                                        <RowDefinition Height="Auto"/>
+                                    </Grid.RowDefinitions>
                                     <Label Grid.Row="0" Grid.Column="0" Content="Rust Log Filter (RUST_LOG)"/>
                                     <ComboBox x:Name="CmbRustLog" Grid.Row="0" Grid.Column="1" Margin="4" IsEditable="True">
                                         <ComboBoxItem Content="(Default — info)" Tag=""/>
@@ -1272,6 +1313,19 @@ $WindowXaml = @"
                                         <ComboBoxItem Content="debug" Tag="debug"/>
                                         <ComboBoxItem Content="warn" Tag="warn"/>
                                         <ComboBoxItem Content="error" Tag="error"/>
+                                    </ComboBox>
+                                    <Label Grid.Row="1" Grid.Column="0" Content="Vulkan Validation (-Validate)"/>
+                                    <ComboBox x:Name="CmbVkValidate" Grid.Row="1" Grid.Column="1" Margin="4">
+                                        <ComboBoxItem Content="Off (default)" Tag=""/>
+                                        <ComboBoxItem Content="Standard (vk-validation.log + labels)" Tag="standard"/>
+                                        <ComboBoxItem Content="Synchronization (hazards + barriers)" Tag="sync"/>
+                                    </ComboBox>
+                                    <Label Grid.Row="2" Grid.Column="0" Content="External Capture / Profiler"/>
+                                    <ComboBox x:Name="CmbCaptureTool" Grid.Row="2" Grid.Column="1" Margin="4">
+                                        <ComboBoxItem Content="None (default)" Tag=""/>
+                                        <ComboBoxItem Content="RenderDoc (F9 mark captures frame)" Tag="renderdoc"/>
+                                        <ComboBoxItem Content="Nsight Graphics (F11 Graphics Capture)" Tag="nsight"/>
+                                        <ComboBoxItem Content="Nsight Systems (profile.nsys-rep + stats)" Tag="nsys"/>
                                     </ComboBox>
                                 </Grid>
                             </StackPanel>
@@ -1334,7 +1388,7 @@ function New-LauncherUi {
         "TxtAdapter", "TxtVramBudgetMb", "TxtKeepRamGb", "TxtShaderCacheDays", "TxtLeaveOut", "ChkLazyUnbind", "ChkKeepOldShaders",
         "ChkWarmStore", "ChkAutoPress", "ChkStrictHle", "ChkAllowModded", "ChkSkipFileCheck", "ChkSkipArchiveCheck", "ChkKeepTitleWatchdog", "TxtRunSecs", "CmbUnimplemented", "TxtTitleArgs",
         "ChkVkbStats", "ChkVkbStrict", "ChkUmemStrict", "ChkVkbSyncOps", "ChkVkbSync",
-        "ChkVkbNoPipeCache", "ChkVkbLat", "ChkUmemMemreport", "CmbRustLog", "TxtExtraEnv",
+        "ChkVkbNoPipeCache", "ChkVkbLat", "ChkUmemMemreport", "ChkVkbDebugUtils", "CmbRustLog", "CmbVkValidate", "CmbCaptureTool", "TxtExtraEnv",
         "BtnClearLog", "TxtOutput",
         "BtnLaunch", "BtnStop", "BtnWarm", "BtnBuild", "BtnOpenRun",
         "BtnSave", "BtnLoadLocal", "BtnExportLocal", "BtnReset"
@@ -1446,7 +1500,10 @@ function Set-UiFromSettings($ctrl, [System.Collections.IDictionary]$s) {
     $ctrl.ChkVkbNoPipeCache.IsChecked    = [bool]$s.VkbNoPipelineCache
     $ctrl.ChkVkbLat.IsChecked            = [bool]$s.VkbLat
     $ctrl.ChkUmemMemreport.IsChecked     = [bool]$s.UmemMemreport
+    $ctrl.ChkVkbDebugUtils.IsChecked     = [bool]$s.VkbDebugUtils
     Set-ComboValue $ctrl.CmbRustLog $s.RustLog
+    Set-ComboValue $ctrl.CmbVkValidate $s.VkValidate
+    Set-ComboValue $ctrl.CmbCaptureTool $s.CaptureTool
     $ctrl.TxtExtraEnv.Text               = [string]$s.ExtraEnv
 }
 
@@ -1514,6 +1571,9 @@ function Get-SettingsFromUi($ctrl) {
         VkbNoPipelineCache = [bool]$ctrl.ChkVkbNoPipeCache.IsChecked
         VkbLat             = [bool]$ctrl.ChkVkbLat.IsChecked
         UmemMemreport      = [bool]$ctrl.ChkUmemMemreport.IsChecked
+        VkbDebugUtils      = [bool]$ctrl.ChkVkbDebugUtils.IsChecked
+        VkValidate         = (Get-ComboValue $ctrl.CmbVkValidate)
+        CaptureTool        = (Get-ComboValue $ctrl.CmbCaptureTool)
         RustLog            = (Get-ComboValue $ctrl.CmbRustLog)
         ExtraEnv           = $ctrl.TxtExtraEnv.Text
     }
@@ -1625,6 +1685,29 @@ function Invoke-SelfTest {
     }
     if ($spec4.EnvSet["VICTORY_NATIVE_MOUSE"] -ne "0" -or $spec4.EnvSet["VICTORY_MENU_MOUSE"] -ne "0" -or $spec4.EnvSet["VICTORY_FULLSCREEN_BARS"] -ne "0") {
         throw "Case 4 Phase 2 opt-out toggle mismatch"
+    }
+
+    # Case 5: Vulkan debug_utils, validation, and external capture/profiler switches round-trip
+    $s5 = Get-DefaultSettings
+    $s5.GameDir       = "K:\Games\THEGAME\Game"
+    $s5.TitleExe      = "game_scarlett_master.exe"
+    $s5.VkbDebugUtils = $true
+    $s5.VkValidate    = "sync"
+    $s5.CaptureTool   = "nsys"
+    Set-UiFromSettings $ctrl $s5
+    $rt5 = Get-SettingsFromUi $ctrl
+    $spec5 = Build-LaunchSpec $rt5
+    if ($spec5.Errors.Count -ne 0) { throw "Case 5 unexpected errors: $($spec5.Errors -join '; ')" }
+    if ($spec5.EnvSet["VKB_DEBUG_UTILS"] -ne "1") { throw "Case 5 missing VKB_DEBUG_UTILS=1" }
+    if ($spec5.CommandPreview -notmatch '-DebugUtils' -or $spec5.CommandPreview -notmatch "-Validate 'sync'" -or $spec5.CommandPreview -notmatch '-Nsys') {
+        throw "Case 5 command preview mismatch: $($spec5.CommandPreview)"
+    }
+    foreach ($toolFlag in @(@("renderdoc", "-RenderDoc"), @("nsight", "-Nsight"))) {
+        $s5.CaptureTool = $toolFlag[0]
+        $spTool = Build-LaunchSpec $s5
+        if ($spTool.CommandPreview -notmatch [regex]::Escape($toolFlag[1])) {
+            throw "Case 5 $($toolFlag[0]) missing $($toolFlag[1]): $($spTool.CommandPreview)"
+        }
     }
     Set-UiFromSettings $ctrl $init
 

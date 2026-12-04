@@ -194,10 +194,19 @@ pub fn xor_detile() -> bool {
     *ON.get_or_init(|| std::env::var("VKB_XOR_DETILE").map_or(true, |v| v != "0"))
 }
 
-/// Not proven: vkback assumes a Series X. The PE side picks the console (victory-gpu
-/// `console::current`), and the Series S tables differ; plumb it through when vkback runs a
-/// Series S.
-const SERIES_S: bool = false;
+/// Active console model (`true` = Series S, `false` = Series X), set via [`set_series_s`]
+/// from the PE side (`console::current` -> `OP_LIVE_UI_SYNC`). Defaults to Series X.
+static SERIES_S: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Sets whether `SW_64KB_R_X` XOR swizzle layouts use Series S tables.
+pub fn set_series_s(series_s: bool) {
+    SERIES_S.store(series_s, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Returns whether `SW_64KB_R_X` XOR swizzle layouts currently use Series S tables.
+pub fn series_s() -> bool {
+    SERIES_S.load(std::sync::atomic::Ordering::Relaxed)
+}
 
 /// Micro tile (256 bytes) patterns by log2 of the element size: for each
 /// address bit, the element coordinate bit it takes (`x0`, `y1`, `z0`...),
@@ -521,7 +530,7 @@ impl Layout {
         // layout's, or the two disagree on the block shape (rule 3: refuse, not guess).
         let size = slice_size * u64::from(slices);
         let xor = (d.swizzle == Swizzle::SW_64KB_R_X && d.dimension == Dimension::Tex2d && d.depth == 1 && d.mips == 1 && d.samples == 1 && d.block == 1 && xor_detile())
-            .then(|| victory_formats::xor::RenderXor::new(SERIES_S, d.element_bytes, d.width, d.height))
+            .then(|| victory_formats::xor::RenderXor::new(series_s(), d.element_bytes, d.width, d.height))
             .flatten()
             .filter(|x| x.size() == size && [x.block[0], x.block[1]] == [block[0], block[1]] && mips.first().is_some_and(|m| m.pitch == x.pitch && m.offset == 0));
         Layout {
@@ -988,6 +997,34 @@ impl Texture {
             size,
             alignment,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn series_s_toggle_switches_xor_layout() {
+        let prev = series_s();
+        let desc = Desc {
+            dimension: Dimension::Tex2d,
+            width: 256,
+            height: 256,
+            depth: 1,
+            mips: 1,
+            element_bytes: 4,
+            block: 1,
+            samples: 1,
+            swizzle: Swizzle::SW_64KB_R_X,
+        };
+        set_series_s(false);
+        let sx = Layout::new(&desc).unwrap();
+        set_series_s(true);
+        let ss = Layout::new(&desc).unwrap();
+        set_series_s(prev);
+        // x = 8 toggles bit 3 (`0x2000` on Series X, `0x800` on Series S).
+        assert_ne!(sx.offset(0, 8, 0, 0).unwrap(), ss.offset(0, 8, 0, 0).unwrap());
     }
 }
 

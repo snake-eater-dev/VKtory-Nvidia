@@ -278,7 +278,7 @@ fn system_timestamp() -> u64 {
 static FRAMES: AtomicU64 = AtomicU64::new(0);
 
 
-/// A present: recorded; vkback shows the first plane's first resource in the title's window.
+/// A present: recorded; vkback picks the active plane/backbuffer for the title's window.
 extern "system" fn present(
     this: This,
     planes: u32,
@@ -286,7 +286,18 @@ extern "system" fn present(
     _parameters: *const u8,
 ) -> HRESULT {
     #[cfg(all(windows, feature = "diagnostics"))]
-    crate::record::call!(crate::record::Entry::Present, this, planes, crate::record::Bytes::of(plane_parameters, planes as usize), crate::record::Bytes::of(if planes > 0 && !plane_parameters.is_null() { unsafe { (*plane_parameters).resources } } else { std::ptr::null() }, if planes > 0 && !plane_parameters.is_null() { unsafe { (*plane_parameters).count as usize } } else { 0 }));
+    {
+        let mut res_all: Vec<This> = Vec::new();
+        if planes > 0 && !plane_parameters.is_null() {
+            for p in unsafe { std::slice::from_raw_parts(plane_parameters, (planes as usize).min(8)) } {
+                if !p.resources.is_null() && p.count > 0 {
+                    res_all.extend_from_slice(unsafe { std::slice::from_raw_parts(p.resources, (p.count as usize).min(16)) });
+                }
+            }
+        }
+        let ptr = if res_all.is_empty() { std::ptr::null() } else { res_all.as_ptr() };
+        crate::record::call!(crate::record::Entry::Present, this, planes, crate::record::Bytes::of(plane_parameters, planes as usize), crate::record::Bytes::of(ptr, res_all.len()));
+    }
     let called = crate::timeline::span("the title's Present");
     #[cfg(all(windows, feature = "diagnostics"))]
     crate::timeline::title_thread();

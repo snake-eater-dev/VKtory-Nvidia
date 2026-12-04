@@ -18,6 +18,7 @@ macro_rules! envc {
 pub mod collect;
 pub mod tape;
 mod cbpool;
+mod dbgutils;
 mod desccheck;
 pub mod dev;
 pub mod tmem;
@@ -476,6 +477,8 @@ pub struct VulkanBackend {
     heap_samplers: Vec<vk::Sampler>,
     /// Render targets cleared or drawn to, in order of first touch.
     pub touched: Vec<u64>,
+    /// Render targets written by a draw, copy, or resolve (excludes clears).
+    pub drawn_targets: Vec<u64>,
     pub issues: notes::Issues,
     pub dispatches: u64,
     pub indirects: u64,
@@ -626,6 +629,8 @@ pub struct VulkanBackend {
     epoch_clamps: Vec<[u8; 32]>,
     /// Direct mode: the open command buffer with this epoch's clamps (sync.rs `clamp_prologue`).
     clamp_pro: Option<vk::CommandBuffer>,
+    /// Direct mode: open epoch prologue for read-only unaligned view copies (`exact.rs`).
+    exact_pro: Option<exact::ExactPro>,
     /// Direct mode: a draw or dispatch was recorded after the open clamp prologue took its place
     /// (gpu-hints #5 count in `execute_indirect`).
     wrote_after_pro: bool,
@@ -724,7 +729,7 @@ impl VulkanBackend {
             let (set_layouts, pipe_layout) = (layout.sets, layout.pipe);
             let samplers: Vec<vk::Sampler> = vec![];
             let mesh = ash::ext::mesh_shader::Device::new(&d.instance, &d.dev);
-            let vk = tape::Tape::new(tape::Fns { dev: d.dev.clone(), m5: d.m5.clone(), mesh, dbx: dbx.clone() }, d.pool, d.family);
+            let vk = tape::Tape::new(tape::Fns { dev: d.dev.clone(), m5: d.m5.clone(), mesh, dbx: dbx.clone(), debug_utils: d.debug_utils.clone() }, d.pool, d.family);
             let mut be = VulkanBackend {
                 status: vec![],
                 list_start: (0, 0, 0, BTreeMap::new()),
@@ -850,6 +855,7 @@ impl VulkanBackend {
                 rect_next: 0,
                 heap_samplers: vec![],
                 touched: vec![],
+                drawn_targets: vec![],
                 issues: Default::default(),
                 dispatches: 0,
                 threads_x: 0,
@@ -941,6 +947,7 @@ impl VulkanBackend {
                 epoch_copies: vec![],
                 epoch_clamps: vec![],
                 clamp_pro: None,
+                exact_pro: None,
                 wrote_after_pro: false,
                 narrow: crate::envc!("VKB_NARROW").map_or(true, |v| v != "0"),
                 since: (vk::PipelineStageFlags2::NONE, vk::AccessFlags2::NONE),
@@ -1255,6 +1262,7 @@ impl VulkanBackend {
 
     /// Op-class timeline mark: the GPU time until the next mark in the same command buffer counts for `label`.
     fn mark(&mut self, cb: vk::CommandBuffer, label: &'static str) {
+        self.debug_mark(cb, label);
         let n = self.marks.len() as u32;
         if n < MK_CAP && self.marks_on {
             let t = self.prof_tags.tag(label);
@@ -1372,7 +1380,7 @@ impl VulkanBackend {
         self.mark(cb, "sync: barriers + descriptor copies");
         let cb = if self.precise { self.pre_op_precise(cb, class) } else { self.pre_op_inner(cb); cb };
         // Copies of unaligned views the op reads, after the descriptor writes and barriers above.
-        self.exact_copy_due(cb);
+        let cb = self.exact_copy_due(cb);
         self.mark(cb, class);
         self.pf_count("rec: pre_op (descriptor staging; count only)");
         cb
@@ -1385,6 +1393,7 @@ impl VulkanBackend {
     fn end_pass(&mut self, cb: vk::CommandBuffer) {
         if self.pass_open.take().is_some() {
             unsafe { self.vk.cmd_end_rendering(cb) };
+            self.end_debug_pass(cb);
         }
     }
 
@@ -1906,8 +1915,9 @@ impl VulkanBackend {
     /// After a lost device: frees what recording holds (ended and in-flight command buffers,
     /// setup work and its buffers); nothing runs on this device any more.
     pub fn release_after_loss(&mut self) {
-        // An open clamp prologue is in `ended` already.
+        // An open clamp or exact prologue is in `ended` already.
         self.clamp_pro = None;
+        self.exact_pro = None;
         let (dev, pool) = (&self.d.dev, self.d.pool);
         self.vk.ledger.free_lost(dev, pool, &std::mem::take(&mut self.ended));
         if let Some(cb) = self.cb.take() {
@@ -1940,6 +1950,7 @@ impl VulkanBackend {
     pub fn trim(&mut self) {
         self.status.clear();
         self.touched.clear();
+        self.drawn_targets.clear();
     }
 
     /// Live: whether `id` is a texture filled from title memory that only slots keep alive (not a
@@ -2412,6 +2423,7 @@ impl VulkanBackend {
                 for t in &mut trs {
                     t.spirv = Vec::new();
                 }
+                self.name_pipeline(id, pipeline);
                 self.built.insert(id, Pipe { pipeline, vb_slots, vb_floats, rect_gs, trs: std::sync::Arc::new(trs), layout, set2_layout, samplers });
                 Ok(())
             }
@@ -2736,7 +2748,10 @@ impl VulkanBackend {
             vk::Extent2D { width: lim.max_framebuffer_width, height: lim.max_framebuffer_height }
         };
         if !merged {
-            for t in &self.rec.targets { if !self.touched.contains(&t.resource) { self.touched.push(t.resource); } }
+            for t in &self.rec.targets {
+                if !self.touched.contains(&t.resource) { self.touched.push(t.resource); }
+                if !self.drawn_targets.contains(&t.resource) { self.drawn_targets.push(t.resource); }
+            }
             if let Some(d) = self.rec.depth_target && !self.touched.contains(&d.resource) { self.touched.push(d.resource); }
             let nt = self.rec.targets.len();
             if nt > colors.len() { self.fail("more than 8 color targets (the rest left out)", || format!("{nt}")); }
@@ -2839,6 +2854,7 @@ impl VulkanBackend {
                     if has_stencil { ri = ri.stencil_attachment(d); }
                 }
                 if self.qstats { self.vk.cmd_reset_query_pool(cb, self.qpool, 0, 1); }
+                self.begin_debug_pass(cb, ext, ncolors);
                 self.vk.cmd_begin_rendering(cb, &ri);
                 self.prof_render_pass(ext);
                 if keep { self.pass_open = Some((self.rec.targets.clone(), self.rec.depth_target, ext)); }
@@ -2906,6 +2922,7 @@ impl VulkanBackend {
                             self.end_pass(cb);
                         } else {
                             self.vk.cmd_end_rendering(cb);
+                            self.end_debug_pass(cb);
                         }
                         return;
                     }
@@ -2943,6 +2960,7 @@ impl VulkanBackend {
             }
             if !keep {
                 self.vk.cmd_end_rendering(cb);
+                self.end_debug_pass(cb);
             }
         }
         self.dirty = true;
@@ -4046,6 +4064,7 @@ impl Backend for VulkanBackend {
             }
         }
         self.close_clamps();
+        self.close_exact_pro();
         if let Some(cb) = self.cb.take() {
             if self.precise && !(self.direct && self.epoch_copies.is_empty() && self.epoch_clamps.is_empty()) {
                 self.close_epoch(cb);

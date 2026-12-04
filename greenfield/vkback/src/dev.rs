@@ -71,6 +71,8 @@ pub struct Dev {
     pub limits: vk::PhysicalDeviceLimits,
     /// VK_KHR_maintenance5 when the device has it enabled: index buffers are bound with their size.
     pub m5: Option<ash::khr::maintenance5::Device>,
+    /// VK_EXT_debug_utils device wrapper when enabled (`VKB_DEBUG_UTILS=1` or bindlog).
+    pub debug_utils: Option<ash::ext::debug_utils::Device>,
     /// VK_EXT_image_view_min_lod's `minLod` is enabled: views carry ResourceMinLODClamp (`view_for`).
     pub min_lod: bool,
     /// The `depthBounds` feature (enabled with every other feature the device offers).
@@ -131,7 +133,15 @@ impl Dev {
         unsafe {
             let entry = Entry::load().map_err(|e| e.to_string())?;
             let app = vk::ApplicationInfo::default().api_version(vk::make_api_version(0, 1, 3, 0));
-            let instance = entry.create_instance(&vk::InstanceCreateInfo::default().application_info(&app), None).map_err(e)?;
+            let want_du = crate::envc!("VKB_DEBUG_UTILS").is_ok_and(|v| v != "0" && !v.is_empty());
+            let has_du = want_du
+                && entry
+                    .enumerate_instance_extension_properties(None)
+                    .unwrap_or_default()
+                    .iter()
+                    .any(|p| p.extension_name_as_c_str() == Ok(ash::ext::debug_utils::NAME));
+            let iexts: Vec<*const i8> = if has_du { vec![ash::ext::debug_utils::NAME.as_ptr()] } else { vec![] };
+            let instance = entry.create_instance(&vk::InstanceCreateInfo::default().application_info(&app).enabled_extension_names(&iexts), None).map_err(e)?;
             let phys_list = instance.enumerate_physical_devices().map_err(e)?;
             let (phys, _picked_name) = umem::adapter::pick_physical_device(&instance, &phys_list, None, true)?;
             let props = instance.get_physical_device_properties(phys);
@@ -218,6 +228,7 @@ impl Dev {
             let bar_heap_size = bar_heap_bytes(&mem);
             let limits = props.limits;
             let m5 = has_m5.then(|| ash::khr::maintenance5::Device::new(&instance, &dev));
+            let debug_utils = has_du.then(|| ash::ext::debug_utils::Device::new(&instance, &dev));
             let depth_bounds = instance.get_physical_device_features(phys).depth_bounds == vk::TRUE;
             let d16s8_ok = instance
                 .get_physical_device_format_properties(phys, vk::Format::D16_UNORM_S8_UINT)
@@ -231,7 +242,7 @@ impl Dev {
             crate::fmt::set_e5b9g9r9_rw_supported(e5b9g9r9_ok);
             crate::pipejob::set_subgroup_range(subgroup_range.0, subgroup_range.1);
             let sampler_pool = SamplerPool::new(dev.clone());
-            Ok(Dev { entry, instance, phys, dev, queue, family, mem, pool, name, vendor_id, subgroup_range, bar_heap_size, limits, m5, min_lod: false, depth_bounds, mesh_queries: mesh.mesh_shader_queries == vk::TRUE, conservative: false, custom_border: false, sampler_pool, keep: None })
+            Ok(Dev { entry, instance, phys, dev, queue, family, mem, pool, name, vendor_id, subgroup_range, bar_heap_size, limits, m5, debug_utils, min_lod: false, depth_bounds, mesh_queries: mesh.mesh_shader_queries == vk::TRUE, conservative: false, custom_border: false, sampler_pool, keep: None })
         }
     }
 
@@ -256,6 +267,7 @@ impl Dev {
             let bar_heap_size = bar_heap_bytes(&mem);
             let limits = props.limits;
             let m5 = m.has_maintenance5().then(|| ash::khr::maintenance5::Device::new(&instance, &dev));
+            let debug_utils = m.has_debug_utils().then(|| ash::ext::debug_utils::Device::new(&instance, &dev));
             let min_lod = m.has_min_lod();
             let conservative = m.has_conservative();
             let custom_border = m.has_custom_border_color();
@@ -273,8 +285,16 @@ impl Dev {
             crate::pipejob::set_subgroup_range(subgroup_range.0, subgroup_range.1);
             let depth_bounds = instance.get_physical_device_features(phys).depth_bounds == vk::TRUE;
             let sampler_pool = SamplerPool::new(dev.clone());
-            Ok(Dev { entry, instance, phys, dev, queue, family, mem, pool, name, vendor_id, subgroup_range, bar_heap_size, limits, m5, min_lod, depth_bounds, mesh_queries: m.has_mesh_queries(), conservative, custom_border, sampler_pool, keep: Some(m) })
+            Ok(Dev { entry, instance, phys, dev, queue, family, mem, pool, name, vendor_id, subgroup_range, bar_heap_size, limits, m5, debug_utils, min_lod, depth_bounds, mesh_queries: m.has_mesh_queries(), conservative, custom_border, sampler_pool, keep: Some(m) })
         }
+    }
+
+    /// Names a Vulkan object via `VK_EXT_debug_utils` when enabled (no-op otherwise).
+    pub fn set_object_name<T: vk::Handle>(&self, handle: T, name: &str) {
+        let Some(du) = &self.debug_utils else { return };
+        let Ok(cname) = std::ffi::CString::new(name) else { return };
+        let info = vk::DebugUtilsObjectNameInfoEXT::default().object_handle(handle).object_name(&cname);
+        unsafe { let _ = du.set_debug_utils_object_name(&info); }
     }
 
     pub fn find_mem(&self, bits: u32, want: vk::MemoryPropertyFlags) -> Option<u32> {

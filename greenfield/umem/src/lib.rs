@@ -399,6 +399,7 @@ pub struct Memory {
     _emh: ash::ext::external_memory_host::Device,
     device_fault: Option<ash::ext::device_fault::Device>,
     queue_family: u32,
+    has_debug_utils: bool,
     has_budget: bool,
     capture_replay: bool,
     use_capture_replay: bool,
@@ -492,8 +493,10 @@ impl Memory {
             }
             // The bind log names every VA range the device maps (bindlog.rs, VK_EXT_device_address_binding_report).
             let surface = !iexts.is_empty();
-            let va_report = bindlog::on() && ihas(ash::ext::debug_utils::NAME);
-            if va_report { iexts.push(ash::ext::debug_utils::NAME.as_ptr()); }
+            let debug_utils_wanted = bindlog::on() || std::env::var("VKB_DEBUG_UTILS").is_ok_and(|v| v != "0" && !v.is_empty());
+            let has_debug_utils = debug_utils_wanted && ihas(ash::ext::debug_utils::NAME);
+            let va_report = bindlog::on() && has_debug_utils;
+            if has_debug_utils { iexts.push(ash::ext::debug_utils::NAME.as_ptr()); }
             let instance = entry.create_instance(&vk::InstanceCreateInfo::default().application_info(&app).enabled_extension_names(&iexts), None)?;
             if va_report { bindlog::attach(&entry, &instance); }
             let pdevs = instance.enumerate_physical_devices()?;
@@ -741,7 +744,7 @@ impl Memory {
                 #[cfg(unix)] fdx,
                 #[cfg(windows)] _emh: emh,
                 device_fault,
-                queue_family: qf, has_budget, capture_replay, use_capture_replay, vendor_id, subgroup_range,
+                queue_family: qf, has_debug_utils, has_budget, capture_replay, use_capture_replay, vendor_id, subgroup_range,
                 sparse_align, vram_device_heap, sparse_queue, order, device_bias: 0.into(),
                 types, heaps, max_bo, lookup: Lookup::new(), state: Mutex::new(State::new()), idle: Condvar::new(),
                 held: Default::default(), used: Default::default(),
@@ -759,6 +762,7 @@ impl Memory {
         self.device_bias.load(std::sync::atomic::Ordering::Relaxed)
     }
     pub fn has_capture_replay(&self) -> bool { self.capture_replay }
+    pub fn has_debug_utils(&self) -> bool { self.has_debug_utils }
     /// VK_EXT_conservative_rasterization enabled (full_features and offered: no feature struct).
     pub fn has_conservative(&self) -> bool {
         self.cfg.full_features && unsafe { self.instance.enumerate_device_extension_properties(self.pdev) }

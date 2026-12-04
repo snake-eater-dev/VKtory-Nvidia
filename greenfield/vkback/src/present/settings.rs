@@ -318,6 +318,7 @@ pub struct UiSyncOut {
 pub fn ui_sync(input: UiSyncIn) -> UiSyncOut {
     init_from_env();
     CONSOLE_IS_SERIES_S.store(input.is_series_s, Relaxed);
+    frame::tiling::set_series_s(input.is_series_s);
     if input.render_res_hint.0 > 0 && input.render_res_hint.1 > 0 {
         RENDER_RES_HINT.store((u64::from(input.render_res_hint.0) << 16) | u64::from(input.render_res_hint.1), Relaxed);
     }

@@ -1,6 +1,6 @@
 # Creator message (04-12-2026)
 
-Back on track. Trying to fix Series S black screen issue
+Back on track. Fixes Series S black screen. Need to improve and test
 
 
 Previous Series X test from 02-12-2026. Data captured from the cell segment:
@@ -56,7 +56,7 @@ This is a port of an Xbox Series title's platform layer, not an interpreter or D
 | **Console HLE** | `crates/victory-hle` | High-level implementations of Xbox Series OS APIs (virtual memory, files, DirectStorage, async audio DSP convolution, keyboard/mouse & HID controllers, saves, timers) |
 | **GPU Bridge** | `crates/victory-gpu` | Command-list capture/tape bridge, frame pacing, startup settings (`victory-settings.txt`), and render resolution overrides |
 | **Unified Memory (`umem`)** | `greenfield/umem` | Win32 section + placeholder virtual memory (`VK_EXT_external_memory_host`), lazy `SEC_RESERVE` paging, batched tiered eviction, and `DEVICE_LOCAL` VRAM pool placement |
-| **Vulkan Backend (`vkback`)** | `greenfield/vkback`, `greenfield/wine/vkback-unix` | Direct Vulkan 1.3+ renderer compiled to `vkback_unix.dll`, including non-ReBAR BAR fallback, sampler pooling, in-game F1/F2/F3 overlays, and empty-arena reclamation |
+| **Vulkan Backend (`vkback`)** | `greenfield/vkback`, `greenfield/wine/vkback-unix` | Direct Vulkan 1.3+ renderer compiled to `vkback_unix.dll`, including automatic 2-plane display compositing (4K UI/HUD over 1080p 3D world), non-ReBAR BAR fallback, sampler pooling, in-game `F1`/`F2`/`F3` overlays, `F6`/`F7` diagnostics, `VK_EXT_debug_utils` labels, and empty-arena reclamation |
 | **Shader Pipeline** | `crates/victory-shader`, `greenfield/vkback/translate`, `dxil-probe.exe` | Translates console RDNA ISA to DXIL (default Wave32 host profile on Windows NVIDIA), then compiles to Vulkan SPIR-V via `dxil-spirv` |
 | **Launcher & Scripts** | `tools/launcher.ps1`, `tools/launch.cmd`, `tools/play.ps1`, `tools/build.ps1` | Native Windows WPF GUI launcher, build scripts, and shader store pre-warming workflow |
 
@@ -89,6 +89,7 @@ This is a port of an Xbox Series title's platform layer, not an interpreter or D
 | **Git** *(on `PATH`)* | Clones `HansKristian-Work/dxil-spirv` (`b540c8a2484eecc7c2155994c806bbd8a8706f41`) and submodules |
 | **PowerShell 5.1+** *(built into Windows)* | Runs all build scripts (`tools/*.ps1`) and the WPF GUI launcher |
 | **Python 3** *(optional)* | For run summaries (`greenfield/tools/loud/loud-summary.py`) and frame-time analysis (`greenfield/tools/frec/frames.py`) |
+| **RenderDoc / NVIDIA Nsight Graphics / Nsight Systems** *(optional)* | Used with `play.ps1` / launcher `-RenderDoc`, `-Nsight`, and `-Nsys` (`nsys`) capture & profiling switches |
 
 ### User-Supplied Runtime Files
 
@@ -178,9 +179,13 @@ The launcher provides 4 configuration tabs (*Paths & Setup*, *Display, Input & C
 
 # Clear cached translated shaders and Vulkan pipeline cache before launch
 .\tools\play.ps1 -ClearShaders
+
+# Capture with Vulkan debug labels + validation / Nsight Systems / RenderDoc
+.\tools\play.ps1 -Console series-s -DebugUtils -Validate sync -RunSecs 90
+.\tools\play.ps1 -Console series-s -DebugUtils -Nsys -RunSecs 60
 ```
 
-Common `play.ps1` switches: `-Console series-x|series-s`, `-RunSecs <N>`, `-Strict`, `-NoStoreWarm`, `-NoAutoPress`, `-NoMenu`, `-NoLocalConfig`, `-ClearShaders`, `-Unimplemented trap|zero`.
+Common `play.ps1` switches: `-Console series-x|series-s`, `-RunSecs <N>`, `-Strict`, `-NoStoreWarm`, `-NoAutoPress`, `-NoMenu`, `-NoLocalConfig`, `-ClearShaders`, `-Unimplemented trap|zero`, `-DebugUtils`, `-Validate standard|sync`, `-RenderDoc`, `-Nsight`, `-Nsys`.
 
 ### Recommended 8 GB VRAM Setup (e.g., RTX 3070)
 
@@ -197,8 +202,8 @@ Running `-Console series-s` exercises several Series S–only code paths in the 
    - **Launcher:** On **Display, Input & Console**, set **Console Profile (`VKTORY_CONSOLE`)** to `Series S — 8 GB / lower res` and **Resolution / Render Patch** to `Console Native (no patch)`.
    - **CLI:** Pass `-Console series-s` and make sure neither `vktory.local.ps1` nor your shell sets `VICTORY_RENDER_1080P=1` or `VICTORY_NATIVE_1440P=1` (or pass `-NoLocalConfig`).
 
-2. **Display mode defaults to `1920x1080` on Series S (do not force `3840x2160`)**
-   - **Quirk:** `VICTORY_DISPLAY_MODE` automatically defaults to `1920x1080` when `series-s` is active (keeping `3840x2160` on `series-x`). Explicitly leaving `3840x2160` set wastes scarce 8 GB VRAM/GTT headroom. *(Note: the title may still allocate a `3840x2160` presentation surface while reporting `1920x1080` display mode.)*
+2. **Display mode defaults to `1920x1080` and uses 2-plane compositing on Series S (do not force `3840x2160`)**
+   - **Quirk:** `VICTORY_DISPLAY_MODE` automatically defaults to `1920x1080` when `series-s` is active (keeping `3840x2160` on `series-x`). Explicitly setting `3840x2160` wastes scarce 8 GB VRAM/GTT headroom. On Series S, the title renders into **two display planes**: Plane 0 (`1920x1080`) for the 3D scene and Plane 1 (`3840x2160`) for 4K intro/loading videos and premultiplied-alpha HUD/UI overlays. `vkback` automatically tracks real draws (`was_drawn`) vs. clears (`[0, 0, 0, 0]`) so intro videos show the 4K plane while 3D gameplay composites the 4K HUD over the 1080p scene in linear light.
    - **Launcher:** On **Display, Input & Console**, leave **Display Mode (`VICTORY_DISPLAY_MODE`)** blank (auto) or set it to `1920x1080`.
    - **CLI:** Leave `$env:VICTORY_DISPLAY_MODE` unset or set `$env:VICTORY_DISPLAY_MODE = "1920x1080"`.
 
@@ -222,10 +227,18 @@ Running `-Console series-s` exercises several Series S–only code paths in the 
    - **Launcher:** On **Paths & Setup** → **BCPack Tables (`VICTORY_BCPACK_TABLES`)**, point to your **79,002-byte binary** `bcpack-tables.bin`.
    - **CLI:** Set `$env:VICTORY_BCPACK_TABLES = "F:\path\to\bcpack-tables.bin"` in `vktory.local.ps1` or your shell.
 
-5. **First-run FSR 4 shader stalls & NVIDIA black screen on world entry**
-   - **Quirk:** Series S loads `amd_fidelityfx_upscaler_xbox.dll` (FSR 4, 29 compute passes), which Series X does not. The first run compiles those extra shaders at world entry (cached in SQLite for subsequent runs). On NVIDIA GPUs, Series S also relies on a `VK_FORMAT_B10G11R11_UFLOAT_PACK32` stand-in for `DXGI_FORMAT_R9G9B9E5_SHAREDEXP` (DXGI `67`) RT/UAV targets and `ClearUnorderedAccessViewUint`/`Float` (`0x1a8`/`0x1b0`) support—older builds without both render a black 3D scene after the intro videos.
+5. **First-run FSR 4 shader stalls & Series S NVIDIA fixes (tiling, coherency, formats, compositing)**
+   - **Quirk:** Series S loads `amd_fidelityfx_upscaler_xbox.dll` (FSR 4, 29 compute passes), which Series X does not. The first run compiles those extra shaders at world entry (cached in SQLite for subsequent runs). On NVIDIA GPUs, Series S also relies on a `VK_FORMAT_B10G11R11_UFLOAT_PACK32` stand-in for `DXGI_FORMAT_R9G9B9E5_SHAREDEXP` (DXGI `67`) RT/UAV targets, `ClearUnorderedAccessViewUint`/`Float` (`0x1a8`/`0x1b0`) support, Series S `SW_64KB_R_X` (`RDNA2_S`) XOR texture tiling, `VolatileTexel` (`0x800`) patching on `Coherent` storage image reads/writes, and automatic 2-plane UI compositing—older builds without these render a black 3D scene or miss the HUD/UI.
    - **Launcher:** Click **Rebuild** after pulling updates, then click **Warm Shaders** before **Launch Game**.
    - **CLI:** Run `.\tools\build.ps1`, then launch with `.\tools\play.ps1 -Console series-s` (runs shader warming by default unless `-NoStoreWarm` / `STORE_WARM=0` is passed).
+
+6. **Diagnostic override `VKB_PRESENT_CALL=1` breaks intro videos and hides the HUD**
+   - **Quirk:** Setting `VKB_PRESENT_CALL=1` forces single-plane Plane 0 output and disables 2-plane compositing. On Series S, this turns 4K intro/loading screens black and hides the 4K HUD/UI during 3D gameplay (it is only meant for A/B present debugging).
+   - **Fix:** Ensure `VKB_PRESENT_CALL=1` is removed from **Run Behavior & Diagnostics** → **Extra Environment Variables** (or unset in your shell / `vktory.local.ps1`) before normal play.
+
+7. **Vulkan validation & debug labels add heavy overhead**
+   - **Quirk:** Enabling `-Validate standard|sync` (`vk-validation.log`) or `-DebugUtils` (`VKB_DEBUG_UTILS=1`) substantially lowers frame rate and increases stutter.
+   - **Fix:** Leave **DebugUtils** and **Validation** unchecked in Tab 4 of the launcher (and omit `-Validate` / `-DebugUtils` in `play.ps1`) for normal gameplay; use them only when diagnosing synchronization/barrier bugs or taking RenderDoc / Nsight captures.
 
 ### In-Game Hotkeys & Overlays
 
@@ -234,6 +247,8 @@ Running `-Console series-s` exercises several Series S–only code paths in the 
 | `F1` *(or `L3+R3` when `VICTORY_MENU_PAD=1`)* | Open/close the **7-page Vulkan Settings Menu** (`PICTURE`, `VULKAN / PERF`, `DISPLAY & HUD`, `STATS PANEL`, `CONTROLS`, `TOOLS`, `ADVANCED`). Changes persist to `%LOCALAPPDATA%\victory\victory-settings.txt` (precedence: `CLI / explicit env > victory-settings.txt > defaults`) |
 | `F2` | Toggle the **Vulkan Bottleneck Advisor** overlay |
 | `F3` | Toggle the **Vulkan Stats Panel** (FPS, p99/max frame times, draws/dispatches, shader compiles, VRAM/GTT usage, PC RAM/CPU%, and 2-minute sparklines) |
+| `F6` | Trigger **GPU Pass Profiler** for the next frame and write pass timings by op class and title pipeline to `vk.log` |
+| `F7` | Trigger a screen-center **Pixel History Probe** (`pixprobe`) written to `shot.probe.txt` in the active run folder *(requires `VKB_LIVE_SHOT`)* |
 | `F8` | Toggle vehicle camera auto-center in mouse mode (`VICTORY_VEHICLE_AUTO_CENTER`) |
 | `F9` | Log a marker in `vk.log` and capture a screenshot (`shot-*`) into the active run folder |
 | `F10` | Toggle mouse capture |
@@ -247,7 +262,9 @@ Every launch creates a timestamped run directory under `%LOCALAPPDATA%\victory\r
 - `stderr.txt` / `loud.txt` — error output & rule-32 loud-error summary (`loud-summary.py`)
 - `store-warm.txt` — pre-run shader warming log
 - `build.txt` — git commit info from `commit.txt`
-- `shot-*` — F9 screenshots
+- `shot-*` — F9 screenshots (`shot.probe.txt` when triggered via `F7`)
+- `vk-validation.log` — Khronos Vulkan validation / sync-validation output when `-Validate` is enabled
+- `nsys-run.nsys-rep` — NVIDIA Nsight Systems trace when `-Nsys` is enabled
 
 ---
 
@@ -392,6 +409,8 @@ All `greenfield/` and `crates/victory-gpu/` toggles are also tracked in [greenfi
 | Variable | Default | Description |
 |---|---|---|
 | `VKB_STATS` | `1` *(in `play.ps1`)* | `1` = print per-present `vk.log` pipeline, memory, and `umem` statistics |
+| `VKB_DEBUG_UTILS` | `0` | `1` = enable `VK_EXT_debug_utils` Vulkan object names and command-buffer pass/op labels (`-DebugUtils` in `play.ps1` / launcher) |
+| `VKB_PRESENT_CALL` | unset | `1` = diagnostic override forcing single-plane Plane 0 output and disabling 2-plane UI compositing *(keep unset for normal play)* |
 | `VKB_STRICT` / `UMEM_STRICT` | `0` | `1` = abort on rule-32 errors / disable lazy unbinds so GPU faults surface immediately |
 | `VKB_SYNC` / `VKB_SYNC_OPS` | `0` | `1` = global sync / submit-and-wait per op (slow; used to isolate hangs/device lost) |
 | `VKB_NO_PIPELINE_CACHE` | `0` | `1` = ignore disk `VkPipelineCache` |
@@ -399,7 +418,7 @@ All `greenfield/` and `crates/victory-gpu/` toggles are also tracked in [greenfi
 | `VKB_POOL_TRIM_MS` | auto | Command-pool trim interval in ms (`0` = trim every retire) |
 | `UMEM_MEMREPORT` | `0` | `1` = print per-owner GPU memory breakdown in memory logs |
 | `UMEM_TIMELINE` / `UMEM_BINDLOG` | `0` | `1` = record title-memory hole classifications / detailed sparse bind logs |
-| `VKB_LIVE_SHOT` | `<RunDir>\shot` | Prefix for F9 screenshots and `.toggle` / `.watch` trigger files |
+| `VKB_LIVE_SHOT` | `<RunDir>\shot` | Prefix for F9 screenshots, F7 `shot.probe.txt` pixel history probes, and `.toggle` / `.watch` trigger files |
 | `VICTORY_TIMER_LOG` / `VICTORY_FAULT_ASK` | `0` | `1` = log frame pacing timer samples / always call `VirtualQuery` on unguarded write faults |
 | `RUST_LOG` | unset | Standard `tracing_subscriber` log filter |
 
@@ -418,7 +437,8 @@ Upstream **VKtory** targets **Linux + AMD RDNA4 (RX 9070 XT) under Wine/Proton +
 | **NVIDIA Vulkan Quirks** | Fixed 64-lane subgroups (`VUID` mismatch on NVIDIA); per-pipeline samplers; `D16_UNORM_S8_UINT`; 4 B uniform/storage alignment | Conditional `RequiredSubgroupSize` when `min == max == 32`; canonical `SamplerPool` deduplication (respecting NVIDIA's `maxSamplerAllocationCount = 4000`); `D16S8` probe falling back to `D32_SFLOAT_S8_UINT`; separate CBV vs SRV/UAV alignment (`view_align(cbv)`); skip opaque BDA capture replay on `0x10de` |
 | **Shader Lowering** | RDNA Wave64 (`is_rdna = true`), RADV subgroup rules | Default Windows `nvidia` Wave32 profile (`VICTORY_HOST_GPU`), Wave64→Wave32 folded lowering, Wave32 water/particle shader rewrites, NVIDIA native float lowering (`VICTORY_HOST_FLOAT`), `dxil-probe.exe` MSVC build (`--subgroup-min 32 --subgroup-max 32`) |
 | **Windows Runtime Fixes** | Wine `d3d12.dll` / X11/Xwayland windowing | Inbox Win10 `d3d12.dll` root-signature flag mask (`0x3ff`), DWM `DisableProcessWindowsGhosting`, keep-awake, case-insensitive file lookup, `odd-origin blend.frag` OOB guard, prewarm pipeline + 30 s `VkPipelineCache` persistence |
-| **User Experience** | Shell scripts (`tools/*.sh`) + `vktory.conf` | Full WPF GUI launcher (`tools/launcher.ps1`), F1 7-page Vulkan settings menu, F2 advisor, F3 telemetry panel, KBM prompts, DualSense/DS4 HID, async AVX2 audio DSP, Series X 1080p/1440p render patches |
+| **Series S & 2-Plane Compositing** | Single-plane output tuned for Series X | Series S `SW_64KB_R_X` (`RDNA2_S`) XOR tiling, `E5B9G9R9 -> B10G11R11` NVIDIA RT/UAV stand-in, `ClearUAV`, coherent image `VolatileTexel` (`0x800`), `was_drawn` vs. clear tracking, and automatic linear-light 2-plane compositing (4K HUD over 1080p 3D world) |
+| **User Experience** | Shell scripts (`tools/*.sh`) + `vktory.conf` | Full WPF GUI launcher (`tools/launcher.ps1`), F1 7-page Vulkan settings menu, F2 advisor, F3 telemetry panel, `F6`/`F7` diagnostics, `VK_EXT_debug_utils` + RenderDoc / Nsight / Vulkan validation switches, KBM prompts, DualSense/DS4 HID, async AVX2 audio DSP, Series X 1080p/1440p render patches |
 
 See [docs/learnings/nvidia-windows.md](docs/learnings/nvidia-windows.md) for measured RTX 3070 benchmarks and hardware notes (including cross-SM `vk-scopetest` L1 coherence verification).
 

@@ -11,20 +11,20 @@ impl VulkanBackend {
         let formats = self.pipelines.get(&pipe).and_then(|p| p.graphics.as_deref()).map(|g| (g.rt_count, g.rt_formats, g.depth_format));
         if let Some((count, rt_formats, depth_format)) = formats {
             let n = (count as usize).min(8);
-            let vkf = |f: u32, depth: bool| fmt::dxgi(f, depth).map_or(vk::Format::UNDEFINED, |f| f.0);
             for (i, t) in self.rec.targets.clone().iter().enumerate().take(n) {
                 let have = self.target_sub(t).map(|s| s.1).unwrap_or(vk::Format::UNDEFINED);
                 if have == vk::Format::UNDEFINED {
                     continue;
                 }
-                let made = vkf(rt_formats[i], false);
+                // Match pipeline RT creation (`fmt::rt_format`), e.g. DXGI 67 stand-in on NVIDIA.
+                let made = fmt::rt_format(rt_formats[i]).map_or(vk::Format::UNDEFINED, |f| f.0);
                 if have != made {
                     self.note("census: target view format differs from the pipeline's", || format!("pipeline {pipe:#x} rt {i}: pipeline {} {made:?}, view {have:?}", rt_formats[i]));
                 }
             }
             if let Some(t) = self.rec.depth_target {
                 let have = self.target_sub(&t).map(|s| s.1).unwrap_or(vk::Format::UNDEFINED);
-                let made = vkf(depth_format, true);
+                let made = fmt::dxgi(depth_format, true).map_or(vk::Format::UNDEFINED, |f| f.0);
                 if have != vk::Format::UNDEFINED && have != made {
                     self.note("census: depth view format differs from the pipeline's", || format!("pipeline {pipe:#x}: pipeline {} {made:?}, view {have:?}", depth_format));
                 }

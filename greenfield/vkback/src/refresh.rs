@@ -20,13 +20,29 @@ impl VulkanBackend {
         self.texw.publish();
     }
 
-    /// Live: the GPU wrote `id` (a copy into it): its host image is the contents from now on.
+    /// Live: the GPU wrote `id` (a copy or resolve into it): mark it touched/drawn and keep host contents.
     pub(crate) fn gpu_wrote(&mut self, id: u64) {
+        if !self.touched.contains(&id) {
+            self.touched.push(id);
+        }
+        if !self.drawn_targets.contains(&id) {
+            self.drawn_targets.push(id);
+        }
         if self.texw.watched(id) {
             self.texw.remove(id);
             self.texw.publish();
             self.tex_keys.remove(&id);
         }
+    }
+
+    /// Live: whether `id` was drawn to, cleared, copied into, or resolved since the last present.
+    pub fn was_touched(&self, id: u64) -> bool {
+        self.touched.contains(&id)
+    }
+
+    /// Live: whether `id` received a draw, copy, or resolve (not merely a clear) since the last present.
+    pub fn was_drawn(&self, id: u64) -> bool {
+        self.drawn_targets.contains(&id)
     }
 
     /// Live: the PE side reports title memory written (`vicrec::event::WRITTEN`): the watched

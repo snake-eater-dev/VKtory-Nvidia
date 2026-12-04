@@ -50,6 +50,12 @@ impl Key {
         let one = self.bytes().next_multiple_of(256);
         if self.kind == ExactKind::Unordered { 2 * one } else { one }
     }
+
+    /// Whether this view's home is read-only for the epoch (`Constant` / `Shader`) and can be
+    /// hoisted into the epoch's `ExactPro` command buffer instead of copied inline per op.
+    pub(crate) fn is_read_only(&self) -> bool {
+        matches!(self.kind, ExactKind::Constant | ExactKind::Shader)
+    }
 }
 
 struct Home {
@@ -197,6 +203,12 @@ impl Homes {
 use crate::VulkanBackend;
 use ash::vk;
 
+/// Direct-mode epoch prologue command buffer holding read-only (`Constant` / `Shader`) unaligned
+/// view copies, closed cleanly at the epoch boundary (`sync.rs` / `end_list`).
+pub(crate) struct ExactPro {
+    cb: vk::CommandBuffer,
+}
+
 impl VulkanBackend {
     /// Slot `index` shows a buffer view that does not start on 4 bytes (`write_buffer`; the caller
     /// nulled the slot first): its descriptors, and its raw twin's, point at the view's home, which
@@ -280,18 +292,22 @@ impl VulkanBackend {
     /// the same list may write those bytes behind a barrier: vk24, copied once per command buffer,
     /// every vertex of mesh b7a81f5b read index 0). vk31, once per op: 101,279 copies of
     /// 288 KB in about three world minutes.
-    pub(crate) fn exact_copy_due(&mut self, cb: vk::CommandBuffer) {
+    /// Returns the command buffer to record the op into (direct-mode read-only copies may open an
+    /// `ExactPro` command buffer before the epoch body so later draws stay in one render pass).
+    pub(crate) fn exact_copy_due(&mut self, mut cb: vk::CommandBuffer) -> vk::CommandBuffer {
         if !self.exact.any_due() {
-            return;
+            return cb;
         }
         // Precise sync: one copy per epoch (`Homes::take_due`); otherwise every op is its own.
         let epoch = if self.precise { self.sync_stats.epochs } else { u64::MAX - 1 - (self.draws + self.dispatches) };
         let due = self.exact.take_due(epoch);
         if due.is_empty() {
-            return;
+            return cb;
         }
-        let Some((dst, base)) = self.exact_buf.as_ref().map(|b| (b.buf, b.addr)) else { return };
-        let mut resolved = Vec::with_capacity(due.len());
+        let Some((dst, base)) = self.exact_buf.as_ref().map(|b| (b.buf, b.addr)) else { return cb };
+        let mut ro = Vec::new();
+        let mut rw = Vec::new();
+        let can_hoist = self.precise && self.direct && self.epoch_copies.is_empty();
         for (key, off) in due {
             let Some(loc) = self.tm.as_ref().and_then(|t| t.locate_span(key.addr, key.len)) else {
                 let tl = umem::timeline::hole("buffer view not on 4 bytes: title memory gone before its copy", key.addr);
@@ -303,22 +319,54 @@ impl VulkanBackend {
                 let tl = umem::timeline::hole("buffer view not on 4 bytes past its title memory", key.addr + len);
                 self.fail("buffer view not on 4 bytes past its title memory (tail reads 0)", || format!("{:#x} len {} of {} {tl}", key.addr, len, key.len));
             }
-            resolved.push((key, off, loc, len));
+            let item = (key, off, loc.buffer, loc.offset, loc.device_address, len);
+            if can_hoist && key.is_read_only() {
+                ro.push(item);
+            } else {
+                rw.push(item);
+            }
         }
-        if resolved.is_empty() {
-            return;
+        if !ro.is_empty() {
+            let (pro, body) = self.ensure_exact_pro(cb);
+            cb = body;
+            self.record_exact_batch(pro, &ro, dst, base);
         }
-        self.end_pass(cb);
-        let entry_bar = [vk::MemoryBarrier2::default()
-            .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
-            .src_access_mask(vk::AccessFlags2::MEMORY_WRITE)
-            .dst_stage_mask(vk::PipelineStageFlags2::COPY)
-            .dst_access_mask(vk::AccessFlags2::TRANSFER_READ | vk::AccessFlags2::TRANSFER_WRITE)];
-        unsafe { self.vk.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&entry_bar)) };
-        self.sync_stats.barriers += 1;
+        if !rw.is_empty() {
+            self.end_pass(cb);
+            self.emit_exact_barrier(cb, true);
+            self.record_exact_batch(cb, &rw, dst, base);
+            self.emit_exact_barrier(cb, false);
+        }
+        cb
+    }
 
+    fn emit_exact_barrier(&mut self, cb: vk::CommandBuffer, entry: bool) {
+        let b = if entry {
+            [vk::MemoryBarrier2::default()
+                .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+                .src_access_mask(vk::AccessFlags2::MEMORY_WRITE)
+                .dst_stage_mask(vk::PipelineStageFlags2::COPY)
+                .dst_access_mask(vk::AccessFlags2::TRANSFER_READ | vk::AccessFlags2::TRANSFER_WRITE)]
+        } else {
+            [vk::MemoryBarrier2::default()
+                .src_stage_mask(vk::PipelineStageFlags2::COPY)
+                .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+                .dst_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+                .dst_access_mask(vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE)]
+        };
+        unsafe { self.vk.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&b)) };
+        self.sync_stats.barriers += 1;
+    }
+
+    fn record_exact_batch(
+        &mut self,
+        cb: vk::CommandBuffer,
+        items: &[(Key, u64, vk::Buffer, u64, u64, u64)],
+        dst: vk::Buffer,
+        base: u64,
+    ) {
         let mut any_fill = false;
-        for &(key, off, _, len) in &resolved {
+        for &(key, off, _, _, _, len) in items {
             if len < key.bytes() {
                 // Only the tail from the dword the copy ends in; the copy below (after a barrier)
                 // writes that dword's leading bytes again.
@@ -344,32 +392,55 @@ impl VulkanBackend {
         }
 
         let mut by_src: Vec<(vk::Buffer, Vec<vk::BufferCopy>)> = Vec::new();
-        for (key, off, loc, len) in resolved {
+        for &(key, off, src_buf, src_off, dev_addr, len) in items {
             let snap = key.span() / 2;
-            let regions = match by_src.iter_mut().find(|(b, _)| *b == loc.buffer) {
+            let regions = match by_src.iter_mut().find(|(b, _)| *b == src_buf) {
                 Some((_, v)) => v,
                 None => {
-                    by_src.push((loc.buffer, Vec::new()));
+                    by_src.push((src_buf, Vec::new()));
                     &mut by_src.last_mut().unwrap().1
                 }
             };
-            regions.push(vk::BufferCopy { src_offset: loc.offset, dst_offset: off, size: len });
+            regions.push(vk::BufferCopy { src_offset: src_off, dst_offset: off, size: len });
             if key.kind == ExactKind::Unordered {
-                regions.push(vk::BufferCopy { src_offset: loc.offset, dst_offset: off + snap, size: len });
-                self.exact_back.push((base + off, base + off + snap, loc.device_address, len));
+                regions.push(vk::BufferCopy { src_offset: src_off, dst_offset: off + snap, size: len });
+                self.exact_back.push((base + off, base + off + snap, dev_addr, len));
             }
             self.exact_copies += 1;
         }
         for (src_buf, regions) in by_src {
             unsafe { self.vk.cmd_copy_buffer(cb, src_buf, dst, &regions) };
         }
-        let exit_bar = [vk::MemoryBarrier2::default()
-            .src_stage_mask(vk::PipelineStageFlags2::COPY)
-            .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
-            .dst_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
-            .dst_access_mask(vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE)];
-        unsafe { self.vk.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&exit_bar)) };
-        self.sync_stats.barriers += 1;
+    }
+
+    fn ensure_exact_pro(&mut self, cb: vk::CommandBuffer) -> (vk::CommandBuffer, vk::CommandBuffer) {
+        if let Some(p) = &self.exact_pro {
+            return (p.cb, cb);
+        }
+        self.end_pass(cb);
+        self.mark(cb, "end");
+        self.ts(cb);
+        self.vk.end(cb);
+        self.ended.push(cb);
+        let pro = self.vk.new_cb();
+        self.emit_exact_barrier(pro, true);
+        // Reserve this slot in submission order right before `body` (`close_exact_pro` ends `pro`).
+        self.ended.push(pro);
+        let body = self.vk.new_cb();
+        self.bound.0 = vk::CommandBuffer::null();
+        self.cb = Some(body);
+        self.ts(body);
+        self.cb_gen += 1;
+        self.mark(body, "other (list start, non-op commands)");
+        self.exact_pro = Some(ExactPro { cb: pro });
+        (pro, body)
+    }
+
+    /// Ends the open read-only exact-copy epoch prologue (at an epoch boundary or list end).
+    pub(crate) fn close_exact_pro(&mut self) {
+        let Some(pro) = self.exact_pro.take() else { return };
+        self.emit_exact_barrier(pro.cb, false);
+        self.vk.end(pro.cb);
     }
 
     /// After an op (`sync_op`): what it wrote into homes of unordered views goes back into title
@@ -472,6 +543,9 @@ mod tests {
         assert_eq!(k.span(), 1024);
         assert_eq!(key(0x2, 301).bytes(), 304);
         assert_eq!(key(0x2, 0).span(), 0);
+        assert!(!k.is_read_only());
+        assert!(Key { kind: ExactKind::Shader, ..k }.is_read_only());
+        assert!(Key { kind: ExactKind::Constant, ..k }.is_read_only());
     }
 
     #[test]

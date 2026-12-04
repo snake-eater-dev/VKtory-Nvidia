@@ -575,6 +575,8 @@ fn send(b: &mut Vec<u8>, queue: bool) {
         b.clear();
         return;
     };
+    static INITIAL_UI_SYNC: std::sync::Once = std::sync::Once::new();
+    INITIAL_UI_SYNC.call_once(sync_ui_fast);
     start_watcher();
     // Written blocks are guarded again (and the writes told) only with batches that end in a queue call,
     // as the D3D12 path asks per submission which pages were written (`writes`); writes still reach vkback

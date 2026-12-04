@@ -127,6 +127,7 @@ impl VulkanBackend {
     /// against everything recorded since the last one, in line).
     pub(crate) fn inline_epoch(&mut self, cb: vk::CommandBuffer) {
         self.close_clamps();
+        self.close_exact_pro();
         self.sync_stats.epochs += 1;
         if !self.since.0.is_empty() || !self.narrow {
             self.barrier_since(cb);
@@ -152,6 +153,7 @@ impl VulkanBackend {
 
     pub(crate) fn close_epoch(&mut self, body: vk::CommandBuffer) {
         self.close_clamps();
+        self.close_exact_pro();
         self.sync_stats.epochs += 1;
         self.end_pass(body);
         let copies = std::mem::take(&mut self.epoch_copies);

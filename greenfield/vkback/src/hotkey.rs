@@ -26,14 +26,18 @@ pub enum Action {
     Menu,
     Advisor,
     Panel,
+    GpuProf,
+    PixProbe,
 }
-const ACTIONS: usize = 4;
+const ACTIONS: usize = 6;
 
 /// Key (Windows virtual-key code) -> action, with the key's name for the log.
 pub const BINDINGS: &[(u32, Action, &str)] = &[
     (0x70, Action::Menu, "F1"),
     (0x71, Action::Advisor, "F2"),
     (0x72, Action::Panel, "F3"),
+    (0x75, Action::GpuProf, "F6"),
+    (0x76, Action::PixProbe, "F7"),
     (0x78, Action::Mark, "F9"),
 ];
 
@@ -48,7 +52,7 @@ pub fn key(vk: u32) {
             Action::Menu => crate::present::settings::toggle_menu(),
             Action::Advisor => crate::present::settings::toggle_advisor(),
             Action::Panel => crate::present::settings::toggle_panel(),
-            Action::Mark => {
+            Action::Mark | Action::GpuProf | Action::PixProbe => {
                 PENDING[a as usize].fetch_add(1, Relaxed);
             }
         },
@@ -140,11 +144,17 @@ mod tests {
     fn f9_marks_and_other_keys_are_counted_unbound() {
         let before = unbound();
         take(Action::Mark);
+        take(Action::GpuProf);
+        take(Action::PixProbe);
         key(0x78);
         key(0x78);
+        key(0x75);
+        key(0x76);
         key(0x77);
         assert_eq!(take(Action::Mark), 2);
         assert_eq!(take(Action::Mark), 0);
+        assert_eq!(take(Action::GpuProf), 1);
+        assert_eq!(take(Action::PixProbe), 1);
         assert_eq!(unbound(), before + 1);
     }
 

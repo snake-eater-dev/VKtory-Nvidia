@@ -237,6 +237,9 @@ mod imp {
             let mut mbi_last = MEMORY_BASIC_INFORMATION::default();
             let got_last = unsafe { VirtualQuery((end - 1) as *const c_void, &mut mbi_last, std::mem::size_of::<MEMORY_BASIC_INFORMATION>()) };
             if got_last != 0 && mbi_last.State == MEM_RESERVE {
+                // `VirtualQuery` returns the base of the trailing placeholder (not the queried page's
+                // rounded `BaseAddress`) in `AllocationBase`, even after earlier splits created
+                // separate placeholders in the same original reservation.
                 let last_start = mbi_last.AllocationBase as usize;
                 let last_end = (mbi_last.BaseAddress as usize).saturating_add(mbi_last.RegionSize);
                 if last_start >= at && last_end > end {
@@ -602,3 +605,55 @@ pub use imp::reserve;
 pub(crate) use imp::{Backing, hard_exit, map_none, now_ns, protect};
 #[cfg(windows)]
 pub(crate) use imp::{commit_view, is_committed_private, is_committed_rw};
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+    use std::ffi::c_void;
+    use windows_sys::Win32::System::Memory::{
+        MEM_RELEASE, MEM_RESERVE, MEMORY_BASIC_INFORMATION, VirtualFree, VirtualQuery,
+    };
+
+    #[test]
+    fn win32_placeholder_split_coalesce_and_replace() {
+        const MIB: usize = 1024 * 1024;
+        let total = 4 * MIB;
+        let base = reserve(None, total as u64).unwrap();
+        let backing = imp::Backing::create_section_reserved(total as u64).unwrap();
+        unsafe {
+            backing.commit_host().unwrap();
+
+            // 1. Interior split [1M..2M) out of [0..4M) and map into the exact placeholder.
+            backing.map_at(0, MIB as u64, base + MIB, Prot::ReadWrite).unwrap();
+            map_none(base + MIB, MIB as u64);
+
+            // 2. Cross-placeholder range [0.5M..3M) spanning [0..1M), [1M..2M), [2M..4M):
+            //    must split leading [0..0.5M) and trailing [3M..4M) without touching overhangs,
+            //    leaving [0.5M..3M) as one 2.5 MiB placeholder ready for MapViewOfFile3.
+            let span_at = base + MIB / 2;
+            let span_len = 5 * (MIB / 2);
+            backing.map_at(0, span_len as u64, span_at, Prot::ReadWrite).unwrap();
+            map_none(span_at, span_len as u64);
+
+            let mut mbi = MEMORY_BASIC_INFORMATION::default();
+            assert_ne!(VirtualQuery(span_at as *const c_void, &mut mbi, std::mem::size_of::<MEMORY_BASIC_INFORMATION>()), 0);
+            assert_eq!(mbi.State, MEM_RESERVE);
+            assert_eq!(mbi.AllocationBase as usize, span_at);
+            assert_eq!(mbi.RegionSize, span_len);
+
+            // 3. Mapping an exact placeholder again is a no-op split and succeeds.
+            backing.map_at(0, span_len as u64, span_at, Prot::ReadWrite).unwrap();
+            map_none(span_at, span_len as u64);
+
+            // 4. Coalesce back to the full [0..4M) placeholder and verify before releasing.
+            backing.map_at(0, total as u64, base, Prot::ReadWrite).unwrap();
+            // Verify CPU visibility of a read/write across the full view before unmapping.
+            std::ptr::write_volatile(base as *mut u32, 0x1234_5678);
+            assert_eq!(std::ptr::read_volatile(base as *const u32), 0x1234_5678);
+            map_none(base, total as u64);
+
+            backing.close();
+            assert_ne!(VirtualFree(base as *mut c_void, 0, MEM_RELEASE), 0);
+        }
+    }
+}
