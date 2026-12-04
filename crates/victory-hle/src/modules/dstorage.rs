@@ -237,7 +237,7 @@ extern "system" fn set_staging_buffer_size(_: Factory, size: u32) -> HRESULT {
         std::env::var("VICTORY_DSTORAGE_STAGING_MB")
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok())
-            .unwrap_or(256)
+            .unwrap_or(64)
     }) << 20;
     tracing::info!(size, floor, "dstorage: staging buffer size");
     if let Some(scheduler) = scheduler() {
@@ -358,6 +358,14 @@ impl Io {
     const DEFAULT: Io = Io::Handles;
 }
 
+/// Worker thread count from `VICTORY_DSTORAGE_WORKERS`, shared by `scheduler()` and `Files::new()`.
+fn configured_workers() -> usize {
+    match std::env::var("VICTORY_DSTORAGE_WORKERS").ok().and_then(|v| v.trim().parse::<i32>().ok()) {
+        Some(n) if n > 0 => n as usize,
+        _ => std::thread::available_parallelism().map_or(4, |n| n.get()),
+    }
+}
+
 /// A file as the workers read it: the handle the title opened, and those
 /// made from it when a worker first reads.
 struct Files {
@@ -368,7 +376,7 @@ struct Files {
 
 impl Files {
     fn new(first: std::fs::File, io: Io) -> Files {
-        let workers = std::thread::available_parallelism().map_or(4, |n| n.get());
+        let workers = configured_workers();
         let others = match io {
             Io::One => 0,
             Io::Overlapped => 1,
@@ -634,6 +642,119 @@ const COST: [u64; 3] = [100, 10, 1];
 /// The console's default staging buffer.
 const STAGING: u64 = 32 << 20;
 
+#[derive(Clone, Copy, Debug)]
+struct PageDestRange {
+    list_addr: usize,
+    offset: usize,
+    len: usize,
+}
+
+fn ranges_overlap(a: (usize, usize), b: (usize, usize)) -> bool {
+    a.0 < b.1 && b.0 < a.1
+}
+
+impl PageDestRange {
+    fn overlaps(&self, other: &Self) -> bool {
+        let ptr_sz = std::mem::size_of::<usize>();
+        let a_pages = self.offset.saturating_add(self.len).div_ceil(PAGE);
+        let b_pages = other.offset.saturating_add(other.len).div_ceil(PAGE);
+        let a_list = (self.list_addr, self.list_addr.saturating_add(a_pages.saturating_mul(ptr_sz)));
+        let b_list = (other.list_addr, other.list_addr.saturating_add(b_pages.saturating_mul(ptr_sz)));
+        if !ranges_overlap(a_list, b_list) {
+            return false;
+        }
+        if (self.list_addr % ptr_sz) != (other.list_addr % ptr_sz) {
+            return true;
+        }
+        let lo_addr = a_list.0.max(b_list.0);
+        let hi_addr = a_list.1.min(b_list.1);
+        let a_end = self.offset.saturating_add(self.len);
+        let b_end = other.offset.saturating_add(other.len);
+        let mut addr = lo_addr;
+        while addr < hi_addr {
+            let i = (addr - self.list_addr) / ptr_sz;
+            let j = (addr - other.list_addr) / ptr_sz;
+            let a_base = i.saturating_mul(PAGE);
+            let b_base = j.saturating_mul(PAGE);
+            let a_from = self.offset.max(a_base) - a_base;
+            let a_to = a_end.min(a_base.saturating_add(PAGE)) - a_base;
+            let b_from = other.offset.max(b_base) - b_base;
+            let b_to = b_end.min(b_base.saturating_add(PAGE)) - b_base;
+            if a_from < b_to && b_from < a_to {
+                return true;
+            }
+            let Some(next) = addr.checked_add(ptr_sz) else {
+                break;
+            };
+            addr = next;
+        }
+        false
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Footprint {
+    write_addr: Option<(usize, usize)>,
+    read_addr: Option<(usize, usize)>,
+    page_dest: Option<PageDestRange>,
+}
+
+struct ActiveJob {
+    lane: u64,
+    seq: u64,
+    footprint: Footprint,
+}
+
+impl Footprint {
+    fn from_request(req: &Request) -> Self {
+        let opt_overlap_len = if req.options & (ZLIB | BCPACK) != 0 {
+            req.destination_size as usize
+        } else {
+            req.source_size as usize
+        };
+        let write_addr = if req.options & PAGE_DESTINATION == 0 && !req.destination.is_null() && opt_overlap_len > 0 {
+            let dst = req.destination as usize;
+            Some((dst, dst.saturating_add(opt_overlap_len)))
+        } else {
+            None
+        };
+        let read_addr = if req.options & MEMORY_SOURCE != 0 && !req.source.is_null() && req.source_size > 0 {
+            let src = req.source as usize;
+            Some((src, src.saturating_add(req.source_size as usize)))
+        } else {
+            None
+        };
+        let page_dest = if req.options & PAGE_DESTINATION != 0 && !req.destination.is_null() && opt_overlap_len > 0 {
+            Some(PageDestRange {
+                list_addr: req.destination as usize,
+                offset: (req.page_offset & 0xffff) as usize,
+                len: opt_overlap_len,
+            })
+        } else {
+            None
+        };
+        Self { write_addr, read_addr, page_dest }
+    }
+
+    fn conflicts_with(&self, active: &ActiveJob, lane_id: u64) -> bool {
+        let opt_overlap = |a: Option<(usize, usize)>, b: Option<(usize, usize)>| {
+            matches!((a, b), (Some(a), Some(b)) if ranges_overlap(a, b))
+        };
+        if opt_overlap(self.write_addr, active.footprint.write_addr)
+            || opt_overlap(self.read_addr, active.footprint.write_addr)
+            || opt_overlap(self.write_addr, active.footprint.read_addr)
+        {
+            return true;
+        }
+        if matches!((self.page_dest, active.footprint.page_dest), (Some(a), Some(b)) if a.overlaps(&b)) {
+            return true;
+        }
+        active.lane == lane_id
+            && ((self.read_addr.is_some() && active.footprint.page_dest.is_some())
+                || (self.page_dest.is_some() && active.footprint.read_addr.is_some()))
+    }
+}
+
 struct Lanes {
     lanes: HashMap<u64, Lane>,
     next_id: u64,
@@ -644,8 +765,10 @@ struct Lanes {
     staging: u64,
     /// [`staging_next`].
     next: bool,
-    /// A start waited for staging space since the last finish.
+    /// A start waited for staging space or a memory hazard since the last finish.
     starved: bool,
+    /// Footprints of jobs currently executing on workers.
+    active: Vec<ActiveJob>,
     /// Weighted round robin: each class's virtual time (bytes × cost), and
     /// the time of the last start; within a class, the lane clock of the
     /// last start.
@@ -656,6 +779,7 @@ struct Lanes {
     /// running them.
     done: (u64, u64, std::time::Duration),
     refused: u64,
+    hazard_waits: u64,
     /// BCPack bytes written and time spent on them.
     bcpack: (u64, std::time::Duration),
     since: Option<std::time::Instant>,
@@ -716,11 +840,13 @@ fn scheduler() -> Option<&'static Scheduler> {
                     staging: STAGING,
                     next: staging_next(),
                     starved: false,
+                    active: Vec::new(),
                     clock: [0; 3],
                     now: 0,
                     lane_now: [0; 3],
                     done: Default::default(),
                     refused: 0,
+                    hazard_waits: 0,
                     bcpack: Default::default(),
                     since: None,
                 }),
@@ -730,12 +856,11 @@ fn scheduler() -> Option<&'static Scheduler> {
         })
         .as_ref()?;
     STARTED.call_once(|| {
-        let number = |name: &str| std::env::var(name).ok().and_then(|v| v.trim().parse::<i32>().ok());
-        let workers = match number("VICTORY_DSTORAGE_WORKERS") {
-            Some(n) if n > 0 => n as usize,
-            _ => std::thread::available_parallelism().map_or(4, |n| n.get()),
-        };
-        let priority = number("VICTORY_DSTORAGE_PRIORITY").map_or(-1, |p| p.clamp(-2, 2));
+        let workers = configured_workers();
+        let priority = std::env::var("VICTORY_DSTORAGE_PRIORITY")
+            .ok()
+            .and_then(|v| v.trim().parse::<i32>().ok())
+            .map_or(-1, |p| p.clamp(-2, 2));
         let started = (0..workers)
             .filter(|i| {
                 std::thread::Builder::new()
@@ -891,6 +1016,7 @@ impl Lanes {
                 busy_workers = format_args!("{:.2}", busy.as_secs_f64() / elapsed.as_secs_f64()),
                 reading_workers = format_args!("{:.2}", reading / elapsed.as_secs_f64()),
                 staging_waits = std::mem::take(&mut self.refused),
+                hazard_waits = std::mem::take(&mut self.hazard_waits),
                 bcpack_mb = self.bcpack.0 / 1_000_000,
                 bcpack_workers = format_args!("{:.2}", self.bcpack.1.as_secs_f64() / elapsed.as_secs_f64()),
                 waiting,
@@ -903,16 +1029,43 @@ impl Lanes {
         }
     }
 
+    fn conflicts(&self, lane_id: u64, req: &Request) -> bool {
+        let fp = Footprint::from_request(req);
+        self.active.iter().any(|a| fp.conflicts_with(a, lane_id))
+    }
+
     /// Starts the next read of the class with the least virtual time, from
     /// its lane that has started the fewest bytes, if the staging buffer
-    /// has room for it (or nothing else holds any).
+    /// has room for it (or nothing else holds any) and its memory footprint
+    /// does not conflict with an active job.
     fn start(&mut self) -> Option<Job> {
-        let busy = || self.lanes.iter().filter(|(_, l)| !l.reads.is_empty());
-        let (_, class) = busy().map(|(_, l)| (self.clock[l.class], l.class)).min()?;
-        let (_, _, mut id) = busy()
-            .filter(|(_, l)| l.class == class)
-            .filter_map(|(&id, l)| Some((l.clock, l.reads.front()?.0, id)))
-            .min()?;
+        let mut blocked_by_hazard = false;
+        let mut eligible_best: Option<(u64, usize, u64, u64, u64)> = None;
+        for (&id, l) in &self.lanes {
+            let Some(&(front_seq, ref read)) = l.reads.front() else {
+                continue;
+            };
+            if self.conflicts(id, &read.request) {
+                blocked_by_hazard = true;
+                continue;
+            }
+            let key = (self.clock[l.class], l.class, l.clock, front_seq, id);
+            if eligible_best.is_none_or(|best| key < best) {
+                eligible_best = Some(key);
+            }
+        }
+        if blocked_by_hazard {
+            self.starved = true;
+            self.hazard_waits += 1;
+            if trace() >= 1 && (self.hazard_waits == 1 || self.hazard_waits.is_power_of_two()) {
+                tracing::info!(
+                    hazard_waits = self.hazard_waits,
+                    active = self.active.len(),
+                    "dstorage trace: delayed starting read due to memory hazard"
+                );
+            }
+        }
+        let (_, _, _, _, mut id) = eligible_best?;
         if self.next
             && !self.fits(id)
             && let Some(other) = self.fitting()
@@ -937,6 +1090,11 @@ impl Lanes {
         let (_, read) = lane.reads.pop_front().unwrap();
         lane.running.insert(seq);
         self.staged += staging;
+        self.active.push(ActiveJob {
+            lane: id,
+            seq,
+            footprint: Footprint::from_request(&request),
+        });
         let running = stream_log::RUNNING.fetch_add(1, Ordering::Relaxed);
         let waiting = stream_log::WAITING.fetch_sub(1, Ordering::Relaxed).saturating_sub(1);
         stream_log::STAGED.store(self.staged, Ordering::Relaxed);
@@ -965,17 +1123,24 @@ impl Lanes {
         self.staged == 0 || self.staged + staging_bytes(&read.request) <= self.staging
     }
 
-    /// The lane `start` would pick among those whose head fits.
+    /// The lane `start` would pick among non-conflicting ones whose head fits.
     fn fitting(&self) -> Option<u64> {
         self.lanes
             .iter()
-            .filter_map(|(&id, l)| Some(((self.clock[l.class], l.class, l.clock, l.reads.front()?.0), id)))
+            .filter_map(|(&id, l)| {
+                let (seq, read) = l.reads.front()?;
+                (!self.conflicts(id, &read.request))
+                    .then_some(((self.clock[l.class], l.class, l.clock, *seq), id))
+            })
             .filter(|&(_, id)| self.fits(id))
             .min()
             .map(|(_, id)| id)
     }
 
     fn finish(&mut self, job: &Job, result: Result<(), HRESULT>) {
+        if let Some(i) = self.active.iter().position(|a| a.seq == job.seq) {
+            self.active.swap_remove(i);
+        }
         self.staged -= job.staging;
         stream_log::RUNNING.fetch_sub(1, Ordering::Relaxed);
         stream_log::STAGED.store(self.staged, Ordering::Relaxed);
@@ -1525,6 +1690,19 @@ fn execute_with(request: &Request, source_read: impl FnOnce()) -> Result<(), HRE
             return Err(fail(E_INVALIDARG, "source larger than destination"));
         }
         let size = request.source_size as usize;
+        if options & MEMORY_SOURCE != 0 {
+            let mut scratch = Scratch::take();
+            let result = {
+                let src = Scratch::sized(&mut scratch.source, size);
+                read_memory_source(request.source, src);
+                into_destination(request, size, |out| {
+                    timed(Stage::Copy, || out[..size].copy_from_slice(&src[..size]));
+                    Ok(size)
+                })
+            };
+            scratch.give_back();
+            return result.map_err(|hr| fail(hr, "copying"));
+        }
         return into_destination(request, size, |out| read_into(request, out).map(|()| size))
             .map_err(|hr| fail(hr, "copying"));
     }
@@ -1541,17 +1719,17 @@ fn execute_with(request: &Request, source_read: impl FnOnce()) -> Result<(), HRE
         } else {
             source
         };
-        // Decoded in RAM, then copied: the destination may be GPU memory (umem: VRAM or
-        // write-combined), which reads back at 0.02-0.16 GB/s, and zlib's matches read earlier
-        // output (the boot's requests took minutes decoding in place on vkback standalone).
+        // Decode in RAM before touching the destination so `MAPPING.read()` (`title_memory_reading`)
+        // and `page_window` are only held for the final copy (no lock-hold stalls during zlib/BCPack
+        // or lazy `umem` materialization, and no duplicate decode if a page list changes).
+        let plain = Scratch::sized(&mut scratch.plain, size);
+        let n = timed(Stage::Decode, || match tables {
+            Some(tables) => bcpack::decode(bc, source, plain, tables)
+                .map(|()| plain.len())
+                .map_err(|e| fail(INVALID_DATA, &e.to_string())),
+            None => inflate(source, plain).map_err(|hr| fail(hr, "zlib")),
+        })?;
         into_destination(request, size, |out| {
-            let plain = Scratch::sized(&mut scratch.plain, out.len());
-            let n = timed(Stage::Decode, || match tables {
-                Some(tables) => bcpack::decode(bc, source, plain, tables)
-                    .map(|()| plain.len())
-                    .map_err(|e| fail(INVALID_DATA, &e.to_string())),
-                None => inflate(source, plain).map_err(|hr| fail(hr, "zlib")),
-            })?;
             timed(Stage::Copy, || out[..n].copy_from_slice(&plain[..n]));
             Ok(n)
         })
@@ -1656,15 +1834,26 @@ fn load_bcpack_tables() -> Result<Tables, String> {
     Tables::parse(&bytes).map_err(|e| e.to_string())
 }
 
-/// A compressed request's source: borrowed from memory, or read from the
+/// Copies `dst.len()` bytes from a `MEMORY_SOURCE` title address under `MAPPING.read()`.
+fn read_memory_source(source: *const c_void, dst: &mut [u8]) {
+    if dst.is_empty() {
+        return;
+    }
+    super::umem::ensure_range(source as usize, dst.len());
+    let _reading = timed(Stage::Notice, victory_gpu::title_memory_reading);
+    // SAFETY: `_reading` holds `MAPPING.read()`, keeping mapped title memory valid through the copy.
+    dst.copy_from_slice(unsafe { std::slice::from_raw_parts(source.cast(), dst.len()) });
+}
+
+/// A compressed request's source: read from title memory (guarded) or the
 /// file into `buffer`.
 fn read_source<'a>(request: &'a Request, buffer: &'a mut Vec<u8>) -> Result<&'a [u8], HRESULT> {
     let size = request.source_size as usize;
-    if request.options & MEMORY_SOURCE != 0 {
-        // SAFETY: the title's source holds `size` bytes until completion.
-        return Ok(unsafe { std::slice::from_raw_parts(request.source.cast(), size) });
-    }
     let bytes = Scratch::sized(buffer, size);
+    if request.options & MEMORY_SOURCE != 0 {
+        read_memory_source(request.source, bytes);
+        return Ok(bytes);
+    }
     read_into(request, bytes)?;
     Ok(bytes)
 }
@@ -1830,8 +2019,7 @@ const READ_RETRIES: u32 = 8;
 /// Fills `out` (the source size) from the request's file or memory.
 fn read_into(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
     if request.options & MEMORY_SOURCE != 0 {
-        // SAFETY: the title's source holds `out.len()` bytes until completion.
-        out.copy_from_slice(unsafe { std::slice::from_raw_parts(request.source.cast(), out.len()) });
+        read_memory_source(request.source, out);
         return Ok(());
     }
     // SAFETY: a file object we created; the title keeps it open.
@@ -1924,6 +2112,7 @@ fn into_destination(
         // (the comment there names raw reads). It was the A/B switch
         // `VICTORY_DSTORAGE_USER_COPY`, removed in the merge (rule 28; notice + copy
         // 445 -> 183-289 us a request, kept under rule 26, dstorage.md).
+        super::umem::ensure_range(request.destination as usize, len);
         let reading = timed(Stage::Notice, victory_gpu::title_memory_reading);
         let kernel = request.options & (ZLIB | BCPACK | MEMORY_SOURCE) == 0;
         let writing = if kernel {
@@ -2549,11 +2738,13 @@ mod tests {
             staging,
             next: false,
             starved: false,
+            active: Vec::new(),
             clock: [0; 3],
             now: 0,
             lane_now: [0; 3],
             done: Default::default(),
             refused: 0,
+            hazard_waits: 0,
             bcpack: Default::default(),
             since: None,
         }
@@ -2562,6 +2753,15 @@ mod tests {
     fn read(lanes: &mut Lanes, id: u64, options: u64, size: u32) {
         let mut r = request(options, std::ptr::null_mut(), 0, std::ptr::null(), 0, 0);
         (r.destination_size, r.source_size) = (size, size);
+        let lane = lanes.lanes.get_mut(&id).unwrap();
+        let note = Note::default();
+        lane.unsubmitted.push(Command::Read(Read { request: r, file: FileRef(None), note }));
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn read_at(lanes: &mut Lanes, id: u64, options: u64, dst: usize, dst_size: u32, src: usize, src_size: u32, page_offset: u64) {
+        let mut r = request(options, dst as *mut c_void, dst_size as usize, src as *const c_void, 0, src_size as usize);
+        r.page_offset = page_offset;
         let lane = lanes.lanes.get_mut(&id).unwrap();
         let note = Note::default();
         lane.unsubmitted.push(Command::Read(Read { request: r, file: FileRef(None), note }));
@@ -2888,5 +3088,122 @@ mod tests {
         assert_eq!(inflate(&bad_body, &mut out), Err(INVALID_DATA));
         assert_eq!(inflate(&packed, &mut out), Ok(plain.len()));
         assert_eq!(out, plain);
+    }
+
+    #[test]
+    fn address_hazards_serialize_overlapping_requests() {
+        // WAW: overlapping destinations across lanes serialize until first finishes.
+        let mut l = lanes(STAGING);
+        l.lanes.insert(0, Lane::new(0, 64));
+        l.lanes.insert(1, Lane::new(0, 64));
+        l.lanes.insert(2, Lane::new(0, 64));
+        read_at(&mut l, 0, 0, 0x10_0000, 4096, 0x1_0000, 4096, 0);
+        read_at(&mut l, 1, 0, 0x10_0800, 4096, 0x2_0000, 4096, 0);
+        read_at(&mut l, 2, 0, 0x20_0000, 4096, 0x3_0000, 4096, 0);
+        (0..=2).for_each(|id| l.submit(id, false));
+
+        let j0 = l.start().unwrap();
+        assert_eq!(j0.lane, 0);
+        // Lane 1 overlaps lane 0's destination, so lane 2 (disjoint) starts first.
+        let j2 = l.start().unwrap();
+        assert_eq!(j2.lane, 2);
+        assert!(l.start().is_none());
+        l.finish(&j0, Ok(()));
+        let j1 = l.start().unwrap();
+        assert_eq!(j1.lane, 1);
+        l.finish(&j2, Ok(()));
+        l.finish(&j1, Ok(()));
+
+        // RAW: MEMORY_SOURCE reading an active destination blocks until write finishes.
+        read_at(&mut l, 0, 0, 0x30_0000, 4096, 0x1_0000, 4096, 0);
+        read_at(&mut l, 1, MEMORY_SOURCE, 0x40_0000, 4096, 0x30_0800, 2048, 0);
+        l.submit(0, false);
+        l.submit(1, false);
+        let w = l.start().unwrap();
+        assert_eq!(w.lane, 0);
+        assert!(l.start().is_none());
+        l.finish(&w, Ok(()));
+        let r = l.start().unwrap();
+        assert_eq!(r.lane, 1);
+        l.finish(&r, Ok(()));
+
+        // WAR: write overlapping an active MEMORY_SOURCE read blocks until read finishes.
+        read_at(&mut l, 0, MEMORY_SOURCE, 0x50_0000, 4096, 0x60_0000, 4096, 0);
+        read_at(&mut l, 1, 0, 0x60_0800, 2048, 0x1_0000, 2048, 0);
+        l.submit(0, false);
+        l.submit(1, false);
+        let r2 = l.start().unwrap();
+        assert_eq!(r2.lane, 0);
+        assert!(l.start().is_none());
+        l.finish(&r2, Ok(()));
+        let w2 = l.start().unwrap();
+        assert_eq!(w2.lane, 1);
+        l.finish(&w2, Ok(()));
+    }
+
+    #[test]
+    fn page_destination_hazards_allow_disjoint_slices_and_block_overlaps() {
+        let mut l = lanes(STAGING);
+        l.lanes.insert(0, Lane::new(0, 64));
+        l.lanes.insert(1, Lane::new(0, 64));
+        l.lanes.insert(2, Lane::new(0, 64));
+        let list = 0x80_0000usize;
+        // Same page list, disjoint byte ranges within page 0: 0..4096 and 4096..8192.
+        read_at(&mut l, 0, PAGE_DESTINATION, list, 4096, 0x1_0000, 4096, 0);
+        read_at(&mut l, 1, PAGE_DESTINATION, list, 4096, 0x2_0000, 4096, 4096);
+        // Overlapping slice 2048..6144 conflicts with both.
+        read_at(&mut l, 2, PAGE_DESTINATION, list, 4096, 0x3_0000, 4096, 2048);
+        (0..=2).for_each(|id| l.submit(id, false));
+
+        let j0 = l.start().unwrap();
+        let j1 = l.start().unwrap();
+        assert_eq!((j0.lane, j1.lane), (0, 1));
+        assert!(l.start().is_none());
+        l.finish(&j0, Ok(()));
+        // Still blocked by j1 (4096..6144 overlaps).
+        assert!(l.start().is_none());
+        l.finish(&j1, Ok(()));
+        let j2 = l.start().unwrap();
+        assert_eq!(j2.lane, 2);
+        l.finish(&j2, Ok(()));
+    }
+
+    #[test]
+    fn same_lane_memory_source_and_page_destination_serialize() {
+        let mut l = lanes(STAGING);
+        l.lanes.insert(0, Lane::new(0, 64));
+        l.lanes.insert(1, Lane::new(0, 64));
+        read_at(&mut l, 0, PAGE_DESTINATION, 0x90_0000, 4096, 0x1_0000, 4096, 0);
+        read_at(&mut l, 0, MEMORY_SOURCE, 0xA0_0000, 4096, 0xB0_0000, 4096, 0);
+        // Independent lane still runs while lane 0 waits.
+        read_at(&mut l, 1, MEMORY_SOURCE, 0xC0_0000, 4096, 0xD0_0000, 4096, 0);
+        l.submit(0, false);
+        l.submit(1, false);
+
+        let j0 = l.start().unwrap();
+        assert_eq!(j0.lane, 0);
+        let j1 = l.start().unwrap();
+        assert_eq!(j1.lane, 1);
+        assert!(l.start().is_none());
+        l.finish(&j0, Ok(()));
+        let j0_next = l.start().unwrap();
+        assert_eq!(j0_next.lane, 0);
+        l.finish(&j1, Ok(()));
+        l.finish(&j0_next, Ok(()));
+    }
+
+    #[test]
+    fn raw_memory_source_overlapping_copy_succeeds() {
+        let plain = pattern(8192);
+        let mut buf = vec![0u8; 8192 + 128];
+        buf[..8192].copy_from_slice(&plain);
+        let (queue, array) = (new_queue(1), status_array(1));
+        let src = buf.as_ptr().cast();
+        let dst = unsafe { buf.as_mut_ptr().add(128).cast() };
+        enqueue(queue, &request(MEMORY_SOURCE, dst, 8192, src, 0, 8192));
+        enqueue_status(queue, array, 0);
+        void(queue, 0x30);
+        assert_eq!(wait(array, 0), S_OK);
+        assert_eq!(&buf[128..8192 + 128], &plain[..]);
     }
 }
