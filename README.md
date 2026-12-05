@@ -1,31 +1,6 @@
-# Creator message (04-12-2026)
+# Creator message (05-12-2026)
 
-Back on track. Fixes Series S black screen. Need to improve and test
-
-
-Previous Series X test from 02-12-2026. Data captured from the cell segment:
-
-Average FPS: 2.9. Average Ms: 340.0 ms
-P99: 1798.8
-Max Ms: 1741.1 ms
-Resolution: 2560x1440 -> 1920x1017
-Draws: 5912
-Disp: 4494
-VRAM Used/Budget: 6.8 GB / 7.1 GB
-GTT Used/Budget: 6.2 GB / 7.1 GB
-RAM Used/Budget: 12.2 GM / 16 GB
-CPU Game/PC: 209% / 19
-
-
-Specifications:
-
-Videocard: RTX 3070 8 GB
-CPU: AMD Ryzen 5 5600X 6-Core
-RAM: 16 GB
-Disc: SSD
-
-
-Final verdict: runs bad as hell
+I don't know what am I doing. Still runs bad as hell
 
 Now for the Gemini part of the Readme
 
