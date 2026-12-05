@@ -500,7 +500,10 @@ impl Workers {
                             q = queue.1.wait(q).unwrap_or_else(|e| e.into_inner());
                         }
                     };
-                    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| make(&dev, cache, &job))).unwrap_or_else(|_| Err("pipeline make panicked".into()));
+                    let r = {
+                        let _mem = crate::compilemem::enter(true);
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| make(&dev, cache, &job))).unwrap_or_else(|_| Err("pipeline make panicked".into()))
+                    };
                     umem::lockwait::lock(&done.0).unwrap_or_else(|e| e.into_inner()).push((job.id, job.n, r));
                     done.1.notify_all();
                 }

@@ -42,6 +42,7 @@ struct Push {
     flags: u32,
     ov_flags: u32,
     shadow_lift: f32,
+    sharpen: f32,
 }
 
 struct Inter {
@@ -216,12 +217,12 @@ impl Scale {
     }
 
     /// Records the dispatch (after the barrier that makes the source readable).
-    pub unsafe fn record(&self, cb: vk::CommandBuffer, src: (u32, u32), dst: (u32, u32), ov: Option<(u32, u32, u32)>, flags: u32, shadow_lift: f32) {
+    pub unsafe fn record(&self, cb: vk::CommandBuffer, src: (u32, u32), dst: (u32, u32), ov: Option<(u32, u32, u32)>, flags: u32, shadow_lift: f32, sharpen: f32) {
         let (ov_sz, ov_flags) = match ov {
             Some((ow, oh, of)) => ([ow as i32, oh as i32], of),
             None => ([0, 0], 0),
         };
-        let p = Push { src: [src.0 as i32, src.1 as i32], dst: [dst.0 as i32, dst.1 as i32], ov: ov_sz, flags, ov_flags, shadow_lift };
+        let p = Push { src: [src.0 as i32, src.1 as i32], dst: [dst.0 as i32, dst.1 as i32], ov: ov_sz, flags, ov_flags, shadow_lift, sharpen };
         unsafe {
             self.dev.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, self.pipe);
             self.dev.cmd_bind_descriptor_sets(cb, vk::PipelineBindPoint::COMPUTE, self.layout, 0, &[self.set], &[]);

@@ -93,6 +93,100 @@ fn address_range(flags: u64) -> (usize, usize) {
     (1 << 32, (1 << bits.min(TITLE_TOP_BITS as u64)) - 1)
 }
 
+static TITLE_SPARE: Mutex<usize> = Mutex::new(0);
+static LOW_SPARE: Mutex<usize> = Mutex::new(0);
+
+/// Reserves address space early (`VICTORY_TITLE_SPARE_MB` default 8192, `VICTORY_LOW_SPARE_MB`
+/// default 512) so third-party/driver allocations do not fragment the title's VA windows;
+/// released on demand if a title reservation initially fails.
+pub fn reserve_title_spare() {
+    reserve_low_spare();
+    const MEM_TOP_DOWN: u32 = 0x10_0000;
+    let mb = std::env::var("VICTORY_TITLE_SPARE_MB")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .unwrap_or(8192);
+    if mb == 0 {
+        return;
+    }
+    let (lowest, highest) = address_range(0);
+    let mut requirements = MEM_ADDRESS_REQUIREMENTS {
+        LowestStartingAddress: lowest as *mut c_void,
+        HighestEndingAddress: highest as *mut c_void,
+        Alignment: 0,
+    };
+    let mut parameter = MEM_EXTENDED_PARAMETER::default();
+    parameter.Anonymous1._bitfield = MemExtendedParameterAddressRequirements as u64;
+    parameter.Anonymous2.Pointer = (&raw mut requirements).cast();
+    // SAFETY: VA-only reservation; requirements outlive the call.
+    let at = unsafe {
+        VirtualAlloc2(
+            GetCurrentProcess(),
+            std::ptr::null(),
+            mb << 20,
+            MEM_RESERVE | MEM_TOP_DOWN,
+            PAGE_NOACCESS,
+            &mut parameter,
+            1,
+        )
+    };
+    if at.is_null() {
+        tracing::warn!(mb, error = %std::io::Error::last_os_error(), "title spare not reserved");
+        return;
+    }
+    *TITLE_SPARE.lock().unwrap_or_else(|e| e.into_inner()) = at as usize;
+    tracing::info!(mb, at = format_args!("{at:p}"), "address space kept for the title (VICTORY_TITLE_SPARE_MB)");
+}
+
+fn reserve_low_spare() {
+    let mb = std::env::var("VICTORY_LOW_SPARE_MB")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .unwrap_or(512);
+    if mb == 0 {
+        return;
+    }
+    let mut requirements = MEM_ADDRESS_REQUIREMENTS {
+        LowestStartingAddress: 0x1_0000 as *mut c_void,
+        HighestEndingAddress: u32::MAX as usize as *mut c_void,
+        Alignment: 0,
+    };
+    let mut parameter = MEM_EXTENDED_PARAMETER::default();
+    parameter.Anonymous1._bitfield = MemExtendedParameterAddressRequirements as u64;
+    parameter.Anonymous2.Pointer = (&raw mut requirements).cast();
+    // SAFETY: VA-only reservation below 4 GiB.
+    let at = unsafe {
+        VirtualAlloc2(
+            GetCurrentProcess(),
+            std::ptr::null(),
+            mb << 20,
+            MEM_RESERVE | 0x10_0000,
+            PAGE_NOACCESS,
+            &mut parameter,
+            1,
+        )
+    };
+    if at.is_null() {
+        tracing::warn!(mb, error = %std::io::Error::last_os_error(), "no address space below 4 GiB kept for the title (VICTORY_LOW_SPARE_MB)");
+        return;
+    }
+    *LOW_SPARE.lock().unwrap_or_else(|e| e.into_inner()) = at as usize;
+    tracing::info!(mb, at = format_args!("{at:p}"), "address space below 4 GiB kept for the title (VICTORY_LOW_SPARE_MB)");
+}
+
+fn release_title_spare() -> bool {
+    let mut freed = false;
+    for spare in [&TITLE_SPARE, &LOW_SPARE] {
+        let mut spare = spare.lock().unwrap_or_else(|e| e.into_inner());
+        if *spare != 0 {
+            // SAFETY: our own reservation, nothing committed inside.
+            freed |= unsafe { VirtualFree(*spare as *mut c_void, 0, MEM_RELEASE) } != 0;
+            *spare = 0;
+        }
+    }
+    freed
+}
+
 pub extern "system" fn XMemVirtualAlloc(
     base: *mut c_void,
     size: usize,
@@ -177,15 +271,13 @@ pub extern "system" fn XMemVirtualAlloc(
         kind
     };
     let alloc_protect = if lazy_gpu { PAGE_NOACCESS } else { protect };
-    // SAFETY: the title's own arguments, cleaned of console bits; the
-    // parameter points at `requirements`, which outlives the call.
-    let mut at = unsafe {
+    let mut allocate = |k: u32, p: u32| unsafe {
         VirtualAlloc2(
             GetCurrentProcess(),
             base,
             size,
-            alloc_kind,
-            alloc_protect,
+            k,
+            p,
             if constrained {
                 &mut parameter
             } else {
@@ -194,6 +286,10 @@ pub extern "system" fn XMemVirtualAlloc(
             constrained.into(),
         )
     };
+    let mut at = allocate(alloc_kind, alloc_protect);
+    if at.is_null() && base.is_null() && release_title_spare() {
+        at = allocate(alloc_kind, alloc_protect);
+    }
     if let Some(class) = given {
         super::memoutside::base_given(if at.is_null() { 4 } else { class }, size, kind & MEM_COMMIT != 0);
     }

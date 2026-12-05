@@ -91,6 +91,7 @@ pub enum Op {
     CopyBufferToImage(vk::Buffer, vk::Image, vk::ImageLayout, Vec<vk::BufferImageCopy>),
     CopyImageToBuffer(vk::Image, vk::ImageLayout, vk::Buffer, Vec<vk::BufferImageCopy>),
     CopyImage(vk::Image, vk::ImageLayout, vk::Image, vk::ImageLayout, Vec<vk::ImageCopy>),
+    BlitImage(vk::Image, vk::ImageLayout, vk::Image, vk::ImageLayout, Vec<vk::ImageBlit>, vk::Filter),
     ResolveImage(vk::Image, vk::ImageLayout, vk::Image, vk::ImageLayout, Vec<vk::ImageResolve>),
     ClearColor(vk::Image, vk::ImageLayout, vk::ClearColorValue, Vec<vk::ImageSubresourceRange>),
     ClearDepth(vk::Image, vk::ImageLayout, vk::ClearDepthStencilValue, Vec<vk::ImageSubresourceRange>),
@@ -503,6 +504,7 @@ pub unsafe fn replay(f: &Fns, cb: vk::CommandBuffer, op: &Op, bytes: &[u8]) {
             Op::CopyBufferToImage(s, i, l, r) => d.cmd_copy_buffer_to_image(cb, *s, *i, *l, r),
             Op::CopyImageToBuffer(i, l, s, r) => d.cmd_copy_image_to_buffer(cb, *i, *l, *s, r),
             Op::CopyImage(s, sl, t, tl, r) => d.cmd_copy_image(cb, *s, *sl, *t, *tl, r),
+            Op::BlitImage(s, sl, t, tl, r, f) => d.cmd_blit_image(cb, *s, *sl, *t, *tl, r, *f),
             Op::ResolveImage(s, sl, t, tl, r) => d.cmd_resolve_image(cb, *s, *sl, *t, *tl, r),
             Op::ClearColor(i, l, c, r) => d.cmd_clear_color_image(cb, *i, *l, c, r),
             Op::ClearDepth(i, l, c, r) => d.cmd_clear_depth_stencil_image(cb, *i, *l, c, r),
@@ -622,6 +624,9 @@ impl Tape {
     }
     pub unsafe fn cmd_copy_image(&self, cb: vk::CommandBuffer, s: vk::Image, sl: vk::ImageLayout, t: vk::Image, tl: vk::ImageLayout, r: &[vk::ImageCopy]) {
         direct_or_tape!(self, cb, self.f.dev.cmd_copy_image(cb, s, sl, t, tl, r), Op::CopyImage(s, sl, t, tl, r.to_vec()))
+    }
+    pub unsafe fn cmd_blit_image(&self, cb: vk::CommandBuffer, s: vk::Image, sl: vk::ImageLayout, t: vk::Image, tl: vk::ImageLayout, r: &[vk::ImageBlit], f: vk::Filter) {
+        direct_or_tape!(self, cb, self.f.dev.cmd_blit_image(cb, s, sl, t, tl, r, f), Op::BlitImage(s, sl, t, tl, r.to_vec(), f))
     }
     pub unsafe fn cmd_resolve_image(&self, cb: vk::CommandBuffer, s: vk::Image, sl: vk::ImageLayout, t: vk::Image, tl: vk::ImageLayout, r: &[vk::ImageResolve]) {
         direct_or_tape!(self, cb, self.f.dev.cmd_resolve_image(cb, s, sl, t, tl, r), Op::ResolveImage(s, sl, t, tl, r.to_vec()))
@@ -884,5 +889,15 @@ mod tests {
         assert!(matches!(ops[0], Op::BeginLabel(ref n, _) if n == "RP 1920x1080"));
         assert!(matches!(ops[1], Op::InsertLabel(ref n, _) if n == "op: draw pipe:0x1"));
         assert!(matches!(ops[2], Op::EndLabel));
+    }
+
+    #[test]
+    fn blit_image_op_records_in_order() {
+        let s = Store::default();
+        let cb = s.open();
+        let region = vk::ImageBlit::default();
+        s.push(cb, Op::BlitImage(vk::Image::from_raw(1), vk::ImageLayout::GENERAL, vk::Image::from_raw(2), vk::ImageLayout::GENERAL, vec![region], vk::Filter::LINEAR));
+        let ops = s.ops_of(cb);
+        assert!(matches!(ops[0], Op::BlitImage(_, vk::ImageLayout::GENERAL, _, vk::ImageLayout::GENERAL, ref r, vk::Filter::LINEAR) if r.len() == 1));
     }
 }

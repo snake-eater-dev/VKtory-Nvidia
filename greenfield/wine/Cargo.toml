@@ -22,4 +22,6 @@ min_max = "allow"
 undocumented_unsafe_blocks = "allow"
 
 [profile.release]
-debug = false
+debug = "line-tables-only"
+lto = "thin"
+codegen-units = 1

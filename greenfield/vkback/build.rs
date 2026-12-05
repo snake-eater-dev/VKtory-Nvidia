@@ -4,11 +4,56 @@
 //! did nothing in a worktree whose copy was older, without a sign (shore-jar: the clamp.comp fix; rule
 //! 3, one source). glslc (shaderc) with the flags the hand-made copies were made with: their bytes are
 //! identical (checked for all six, 2026-11-29).
+use std::collections::BTreeMap;
+use std::fmt::Write as _;
 use std::path::Path;
 use std::process::Command;
 
+#[derive(serde::Deserialize)]
+struct Locale {
+    tag: String,
+    #[serde(default)]
+    aliases: Vec<String>,
+    messages: BTreeMap<String, String>,
+}
+
+fn compile_locales(out: &str) {
+    let dir = Path::new("../../locales");
+    println!("cargo:rerun-if-changed={}", dir.display());
+    let mut files: Vec<_> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "json"))
+        .collect();
+    files.sort();
+    for path in &files {
+        println!("cargo:rerun-if-changed={}", path.display());
+    }
+    let locales: Vec<Locale> = files
+        .iter()
+        .map(|path| serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap())
+        .collect();
+    let english = locales.iter().position(|l| l.tag == "en").expect("missing English catalog");
+    let mut output = format!("const ENGLISH: usize = {english};\nconst CATALOGS: &[Catalog] = &[\n");
+    for locale in &locales {
+        writeln!(
+            output,
+            "Catalog {{ tag: {:?}, aliases: &{:?}, messages: &[",
+            locale.tag, locale.aliases
+        )
+        .unwrap();
+        for (key, text) in &locale.messages {
+            writeln!(output, "({key:?}, {text:?}),").unwrap();
+        }
+        output.push_str("]},\n");
+    }
+    output.push_str("];\n");
+    std::fs::write(Path::new(out).join("locales.rs"), output).unwrap();
+}
+
 fn main() {
     let out = std::env::var("OUT_DIR").unwrap();
+    compile_locales(&out);
     let glslc = std::env::var("GLSLC").unwrap_or_else(|_| "glslc".into());
     println!("cargo:rerun-if-env-changed=GLSLC");
     println!("cargo:rerun-if-changed=shaders");

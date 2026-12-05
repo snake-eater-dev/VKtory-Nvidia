@@ -305,6 +305,33 @@ pub fn builder_bounds() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_BVH_BOUNDS").is_none_or(|v| v != "0"))
 }
 
+/// Whether ray-tracing node tests answer "no hit" and read nothing
+/// (`VICTORY_BVH_NO_HIT=1`; never active with `VICTORY_BVH_BUILDER=1`).
+/// Part of the translation: the shader cache keys on it.
+pub fn bvh_no_hit() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        bvh_no_hit_for(
+            std::env::var_os("VICTORY_BVH_NO_HIT").as_deref(),
+            std::env::var_os("VICTORY_BVH_BUILDER").as_deref(),
+        )
+    })
+}
+
+/// Whether a ray's node test misses every node (`VICTORY_BVH_MISS=1`, unless `VICTORY_BVH_BUILDER=1`).
+/// Part of the translation: the shader cache keys on it.
+pub fn bvh_miss() -> bool {
+    lower::intersect::bvh_miss()
+}
+
+/// Pure decision for [`bvh_no_hit`], for testing.
+pub(crate) fn bvh_no_hit_for(
+    no_hit_env: Option<&std::ffi::OsStr>,
+    builder_env: Option<&std::ffi::OsStr>,
+) -> bool {
+    no_hit_env.is_some_and(|v| v == "1") && builder_env.is_none_or(|v| v != "1")
+}
+
 /// The clean-up passes that run over a translated program before it is
 /// written (`bitcode::opt`): a set of that module's pass bits. Every pass
 /// is exact, so the switch is for telling a translator fault from a
@@ -566,8 +593,10 @@ pub struct UserData {
 pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
     let h = blake3::hash(container);
     let id = u32::from_le_bytes(h.as_bytes()[..4].try_into().unwrap());
+    let hex16: String = h.as_bytes()[..8].iter().map(|b| format!("{b:02x}")).collect();
     CONTAINER_ID.with(|c| c.set(id));
-    let r = translate_any(container);
+    lower::intersect::note_program(container);
+    let r = lower::with_program(&hex16, || translate_any(container));
     CONTAINER_ID.with(|c| c.set(0));
     r
 }
@@ -1062,7 +1091,9 @@ fn widens_exec(native: &NativeProgram) -> bool {
 /// folds only containers holding one of the texts, `VICTORY_WAVE_FOLDED_SKIP=<text>,...`
 /// none that hold one. Unset, the skip list is [`UNFOLDED_BY_DEFAULT`]; set empty
 /// (`VICTORY_WAVE_FOLDED_SKIP=`), nothing is skipped.
-const UNFOLDED_BY_DEFAULT: &[&str] = &["lightAtlas"];
+/// The tiled shadow programs (`CS_ShadowRenderTiled*`) and hair shadow masks
+/// (`CS_GenerateShadowMasks_HairOnly`) also cost less unfolded on 32-lane hosts.
+const UNFOLDED_BY_DEFAULT: &[&str] = &["lightAtlas", "CS_ShadowRenderTiled", "CS_GenerateShadowMasks_HairOnly"];
 
 fn fold_named(c: &Container) -> bool {
     type Texts = std::sync::OnceLock<Option<Vec<String>>>;

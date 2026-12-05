@@ -235,11 +235,14 @@ impl Bits<'_> {
     }
 }
 
-/// A prefix code built like FFmpeg's `ff_vlc_init_from_lengths`: codes are
-/// handed out in table order, each the next free one of its length.
+const VLC_PRIMARY_BITS: usize = 11;
+const VLC_SUBTABLE_FLAG: u32 = 0x8000_0000;
+const VLC_SYM_BIAS: i32 = 128;
+
+/// Two-level O(1) prefix code decoder (11-bit primary table + subtables).
 struct Vlc {
-    /// Left-aligned code, length, symbol; sorted by code.
-    codes: Vec<(u32, u8, i32)>,
+    primary: [u32; 1 << VLC_PRIMARY_BITS],
+    sub: Vec<u32>,
 }
 
 impl Vlc {
@@ -250,15 +253,67 @@ impl Vlc {
             codes.push((code as u32, len, symbol));
             code += 1 << (32 - len);
         }
-        Vlc { codes }
+        let mut primary = [0u32; 1 << VLC_PRIMARY_BITS];
+        let mut sub = Vec::new();
+        let pack_leaf = |sym: i32, len: u8| -> u32 {
+            debug_assert!(len > 0 && len < 64);
+            let biased = sym + VLC_SYM_BIAS;
+            debug_assert!((0..0x0100_0000).contains(&biased));
+            (u32::from(len) << 24) | (biased as u32)
+        };
+        let n = codes.len();
+        let bucket_shift = 32 - VLC_PRIMARY_BITS;
+        let mut idx = 0usize;
+        for (p, slot) in primary.iter_mut().enumerate() {
+            let lo = (p as u64) << bucket_shift;
+            let hi = ((p + 1) as u64) << bucket_shift;
+            while idx + 1 < n && u64::from(codes[idx + 1].0) <= lo {
+                idx += 1;
+            }
+            let next_start = if idx + 1 < n { u64::from(codes[idx + 1].0) } else { 1u64 << 32 };
+            if next_start >= hi {
+                *slot = pack_leaf(codes[idx].2, codes[idx].1);
+                continue;
+            }
+            let mut j = idx;
+            let mut max_len = 0u8;
+            while j < n && u64::from(codes[j].0) < hi {
+                max_len = max_len.max(codes[j].1);
+                j += 1;
+            }
+            let sub_bits = usize::from(max_len) - VLC_PRIMARY_BITS;
+            let sub_len = 1usize << sub_bits;
+            let base = sub.len();
+            sub.resize(base + sub_len, 0);
+            let sub_shift = 32 - usize::from(max_len);
+            let mut k = idx;
+            while k < j {
+                let start = u64::from(codes[k].0).max(lo);
+                let end = if k + 1 < n { u64::from(codes[k + 1].0) } else { 1u64 << 32 }.min(hi);
+                let a = ((start - lo) >> sub_shift) as usize;
+                let b = ((end - lo) >> sub_shift) as usize;
+                let entry = pack_leaf(codes[k].2, codes[k].1);
+                sub[base + a..base + b].fill(entry);
+                k += 1;
+            }
+            *slot = VLC_SUBTABLE_FLAG | ((sub_bits as u32) << 24) | (base as u32);
+        }
+        Vlc { primary, sub }
     }
 
+    #[inline(always)]
     fn read(&self, bits: &mut Bits) -> i32 {
         let v = bits.peek32();
-        let i = self.codes.partition_point(|c| c.0 <= v) - 1;
-        let (_, len, symbol) = self.codes[i];
-        bits.pos += len as usize;
-        symbol
+        let p = (v >> (32 - VLC_PRIMARY_BITS)) as usize;
+        let mut e = self.primary[p];
+        if e & VLC_SUBTABLE_FLAG != 0 {
+            let sub_bits = (e >> 24) & 0x7f;
+            let base = (e & 0x00ff_ffff) as usize;
+            let idx = ((v << VLC_PRIMARY_BITS) >> (32 - sub_bits)) as usize;
+            e = self.sub[base + idx];
+        }
+        bits.pos += (e >> 24) as usize;
+        (e & 0x00ff_ffff) as i32 - VLC_SYM_BIAS
     }
 }
 
@@ -490,6 +545,14 @@ fn rotations() -> &'static [Rotations; 3] {
     })
 }
 
+const QUANT_MIN: i32 = -64;
+const QUANT_LEN: usize = 320;
+
+fn quant_table() -> &'static [f32; QUANT_LEN] {
+    static QUANT: OnceLock<[f32; QUANT_LEN]> = OnceLock::new();
+    QUANT.get_or_init(|| std::array::from_fn(|i| 10f32.powf((i as i32 + QUANT_MIN) as f32 / 20.0)))
+}
+
 /// `ff_sine_windows`: the rising half of a sine window of length `n`.
 fn sine_window(n: usize) -> Vec<f32> {
     (0..n)
@@ -639,6 +702,39 @@ impl Decoder {
     /// Forgets the overlap with earlier frames (a new stream or a seek).
     pub fn reset(&mut self) {
         self.ch = [Channel::new(), Channel::new()];
+    }
+
+    /// Overlap state carried between consecutive decoders on one voice chain.
+    pub fn carry(&self) -> Carry {
+        let mut samples = Vec::with_capacity(FRAME_SAMPLES / 2 * self.channels);
+        for i in 0..FRAME_SAMPLES / 2 {
+            for c in 0..self.channels {
+                samples.push(to_i16(self.ch[c].out[i]));
+            }
+        }
+        Carry {
+            block_len: [0, 1].map(|c| self.ch[c].prev_block_len as u16),
+            samples,
+        }
+    }
+
+    /// Resumes overlap state captured by [`Decoder::carry`].
+    pub fn resume(&mut self, carry: &Carry) -> bool {
+        if carry.samples.len() != FRAME_SAMPLES / 2 * self.channels {
+            return false;
+        }
+        self.reset();
+        for c in 0..self.channels {
+            let len = usize::from(carry.block_len[c]);
+            if !(MIN_SUBFRAME..=FRAME_SAMPLES).contains(&len) || !len.is_power_of_two() {
+                return false;
+            }
+            self.ch[c].prev_block_len = len;
+            for i in 0..FRAME_SAMPLES / 2 {
+                self.ch[c].out[i] = f32::from(carry.samples[i * self.channels + c]) / 32768.0;
+            }
+        }
+        true
     }
 
     /// Decodes one frame (`frame.data`, `frame.bits`) and appends
@@ -1085,13 +1181,17 @@ impl Decoder {
             let scale = 2.0 / subframe_len as f32 / 32768.0;
             let sfb = self.sfb_offsets[self.table_idx];
             let mut tmp = [0f32; FRAME_SAMPLES];
+            let quants = quant_table();
             for i in 0..self.channels_for_cur_subframe {
                 let ch = &mut self.ch[self.channel_indexes[i]];
                 let sf = ch.saved_scale_factors[ch.scale_factors];
                 for band in 0..self.num_bands {
                     let end = sfb[band + 1].min(subframe_len);
                     let exp = ch.quant_step - (ch.max_scale_factor - sf[band]) * ch.scale_factor_step;
-                    let quant = 10f32.powf(exp as f32 / 20.0);
+                    let quant = quants
+                        .get((exp - QUANT_MIN) as usize)
+                        .copied()
+                        .unwrap_or_else(|| 10f32.powf(exp as f32 / 20.0));
                     for (t, &c) in tmp[sfb[band]..end].iter_mut().zip(&ch.coeffs[sfb[band]..end]) {
                         *t = c * quant;
                     }
@@ -1176,9 +1276,41 @@ fn to_i16(v: f32) -> i16 {
     (v * 32768.0).round().clamp(-32768.0, 32767.0) as i16
 }
 
+/// What a [`Decoder`] carries from one frame into the next.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Carry {
+    pub block_len: [u16; 2],
+    pub samples: Vec<i16>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_carried_stream_goes_on_in_another_decoder() {
+        let mut first = Decoder::new(2, 48_000);
+        for c in 0..2 {
+            first.ch[c].prev_block_len = 256 >> c;
+            for i in 0..FRAME_SAMPLES / 2 {
+                first.ch[c].out[i] =
+                    ((i as f32 / 40.0).sin() * 0.5) * if c == 0 { 1.0 } else { -0.25 };
+            }
+        }
+        let carry = first.carry();
+        assert_eq!((carry.block_len, carry.samples.len()), ([256, 128], FRAME_SAMPLES));
+        let mut next = Decoder::new(2, 48_000);
+        assert!(next.resume(&carry));
+        assert_eq!((next.ch[0].prev_block_len, next.ch[1].prev_block_len), (256, 128));
+        let (mut a, mut b) = (Vec::new(), Vec::new());
+        first.flush(&mut a);
+        next.flush(&mut b);
+        assert!(a.iter().zip(&b).all(|(x, y)| x.abs_diff(*y) <= 1));
+        assert!(a.iter().any(|&s| s != 0));
+        assert!(!Decoder::new(1, 48_000).resume(&carry));
+        let bad = Carry { block_len: [100, 256], ..carry };
+        assert!(!Decoder::new(2, 48_000).resume(&bad));
+    }
 
     /// Writes `value` as `n` bits, MSB first, at bit `pos`.
     fn put_bits(data: &mut [u8], pos: usize, n: u32, value: u32) {

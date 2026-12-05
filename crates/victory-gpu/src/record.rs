@@ -107,6 +107,8 @@ pub enum Entry {
     BarrierGroupsFull = 49,
     ClearUavUint = 50,
     ClearUavFloat = 51,
+    ExternalUpscale = 52,
+    ExternalUpscalerDestroy = 53,
     // Queues.
     Execute = 100,
     Signal = 101,
@@ -168,7 +170,7 @@ impl Entry {
     /// The entry with the number `n`, for readers of the file.
     pub fn from_u16(n: u16) -> Option<Entry> {
         use Entry::*;
-        const ALL: [Entry; 91] = [
+        const ALL: [Entry; 93] = [
             ListClose, ListReset, Draw, DrawIndexed, Dispatch, CopyBufferRegion, CopyTextureRegion,
             CopyResource, Resolve, Topology, Viewports, Scissors, BlendFactor, StencilRef,
             SetPipeline, Barrier, Heaps, ComputeTable, GraphicsTable, ComputeConstant,
@@ -177,7 +179,7 @@ impl Entry {
             DepthBounds, Write32, Write64, WaitValue, WaitValue64, CopyTextureRegionX,
             CopyResourceX, DispatchMesh, QueryMark, ResolveQueries, DispatchX, DispatchMeshX, Sync,
             ListResetX, BarrierGroups, AllocateUpload, BarrierGroupsFull, ClearUavUint,
-            ClearUavFloat, Execute, Signal, Wait, Present, CopyPageMappings,
+            ClearUavFloat, ExternalUpscale, ExternalUpscalerDestroy, Execute, Signal, Wait, Present, CopyPageMappings,
             CopyPageMappingsRanges, CreateQueue, CreateQueueX, CreateAllocator,
             CreateList, CreateListX,
             CreateFence, CreateQueryHeap, CreateSignature, CreateRoot, CreateDescriptorHeap,
@@ -545,6 +547,47 @@ pub(crate) fn barrier_groups(list: *const (), count: u32, groups: *const u8) {
 /// address it returned.
 pub(crate) fn upload_given(list: *const (), size: u64, alignment: u64, at: u64) {
     call!(Entry::AllocateUpload, list, size, alignment, at);
+}
+
+/// Records a FidelityFX external upscale dispatch (`ExternalUpscale = 52`) on `list`.
+#[allow(clippy::too_many_arguments)]
+pub fn external_upscale(
+    list: *const (),
+    context: u64,
+    color: u64,
+    depth: u64,
+    mvec: u64,
+    exposure: u64,
+    reactive: u64,
+    output: u64,
+    render_size: [u32; 2],
+    output_size: [u32; 2],
+    jitter: [f32; 2],
+    motion_scale: [f32; 2],
+    near: f32,
+    far: f32,
+    fov_y: f32,
+    sharpness: f32,
+    frame_ms: f32,
+    pre_exposure: f32,
+    reset: u8,
+    flags: u32,
+) {
+    let _u = record_call(
+        Entry::ExternalUpscale,
+        list,
+        &[
+            &context, &color, &depth, &mvec, &exposure, &reactive, &output,
+            &render_size[0], &render_size[1], &output_size[0], &output_size[1],
+            &jitter[0], &jitter[1], &motion_scale[0], &motion_scale[1],
+            &near, &far, &fov_y, &sharpness, &frame_ms, &pre_exposure, &reset, &flags,
+        ],
+    );
+}
+
+/// Records destruction of a FidelityFX external upscaler context (`ExternalUpscalerDestroy = 53`).
+pub fn external_upscaler_destroy(context: u64) {
+    let _ = record_call(Entry::ExternalUpscalerDestroy, std::ptr::null(), &[&context]);
 }
 
 

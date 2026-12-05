@@ -6,7 +6,8 @@
 //! tool's settings and the environment's switches applied: everything a translation made by this
 //! process environment depends on besides the container. vkback keys its shader cache on it
 //! (`shader::cache_folder`), so every switch the translator reads is in the key (audit A24).
-use std::{fmt::Write as _, fs, path::PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use std::{fmt::Write as _, fs, io::Write as _, path::PathBuf};
 use rayon::prelude::*;
 use victory_shader::{HwStage, RootType};
 use victory_shader::emit::{self, HostShader};
@@ -86,25 +87,49 @@ fn main() {
         return;
     }
     let (inp, out) = (PathBuf::from(first), PathBuf::from(a.next().unwrap()));
+    let progress = std::env::var_os("VKB_PROGRESS").is_some_and(|v| v == "1");
+    let jobs = std::env::var("VKB_PRELOAD_JOBS")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|&n| n > 0);
     let files: Vec<_> = fs::read_dir(&inp).unwrap().filter_map(|e| e.ok()).map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "bin")).collect();
-    let results: Vec<(String, String, Result<(), String>)> = files.par_iter().map(|p| {
-        let name = p.file_stem().unwrap().to_string_lossy().to_string();
-        let (stage, hash) = name.split_once('-').map(|(s, h)| (s.to_string(), h.to_string())).unwrap_or_default();
-        let bytes = fs::read(p).unwrap();
-        let r = std::panic::catch_unwind(|| emit::translate(&bytes));
-        let r = match r {
-            Ok(Ok(h)) => {
-                let d = out.join(stage_name(h.stage));
-                fs::create_dir_all(&d).unwrap();
-                fs::write(d.join(format!("{hash}.dxil")), &h.dxil).unwrap();
-                fs::write(d.join(format!("{hash}.meta.json")), meta(&h, cs_threads(&bytes))).unwrap();
-                Ok(())
+    let total = files.len();
+    if progress && total > 0 {
+        println!("PROGRESS translate 0 {total}");
+        let _ = std::io::stdout().flush();
+    }
+    let done = AtomicUsize::new(0);
+    let run_translate = || -> Vec<(String, String, Result<(), String>)> {
+        files.par_iter().map(|p| {
+            let name = p.file_stem().unwrap().to_string_lossy().to_string();
+            let (stage, hash) = name.split_once('-').map(|(s, h)| (s.to_string(), h.to_string())).unwrap_or_default();
+            let bytes = fs::read(p).unwrap();
+            let r = std::panic::catch_unwind(|| emit::translate(&bytes));
+            let r = match r {
+                Ok(Ok(h)) => {
+                    let d = out.join(stage_name(h.stage));
+                    fs::create_dir_all(&d).unwrap();
+                    fs::write(d.join(format!("{hash}.dxil")), &h.dxil).unwrap();
+                    fs::write(d.join(format!("{hash}.meta.json")), meta(&h, cs_threads(&bytes))).unwrap();
+                    Ok(())
+                }
+                Ok(Err(e)) => Err(format!("{e}")),
+                Err(_) => Err("PANIC".to_string()),
+            };
+            if progress {
+                let n = done.fetch_add(1, Relaxed) + 1;
+                if n % 64 == 0 || n == total {
+                    println!("PROGRESS translate {n} {total}");
+                    let _ = std::io::stdout().flush();
+                }
             }
-            Ok(Err(e)) => Err(format!("{e}")),
-            Err(_) => Err("PANIC".to_string()),
-        };
-        (hash, stage, r)
-    }).collect();
+            (hash, stage, r)
+        }).collect()
+    };
+    let results = match jobs.and_then(|n| rayon::ThreadPoolBuilder::new().num_threads(n).build().ok()) {
+        Some(pool) => pool.install(run_translate),
+        None => run_translate(),
+    };
     let mut tsv = String::new();
     let (mut ok, mut bad) = (0, 0);
     for (h, s, r) in &results { match r { Ok(()) => ok += 1, Err(e) => { bad += 1; writeln!(tsv, "{h}\t{s}\t{}", e.replace('\n', " ")).unwrap(); } } }

@@ -54,10 +54,19 @@ impl VulkanBackend {
 
     /// Whether pipeline `id` is on the skip list (by id or by one of its shaders' hashes).
     pub(crate) fn skip_listed(&self, id: u64) -> bool {
-        if self.skip_pipes.is_empty() {
+        if self.skip_pipes.is_empty() && self.skip_hashes.is_empty() {
             return false;
         }
-        self.skip_pipes.contains(&format!("{id:x}"))
-            || self.pipelines.get(&id).is_some_and(|p| p.shaders.iter().any(|(_, i)| self.cfg.shaders.get(*i as usize).is_some_and(|x| self.skip_pipes.contains(&x.1.to_ascii_lowercase()))))
+        if self.skip_pipes.contains(&format!("{id:x}")) {
+            return true;
+        }
+        self.pipelines.get(&id).is_some_and(|p| {
+            p.shaders.iter().any(|(_, i)| {
+                self.cfg.shaders.get(*i as usize).is_some_and(|x| {
+                    let h = x.1.to_ascii_lowercase();
+                    self.skip_pipes.contains(&h) || self.skip_hashes.contains(&h)
+                })
+            })
+        })
     }
 }

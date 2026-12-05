@@ -51,7 +51,62 @@ pub fn load_startup_env() -> Option<PathBuf> {
         }
     }
     translate_menu_res();
+    translate_menu_rt();
+    translate_menu_dlss();
     Some(p)
+}
+
+/// Applies `VICTORY_MENU_DLSS` (`off|quality|balanced|performance|ultraperformance|dlaa`) so both
+/// `VICTORY_DLSS=1` and `VICTORY_DLSS_MODE=<mode>` are set consistently before device creation.
+pub fn translate_menu_dlss() {
+    let Ok(mode) = std::env::var("VICTORY_MENU_DLSS") else { return };
+    let clean = mode.trim().to_ascii_lowercase();
+    // SAFETY: called during startup before worker threads spawn.
+    unsafe {
+        if clean.is_empty() || clean == "off" || clean == "0" {
+            std::env::remove_var("VICTORY_DLSS");
+            std::env::remove_var("VICTORY_DLSS_MODE");
+        } else {
+            if std::env::var_os("VICTORY_DLSS").is_none_or(|v| v.is_empty()) {
+                std::env::set_var("VICTORY_DLSS", "1");
+            }
+            if std::env::var_os("VICTORY_DLSS_MODE").is_none_or(|v| v.is_empty()) {
+                std::env::set_var("VICTORY_DLSS_MODE", &clean);
+            }
+        }
+    }
+}
+
+/// Applies `VICTORY_MENU_RT` (`on` | `software` | `off`, default `on`) so RT toggles match
+/// before Vulkan backend and shader translation initialize.
+pub fn translate_menu_rt() {
+    let mode = std::env::var("VICTORY_MENU_RT")
+        .ok()
+        .map(|s| s.trim().to_ascii_lowercase());
+    let off = matches!(mode.as_deref(), Some("off" | "0" | "false"));
+    // SAFETY: startup main thread before spawning worker threads.
+    unsafe {
+        if off {
+            if std::env::var_os("VKB_RT_OFF").is_none_or(|v| v.is_empty()) {
+                std::env::set_var("VKB_RT_OFF", "1");
+            }
+            if std::env::var_os("VICTORY_BVH_MISS").is_none_or(|v| v.is_empty()) {
+                std::env::set_var("VICTORY_BVH_MISS", "1");
+            }
+            std::env::remove_var("VICTORY_BVH_BUILDER");
+            if std::env::var_os("VICTORY_SHADOW_LIFT").is_none_or(|v| v.is_empty()) {
+                std::env::set_var("VICTORY_SHADOW_LIFT", "25");
+            }
+        } else {
+            if std::env::var_os("VICTORY_BVH_BUILDER").is_none_or(|v| v.is_empty()) {
+                std::env::set_var("VICTORY_BVH_BUILDER", "1");
+            }
+            if matches!(mode.as_deref(), Some("on" | "software" | "1" | "true")) {
+                std::env::remove_var("VKB_RT_OFF");
+                std::env::remove_var("VICTORY_BVH_MISS");
+            }
+        }
+    }
 }
 
 fn translate_menu_res() {

@@ -38,12 +38,27 @@ fn main() {
         std::process::exit(2);
     };
     let r = match args.first().map(String::as_str) {
-        Some("seed") if args.len() > 1 => seed(&store, &args[1..]),
+        Some("seed") if args.len() > 1 => {
+            let mut mark_all = false;
+            let mut dirs = Vec::new();
+            for a in &args[1..] {
+                if a == "--wanted" {
+                    mark_all = true;
+                } else {
+                    dirs.push(a.clone());
+                }
+            }
+            if dirs.is_empty() {
+                eprintln!("usage: vk-store seed [--wanted] <dir>...");
+                std::process::exit(2);
+            }
+            seed(&store, &dirs, mark_all)
+        }
         Some("warm") if args.len() <= 2 => warm(&store),
         Some("import") => import(&store, &args[1..]),
         Some("stat") => stat(&store, args.get(1).is_some_and(|a| a == "--check")),
         _ => {
-            eprintln!("usage: vk-store warm | vk-store seed <dir>... | vk-store import [<cache folder>... | -] | vk-store stat [--check]");
+            eprintln!("usage: vk-store warm | vk-store seed [--wanted] <dir>... | vk-store import [<cache folder>... | -] | vk-store stat [--check]");
             std::process::exit(2);
         }
     };
@@ -90,7 +105,7 @@ impl Batch {
     }
 }
 
-fn seed(store: &Path, dirs: &[String]) -> Result<(), String> {
+fn seed(store: &Path, dirs: &[String], mark_all: bool) -> Result<(), String> {
     let t0 = std::time::Instant::now();
     let mut out = Batch::new(&shaderstore::source_path(store), Kind::Source)?;
     let mut stage_of: HashMap<String, String> = out.db.containers()?.into_iter().map(|(st, h, _)| (h, st)).collect();
@@ -115,6 +130,9 @@ fn seed(store: &Path, dirs: &[String]) -> Result<(), String> {
             if in_containers {
                 if let Some((st, h)) = container_name(&fname) {
                     seen_files += 1;
+                    if mark_all {
+                        translated.insert(h.to_owned());
+                    }
                     if !stage_of.contains_key(h) {
                         if let Ok(code) = std::fs::read(e.path()) {
                             let n = code.len();

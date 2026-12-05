@@ -1229,6 +1229,57 @@ impl Live {
                     }
                     self.be.clear_uav_float(resource, desc, values, &rects)
                 }
+                Call::ExternalUpscale {
+                    context,
+                    color,
+                    depth,
+                    mvec,
+                    exposure,
+                    reactive,
+                    output,
+                    render,
+                    output_size,
+                    jitter,
+                    motion_scale,
+                    near,
+                    far,
+                    fov_y,
+                    sharpness,
+                    frame_ms,
+                    pre_exposure,
+                    reset,
+                    flags,
+                } => {
+                    for id in [color, depth, mvec, exposure, reactive, output] {
+                        if id != 0 {
+                            self.obj(id, seq);
+                        }
+                    }
+                    self.be.external_upscale(
+                        context,
+                        color,
+                        depth,
+                        mvec,
+                        exposure,
+                        reactive,
+                        output,
+                        render,
+                        output_size,
+                        jitter,
+                        motion_scale,
+                        near,
+                        far,
+                        fov_y,
+                        sharpness,
+                        frame_ms,
+                        pre_exposure,
+                        reset != 0,
+                        flags,
+                    );
+                }
+                Call::ExternalUpscalerDestroy { context } => {
+                    self.be.external_upscaler_destroy(context);
+                }
                 Call::ExecuteIndirect { signature, max, args, offset, count, count_offset } => {
                     self.obj(signature, seq);
                     self.obj(args, seq);

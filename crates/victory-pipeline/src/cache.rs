@@ -1,7 +1,9 @@
+use std::collections::HashMap;
 use std::fs::File;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, Result};
@@ -24,6 +26,47 @@ impl CacheKey {
 
     pub fn to_hex(&self) -> String {
         self.0.to_hex().to_string()
+    }
+}
+
+/// Only in-flight keys occupy the registry; a cache hit never takes this lock.
+type Gate = Mutex<()>;
+type Gates = HashMap<PathBuf, Weak<Gate>>;
+
+fn gates() -> &'static Mutex<Gates> {
+    static GATES: OnceLock<Mutex<Gates>> = OnceLock::new();
+    GATES.get_or_init(Mutex::default)
+}
+
+/// Per-output lease so identical concurrent misses share one conversion.
+struct Flight {
+    path: PathBuf,
+    gate: Option<Arc<Gate>>,
+}
+
+impl Flight {
+    fn acquire(path: &Path) -> Self {
+        let mut entries = gates().lock().unwrap_or_else(|e| e.into_inner());
+        let gate = entries.get(path).and_then(Weak::upgrade).unwrap_or_else(|| {
+            let gate = Arc::new(Mutex::new(()));
+            entries.insert(path.to_owned(), Arc::downgrade(&gate));
+            gate
+        });
+        Self { path: path.to_owned(), gate: Some(gate) }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.gate.as_ref().expect("live lease").lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+impl Drop for Flight {
+    fn drop(&mut self) {
+        let mut entries = gates().lock().unwrap_or_else(|e| e.into_inner());
+        drop(self.gate.take());
+        if entries.get(&self.path).is_some_and(|gate| gate.strong_count() == 0) {
+            entries.remove(&self.path);
+        }
     }
 }
 
@@ -64,6 +107,13 @@ impl Cache {
         {
             tracing::trace!(converter = converter.id(), key = %key.to_hex(), "cache hit");
             touch(&path, &meta);
+            return Ok(path);
+        }
+        let gate_path = std::fs::canonicalize(&self.root)?
+            .join(path.strip_prefix(&self.root).expect("cache key is under root"));
+        let flight = Flight::acquire(&gate_path);
+        let _guard = flight.lock();
+        if std::fs::metadata(&path).is_ok_and(|m| m.is_file()) {
             return Ok(path);
         }
         let output = converter

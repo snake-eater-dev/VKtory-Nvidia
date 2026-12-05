@@ -1,10 +1,7 @@
-//! Static page definitions, setting metadata, and 3-line descriptions for the F1 Vulkan Settings Menu.
+//! Page tabs, localized row definitions, and settings keys for the F1 Vulkan Settings Menu.
 
-use super::settings::{
-    SEC_GRAPHS, SEC_MEMORY, SEC_SYSTEM, SEC_TIMING, SEC_VULKAN,
-};
+use super::i18n::text_or_key as tr;
 
-/// Tabs along the top of the F1 Settings Menu.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Page {
     Picture = 0,
@@ -28,30 +25,42 @@ impl Page {
     ];
 
     pub fn label(self) -> &'static str {
-        match self {
-            Page::Picture => "PICTURE",
-            Page::Vulkan => "VULKAN / PERF",
-            Page::Display => "DISPLAY & HUD",
-            Page::StatsPanel => "STATS PANEL",
-            Page::Controls => "CONTROLS",
-            Page::Tools => "TOOLS",
-            Page::Advanced => "ADVANCED",
+        let key = match self {
+            Page::Picture => "menu.tab.picture",
+            Page::Vulkan => "menu.tab.vulkan",
+            Page::Display => "menu.tab.display",
+            Page::StatsPanel => "menu.tab.stats",
+            Page::Controls => "menu.tab.controls",
+            Page::Tools => "menu.tab.tools",
+            Page::Advanced => "menu.tab.advanced",
+        };
+        let t = tr(key);
+        if t == key {
+            match self {
+                Page::Picture => "PICTURE",
+                Page::Vulkan => "VULKAN",
+                Page::Display => "DISPLAY",
+                Page::StatsPanel => "STATS PANEL",
+                Page::Controls => "CONTROLS",
+                Page::Tools => "TOOLS",
+                Page::Advanced => "ADVANCED",
+            }
+        } else {
+            t
         }
     }
 }
 
-/// How an item behaves when activated or cycled.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ItemKind {
     Preset,
     OptionList,
+    Toggle,
     AdapterPicker,
-    PanelSection(u8),
     BindRow(usize),
     Action(u8),
 }
 
-/// Special action IDs on the TOOLS page.
 pub const ACT_PRELOAD_SHADERS: u8 = 1;
 pub const ACT_CLEAR_CACHE: u8 = 2;
 pub const ACT_EXPORT_SAVE: u8 = 3;
@@ -59,8 +68,8 @@ pub const ACT_IMPORT_SAVE: u8 = 4;
 pub const ACT_RESET_DEFAULTS: u8 = 5;
 pub const ACT_RESTART_NOW: u8 = 6;
 pub const ACT_CLOSE_NOW: u8 = 7;
+pub const ACT_AUTODETECT: u8 = 8;
 
-/// Metadata for a single row in the F1 menu.
 #[derive(Clone, Copy)]
 pub struct MenuItem {
     pub label: &'static str,
@@ -72,130 +81,166 @@ pub struct MenuItem {
     pub desc: [&'static str; 3],
 }
 
-const OPT_ON_OFF_DEF_OFF: &[(&str, &str)] = &[("0", "OFF"), ("1", "ON")];
-const OPT_ON_OFF_DEF_ON: &[(&str, &str)] = &[("1", "ON"), ("0", "OFF")];
+impl MenuItem {
+    pub fn display_label(&self) -> String {
+        let t = tr(self.label);
+        if t == self.label && self.label.contains('.') {
+            self.label.rsplit('.').next().unwrap_or(self.label).replace('_', " ").to_ascii_uppercase()
+        } else {
+            t.to_owned()
+        }
+    }
+
+    pub fn display_desc(&self) -> Vec<String> {
+        self.desc
+            .iter()
+            .filter(|s| !s.is_empty())
+            .map(|s| {
+                let t = tr(s);
+                t.to_owned()
+            })
+            .collect()
+    }
+}
+
+const OPT_ON_OFF_DEF_OFF: &[(&str, &str)] = &[("0", "menu.value.off"), ("1", "menu.value.on")];
+const OPT_ON_OFF_DEF_ON: &[(&str, &str)] = &[("1", "menu.value.on"), ("0", "menu.value.off")];
 
 static PICTURE_ITEMS: &[MenuItem] = &[
     MenuItem {
-        label: "GRAPHICS PRESET",
+        label: "menu.item.preset",
         env_key: "",
         default_val: "CUSTOM",
         options: &[],
         live: false,
         kind: ItemKind::Preset,
-        desc: [
-            "Quick-apply a tested console profile, resolution target, FPS cap,",
-            "and Vulkan recording configuration in one click.",
-            "Switching individual options afterwards keeps your custom mix.",
-        ],
+        desc: ["menu.help.preset.1", "menu.help.preset.2", "menu.help.preset.3"],
     },
     MenuItem {
-        label: "CONSOLE PROFILE",
+        label: "menu.item.console",
         env_key: "VICTORY_MENU_CONSOLE",
         default_val: "series-x",
         options: &[("series-x", "XBOX SERIES X"), ("series-s", "XBOX SERIES S")],
         live: false,
         kind: ItemKind::OptionList,
-        desc: [
-            "Selects whether the title sees Series X or Series S memory budgets",
-            "and internal rendering presets. Series S cuts shadow & LOD costs.",
-            "Takes effect after restarting the game.",
-        ],
+        desc: ["menu.help.console.1", "menu.help.console.2", "menu.help.console.3"],
     },
     MenuItem {
-        label: "RENDER RESOLUTION",
+        label: "menu.item.render_resolution",
         env_key: "VICTORY_MENU_RES",
         default_val: "native",
         options: &[
-            ("native", "NATIVE / AUTO"),
-            ("720p", "1280 x 720 (720P)"),
-            ("1080p", "1920 x 1080 (1080P)"),
-            ("1440p", "2560 x 1440 (1440P)"),
-            ("4k", "3840 x 2160 (4K)"),
+            ("native", "menu.option.resolution.native"),
+            ("720p", "1280x720 (720P)"),
+            ("1080p", "1920x1080 (1080P)"),
+            ("1440p", "2560x1440 (1440P)"),
+            ("4k", "3840x2160 (4K)"),
+        ],
+        live: false,
+        kind: ItemKind::OptionList,
+        desc: ["menu.help.render_resolution.1", "menu.help.render_resolution.2", "menu.help.render_resolution.3"],
+    },
+    MenuItem {
+        label: "menu.item.dlss",
+        env_key: "VICTORY_MENU_DLSS",
+        default_val: "off",
+        options: &[
+            ("off", "menu.value.off"),
+            ("quality", "QUALITY"),
+            ("balanced", "BALANCED"),
+            ("performance", "PERFORMANCE"),
+            ("ultraperformance", "ULTRA PERFORMANCE"),
+            ("dlaa", "DLAA"),
         ],
         live: false,
         kind: ItemKind::OptionList,
         desc: [
-            "Target internal render scale patched at startup before display",
-            "buffers allocate. Lowering resolution reduces GPU frame time & VRAM.",
-            "Takes effect after restarting the game.",
+            "Selects NVIDIA Streamline DLSS Super Resolution quality tier.",
+            "Takes effect on next launch when Streamline DLLs are installed.",
+            "",
         ],
     },
     MenuItem {
-        label: "FRAME RATE CAP",
+        label: "menu.item.sharpening",
+        env_key: "VICTORY_SHARPEN",
+        default_val: "0",
+        options: &[("0", "0% (OFF)"), ("20", "20%"), ("40", "40%"), ("60", "60%"), ("80", "80%"), ("100", "100%")],
+        live: true,
+        kind: ItemKind::OptionList,
+        desc: [
+            "Applies 5-tap contrast-adaptive sharpening in the Vulkan present shader.",
+            "Toggles and adjusts live with zero restart.",
+            "",
+        ],
+    },
+    MenuItem {
+        label: "menu.item.ray_tracing",
+        env_key: "VICTORY_MENU_RT",
+        default_val: "on",
+        options: &[("on", "ON (SOFTWARE RT)"), ("off", "OFF (FASTER)")],
+        live: false,
+        kind: ItemKind::OptionList,
+        desc: ["menu.help.ray_tracing.1", "menu.help.ray_tracing.2", "menu.help.ray_tracing.3"],
+    },
+    MenuItem {
+        label: "menu.item.frame_rate_cap",
         env_key: "VICTORY_MENU_FPS",
         default_val: "60",
-        options: &[("none", "NONE (UNCAPPED)"), ("120", "120 FPS"), ("60", "60 FPS"), ("30", "30 FPS")],
+        options: &[("none", "menu.value.none"), ("120", "120 FPS"), ("60", "60 FPS"), ("30", "30 FPS")],
         live: true,
         kind: ItemKind::OptionList,
-        desc: [
-            "Paces the title clock immediately with zero restart needed.",
-            "60 FPS gives steady frame times; NONE lets Vulkan run as fast",
-            "as your GPU & CPU recording threads can push frames.",
-        ],
+        desc: ["menu.help.frame_rate_cap.1", "menu.help.frame_rate_cap.2", "menu.help.frame_rate_cap.3"],
     },
     MenuItem {
-        label: "SHADOW LIFT",
+        label: "menu.item.gray_shadow_lift",
         env_key: "VICTORY_SHADOW_LIFT",
         default_val: "0",
-        options: &[("0", "0% (OFF)"), ("15", "15%"), ("30", "30%"), ("50", "50%"), ("75", "75%"), ("100", "100% (MAX)")],
+        options: &[("0", "0% (OFF)"), ("15", "15%"), ("30", "30%"), ("50", "50%"), ("75", "75%"), ("100", "100%")],
         live: true,
         kind: ItemKind::OptionList,
-        desc: [
-            "Lifts crushed near-black shadows in the Vulkan present compute",
-            "shader without washing out highlights or midtones.",
-            "Applies live every frame cleanly in linear-encoded display space.",
-        ],
+        desc: ["menu.help.gray_shadow_lift.1", "menu.help.gray_shadow_lift.2", "menu.help.gray_shadow_lift.3"],
     },
     MenuItem {
-        label: "SKIP INTRO MOVIES",
+        label: "menu.item.skip_bink_movies",
         env_key: "VICTORY_SKIP_MOVIES",
         default_val: "0",
         options: OPT_ON_OFF_DEF_OFF,
         live: false,
-        kind: ItemKind::OptionList,
-        desc: [
-            "Skips publisher and intro Bink videos at launch so the title boots",
-            "straight toward menus and saves.",
-            "Takes effect on next launch.",
-        ],
+        kind: ItemKind::Toggle,
+        desc: ["menu.help.skip_bink_movies.1", "menu.help.skip_bink_movies.2", "menu.help.skip_bink_movies.3"],
     },
 ];
 
 static VULKAN_ITEMS: &[MenuItem] = &[
     MenuItem {
-        label: "GPU ADAPTER",
+        label: "menu.item.gpu",
         env_key: "VICTORY_ADAPTER",
         default_val: "",
         options: &[],
         live: false,
         kind: ItemKind::AdapterPicker,
-        desc: [
-            "Picks which Vulkan physical device runs the renderer on launch.",
-            "AUTO prefers the discrete NVIDIA/AMD GPU over integrated graphics.",
-            "Takes effect after restarting the game.",
-        ],
+        desc: ["menu.help.gpu.1", "menu.help.gpu.2", "menu.help.gpu.3"],
     },
     MenuItem {
-        label: "PRESENT MODE",
+        label: "menu.item.present_mode",
         env_key: "VKB_PRESENT_MODE",
         default_val: "auto",
         options: &[
-            ("auto", "AUTO (LOW LATENCY)"),
-            ("immediate", "IMMEDIATE (TEAR / FASTEST)"),
-            ("mailbox", "MAILBOX (FAST VSYNC)"),
-            ("fifo", "FIFO (VSYNC)"),
+            ("auto", "menu.option.pm.auto"),
+            ("immediate", "menu.option.pm.immediate"),
+            ("mailbox", "menu.option.pm.mailbox"),
+            ("fifo", "menu.option.pm.fifo"),
         ],
         live: true,
         kind: ItemKind::OptionList,
         desc: [
             "Rebuilds the Vulkan swapchain live with zero restart.",
-            "IMMEDIATE drops latency to minimum; MAILBOX eliminates tearing;",
-            "FIFO locks swaps strictly to monitor refresh.",
+            "IMMEDIATE drops latency; MAILBOX avoids tearing; FIFO locks VSync.",
+            "",
         ],
     },
     MenuItem {
-        label: "RECORDING THREADS",
+        label: "menu.item.rec_threads",
         env_key: "VKB_REC_THREADS",
         default_val: "3",
         options: &[("1", "1"), ("2", "2"), ("3", "3"), ("4", "4"), ("6", "6"), ("8", "8")],
@@ -203,29 +248,29 @@ static VULKAN_ITEMS: &[MenuItem] = &[
         kind: ItemKind::OptionList,
         desc: [
             "Worker threads recording console command lists into Vulkan buffers.",
-            "Watch RECORD BUSY in F3: 3-4 threads works well on 6-8 core CPUs.",
             "Applies live immediately via vkback runtime switches.",
+            "",
         ],
     },
     MenuItem {
-        label: "POOL TRIM INTERVAL",
+        label: "menu.item.pool_trim",
         env_key: "VKB_POOL_TRIM_MS",
         default_val: "1000",
-        options: &[("0", "0 MS (EVERY RETIRE)"), ("250", "250 MS"), ("500", "500 MS"), ("1000", "1000 MS"), ("2500", "2500 MS")],
+        options: &[("0", "0 MS"), ("250", "250 MS"), ("500", "500 MS"), ("1000", "1000 MS"), ("2500", "2500 MS")],
         live: true,
         kind: ItemKind::OptionList,
         desc: [
             "Interval between Vulkan command-pool memory trims under load.",
-            "1000 ms avoids frequent driver overhead while keeping memory tidy.",
             "Applies live immediately via vkback runtime switches.",
+            "",
         ],
     },
     MenuItem {
-        label: "VRAM BUDGET CAP",
+        label: "menu.item.video_memory_limit",
         env_key: "VICTORY_VRAM_BUDGET_MB",
         default_val: "",
         options: &[
-            ("", "AUTO (DRIVER)"),
+            ("", "AUTO"),
             ("4096", "4096 MB"),
             ("6144", "6144 MB"),
             ("7168", "7168 MB"),
@@ -234,477 +279,206 @@ static VULKAN_ITEMS: &[MenuItem] = &[
         ],
         live: false,
         kind: ItemKind::OptionList,
-        desc: [
-            "Caps the device-local VRAM budget seen by vkback texture residency.",
-            "Set 6144-7168 MB on 8 GB cards to keep spare headroom for swapchain.",
-            "Takes effect on next launch.",
-        ],
+        desc: ["menu.help.video_memory_limit.1", "menu.help.video_memory_limit.2", "menu.help.video_memory_limit.3"],
     },
     MenuItem {
-        label: "FRAME INTERVAL DRAWS",
+        label: "menu.item.interval_draws",
         env_key: "VICTORY_FRAME_INTERVAL_DRAWS",
         default_val: "0",
-        options: &[("0", "ALL FRAMES"), ("100", "100 DRAWS"), ("250", "250 DRAWS"), ("500", "500 DRAWS (WORLD ONLY)")],
+        options: &[("0", "ALL FRAMES"), ("100", "100 DRAWS"), ("250", "250 DRAWS"), ("500", "500 DRAWS")],
         live: false,
         kind: ItemKind::OptionList,
         desc: [
-            "Only applies your FPS cap on frames with at least N draw calls,",
-            "keeping menus and intro videos smooth at console pacing.",
+            "Only applies FPS cap on frames with at least N draws, keeping menus fast.",
             "Takes effect on next launch.",
+            "",
         ],
     },
     MenuItem {
-        label: "KEEP RAM FLOOR",
+        label: "menu.item.keep_ram",
         env_key: "VICTORY_KEEP_RAM_GB",
         default_val: "0",
-        options: &[("0", "OFF"), ("4", "4 GB"), ("8", "8 GB"), ("12", "12 GB"), ("16", "16 GB")],
+        options: &[("0", "menu.value.off"), ("4", "4 GB"), ("8", "8 GB"), ("12", "12 GB"), ("16", "16 GB")],
         live: false,
         kind: ItemKind::OptionList,
         desc: [
-            "Requests a Windows minimum working-set floor in system RAM to",
-            "reduce OS paging under heavy open-world texture streaming.",
+            "Requests a minimum working-set RAM floor to cut Windows paging.",
             "Takes effect on next launch.",
+            "",
         ],
     },
     MenuItem {
-        label: "SHADER CACHE AGE LIMIT",
+        label: "menu.item.cache_days",
         env_key: "VICTORY_SHADER_CACHE_DAYS",
         default_val: "0",
-        options: &[("0", "KEEP FOREVER"), ("7", "7 DAYS"), ("14", "14 DAYS"), ("30", "30 DAYS"), ("90", "90 DAYS")],
+        options: &[("0", "KEEP ALL"), ("7", "7 DAYS"), ("14", "14 DAYS"), ("30", "30 DAYS"), ("90", "90 DAYS")],
         live: false,
         kind: ItemKind::OptionList,
         desc: [
-            "Automatically prunes translated shader cache files unused for more",
-            "than N days at startup to reclaim disk space safely.",
-            "Checked once during startup.",
-        ],
-    },
-    MenuItem {
-        label: "LEAVE OUT PASSES",
-        env_key: "VICTORY_LEAVE_OUT",
-        default_val: "",
-        options: &[("", "NONE (FULL RENDER)"), ("clear", "CLEAR EXISTING")],
-        live: false,
-        kind: ItemKind::OptionList,
-        desc: [
-            "Bridges VICTORY_LEAVE_OUT shader/pipeline skip hashes to vkback.",
-            "Useful only for isolating a broken shader hash during debugging.",
-            "Takes effect on next launch.",
+            "Automatically prunes unused shader cache files older than N days on startup.",
+            "",
+            "",
         ],
     },
 ];
 
 static DISPLAY_ITEMS: &[MenuItem] = &[
     MenuItem {
-        label: "DISPLAY MODE",
+        label: "menu.item.language",
+        env_key: "VICTORY_MENU_LANGUAGE",
+        default_val: "",
+        options: &[("", "SYSTEM / AUTO"), ("en", "ENGLISH"), ("zh-CN", "中文 (简体)")],
+        live: true,
+        kind: ItemKind::OptionList,
+        desc: ["menu.help.language.1", "menu.help.language.2", "menu.help.language.3"],
+    },
+    MenuItem {
+        label: "menu.item.ui_scale",
+        env_key: "VICTORY_UI_PCT",
+        default_val: "",
+        options: &[("", "AUTO"), ("85", "85%"), ("100", "100%"), ("125", "125%"), ("150", "150%"), ("200", "200%")],
+        live: true,
+        kind: ItemKind::OptionList,
+        desc: [
+            "Scales the F1 menu, F2 advisor, and F3 telemetry panel live.",
+            "AUTO adapts smoothly to window height.",
+            "",
+        ],
+    },
+    MenuItem {
+        label: "menu.item.hud_side",
+        env_key: "VICTORY_HUD_SIDE",
+        default_val: "right",
+        options: &[
+            ("left", "menu.option.hud_side.top_left"),
+            ("right", "menu.option.hud_side.top_right"),
+            ("bottom-left", "menu.option.hud_side.bottom_left"),
+            ("bottom-right", "menu.option.hud_side.bottom_right"),
+        ],
+        live: true,
+        kind: ItemKind::OptionList,
+        desc: ["menu.help.hud_side.1", "menu.help.hud_side.2", "menu.help.hud_side.3"],
+    },
+    MenuItem {
+        label: "menu.item.display_mode",
         env_key: "VICTORY_DISPLAY",
         default_val: "",
-        options: &[("", "BORDERLESS (DEFAULT)"), ("fullscreen", "FULLSCREEN"), ("windowed", "WINDOWED")],
+        options: &[("", "BORDERLESS"), ("fullscreen", "FULLSCREEN"), ("windowed", "WINDOWED")],
         live: false,
         kind: ItemKind::OptionList,
-        desc: [
-            "Controls window style at startup (borderless fullscreen vs framed",
-            "window). You can also toggle borderless anytime with Alt+Enter.",
-            "Takes effect on next launch.",
-        ],
+        desc: ["Supports Alt+Enter borderless fullscreen switching anytime.", "Takes effect on next launch.", ""],
     },
     MenuItem {
-        label: "FULLSCREEN ASPECT",
+        label: "menu.item.aspect_mode",
         env_key: "VICTORY_FULLSCREEN",
         default_val: "keep",
-        options: &[("keep", "LETTERBOX (KEEP ASPECT)"), ("fill", "FILL SCREEN"), ("stretch", "STRETCH")],
+        options: &[("keep", "LETTERBOX (16:9)"), ("fill", "FILL"), ("stretch", "STRETCH")],
         live: false,
         kind: ItemKind::OptionList,
-        desc: [
-            "Determines how non-16:9 displays handle letterboxing.",
-            "KEEP preserves exact 16:9 proportions; FILL/STRETCH fills ultrawides.",
-            "Takes effect on next launch.",
-        ],
+        desc: ["menu.help.fullscreen.1", "menu.help.fullscreen.2", "menu.help.fullscreen.3"],
     },
     MenuItem {
-        label: "TOP-LEFT FPS PILL",
+        label: "menu.item.fps_line",
         env_key: "VICTORY_FPS_LINE",
         default_val: "0",
         options: OPT_ON_OFF_DEF_OFF,
         live: true,
-        kind: ItemKind::OptionList,
-        desc: [
-            "Shows a compact Vice City FPS, frame time, and GPU busy pill in",
-            "the top-left corner without taking up screen space.",
-            "Toggles live immediately inside Vulkan.",
-        ],
+        kind: ItemKind::Toggle,
+        desc: ["menu.help.fps_line.1", "menu.help.fps_line.2", "menu.help.fps_line.3"],
     },
     MenuItem {
-        label: "BOTTLENECK ADVISOR (F2)",
+        label: "menu.item.what_limits_fps",
         env_key: "VICTORY_ADVISOR",
         default_val: "0",
         options: OPT_ON_OFF_DEF_OFF,
         live: true,
-        kind: ItemKind::OptionList,
-        desc: [
-            "Analyzes Vulkan GPU time, command recording, shader compilation,",
-            "and VRAM/GTT headroom live, highlighting what limits frame rate.",
-            "Also toggleable anytime with F2.",
-        ],
+        kind: ItemKind::Toggle,
+        desc: ["menu.help.what_limits_fps.1", "menu.help.what_limits_fps.2", "menu.help.what_limits_fps.3"],
     },
     MenuItem {
-        label: "STATS PANEL (F3)",
+        label: "menu.item.stats_panel",
         env_key: "VICTORY_PANEL",
         default_val: "0",
         options: OPT_ON_OFF_DEF_OFF,
         live: true,
-        kind: ItemKind::OptionList,
-        desc: [
-            "Displays the full real-time Vulkan telemetry card and 2-minute",
-            "sparkline graphs (FPS, CPU, RAM, VRAM/GTT) in the top-right corner.",
-            "Also toggleable anytime with F3.",
-        ],
+        kind: ItemKind::Toggle,
+        desc: ["menu.help.stats_panel.1", "menu.help.stats_panel.2", "menu.help.stats_panel.3"],
     },
     MenuItem {
-        label: "OVERLAY SEE-THROUGH",
+        label: "menu.item.stats_transparency",
         env_key: "VICTORY_OVERLAY_OPACITY",
         default_val: "25",
         options: &[("0", "0% (SOLID)"), ("25", "25%"), ("50", "50%"), ("75", "75%")],
         live: true,
         kind: ItemKind::OptionList,
-        desc: [
-            "Adjusts glass transparency of the F1 menu, F2 advisor, and F3 panel",
-            "backgrounds while keeping text crisp and readable at 100% opacity.",
-            "Applies live immediately.",
-        ],
+        desc: ["menu.help.stats_transparency.1", "menu.help.stats_transparency.2", "menu.help.stats_transparency.3"],
     },
     MenuItem {
-        label: "KEYBOARD PROMPTS",
+        label: "menu.item.show_keys",
         env_key: "VICTORY_SHOW_KEYS",
         default_val: "1",
         options: OPT_ON_OFF_DEF_ON,
         live: false,
-        kind: ItemKind::OptionList,
-        desc: [
-            "Replaces controller button prompts with bound keyboard keys when",
-            "mouse & keyboard mode is active.",
-            "Takes effect on next launch.",
-        ],
-    },
-    MenuItem {
-        label: "MENU GAMEPAD ACCESS",
-        env_key: "VICTORY_MENU_PAD",
-        default_val: "1",
-        options: &[("1", "L3 + R3 TOGGLE & NAV"), ("menu", "NAVIGATE WHEN OPEN"), ("0", "OFF")],
-        live: false,
-        kind: ItemKind::OptionList,
-        desc: [
-            "Lets you open F1 with L3+R3 on controller and steer rows using the",
-            "D-pad, A to confirm, and B to go back.",
-            "Takes effect on next launch.",
-        ],
+        kind: ItemKind::Toggle,
+        desc: ["Shows keyboard glyphs on button prompts when MNK mode is active.", "Takes effect on next launch.", ""],
     },
 ];
 
 static STATS_ITEMS: &[MenuItem] = &[
-    MenuItem {
-        label: "SHOW TIMING & FPS",
-        env_key: "VICTORY_PANEL_SECTIONS",
-        default_val: "1",
-        options: &[],
-        live: true,
-        kind: ItemKind::PanelSection(SEC_TIMING),
-        desc: [
-            "Includes FPS, frame time (ms), longest/p99 ms, console mode,",
-            "and internal vs window resolution on the F3 Stats Panel.",
-            "Toggles live immediately.",
-        ],
-    },
-    MenuItem {
-        label: "SHOW VULKAN PIPELINE",
-        env_key: "VICTORY_PANEL_SECTIONS",
-        default_val: "1",
-        options: &[],
-        live: true,
-        kind: ItemKind::PanelSection(SEC_VULKAN),
-        desc: [
-            "Includes draws, dispatches, pipelines compiling, dropped draws,",
-            "vkback CPU recording ms, and GPU busy ms on the F3 Stats Panel.",
-            "Toggles live immediately.",
-        ],
-    },
-    MenuItem {
-        label: "SHOW VRAM & GTT MEMORY",
-        env_key: "VICTORY_PANEL_SECTIONS",
-        default_val: "1",
-        options: &[],
-        live: true,
-        kind: ItemKind::PanelSection(SEC_MEMORY),
-        desc: [
-            "Includes Vulkan VK_EXT_memory_budget VRAM used/budget and GTT",
-            "shared system memory used/budget on the F3 Stats Panel.",
-            "Toggles live immediately.",
-        ],
-    },
-    MenuItem {
-        label: "SHOW CPU & SYSTEM RAM",
-        env_key: "VICTORY_PANEL_SECTIONS",
-        default_val: "1",
-        options: &[],
-        live: true,
-        kind: ItemKind::PanelSection(SEC_SYSTEM),
-        desc: [
-            "Includes process private RAM, free system RAM, commit headroom,",
-            "and Game/PC CPU usage percentages on the F3 Stats Panel.",
-            "Toggles live immediately.",
-        ],
-    },
-    MenuItem {
-        label: "SHOW 2-MINUTE GRAPHS",
-        env_key: "VICTORY_PANEL_SECTIONS",
-        default_val: "1",
-        options: &[],
-        live: true,
-        kind: ItemKind::PanelSection(SEC_GRAPHS),
-        desc: [
-            "Includes the 4 rolling 2-minute sparkline charts (FPS, CPU, RAM,",
-            "and VRAM/GTT) at the bottom of the F3 Stats Panel.",
-            "Toggles live immediately.",
-        ],
-    },
-    MenuItem {
-        label: "OVERLAY SEE-THROUGH",
-        env_key: "VICTORY_OVERLAY_OPACITY",
-        default_val: "25",
-        options: &[("0", "0% (SOLID)"), ("25", "25%"), ("50", "50%"), ("75", "75%")],
-        live: true,
-        kind: ItemKind::OptionList,
-        desc: [
-            "Adjusts background glass transparency of all Vulkan HUD overlays.",
-            "Higher % shows more of the game behind F1, F2, and F3 panels.",
-            "Applies live immediately.",
-        ],
-    },
+    MenuItem { label: "menu.item.stats_fps", env_key: "VICTORY_PANEL_FPS", default_val: "1", options: OPT_ON_OFF_DEF_ON, live: true, kind: ItemKind::Toggle, desc: ["menu.help.stats_fps.1", "menu.help.stats_fps.2", "menu.help.stats_fps.3"] },
+    MenuItem { label: "menu.item.stats_game", env_key: "VICTORY_PANEL_GAME", default_val: "1", options: OPT_ON_OFF_DEF_ON, live: true, kind: ItemKind::Toggle, desc: ["menu.help.stats_game.1", "menu.help.stats_game.2", "menu.help.stats_game.3"] },
+    MenuItem { label: "menu.item.stats_picture", env_key: "VICTORY_PANEL_PICTURE", default_val: "1", options: OPT_ON_OFF_DEF_ON, live: true, kind: ItemKind::Toggle, desc: ["menu.help.stats_picture.1", "menu.help.stats_picture.2", "menu.help.stats_picture.3"] },
+    MenuItem { label: "menu.item.stats_gpu", env_key: "VICTORY_PANEL_GPU", default_val: "1", options: OPT_ON_OFF_DEF_ON, live: true, kind: ItemKind::Toggle, desc: ["menu.help.stats_gpu.1", "menu.help.stats_gpu.2", "menu.help.stats_gpu.3"] },
+    MenuItem { label: "menu.item.stats_memory", env_key: "VICTORY_PANEL_MEMORY", default_val: "1", options: OPT_ON_OFF_DEF_ON, live: true, kind: ItemKind::Toggle, desc: ["menu.help.stats_memory.1", "menu.help.stats_memory.2", "menu.help.stats_memory.3"] },
+    MenuItem { label: "menu.item.stats_cpu", env_key: "VICTORY_PANEL_CPU", default_val: "1", options: OPT_ON_OFF_DEF_ON, live: true, kind: ItemKind::Toggle, desc: ["menu.help.stats_cpu.1", "menu.help.stats_cpu.2", "menu.help.stats_cpu.3"] },
+    MenuItem { label: "menu.item.stats_specs", env_key: "VICTORY_PANEL_SPECS", default_val: "1", options: OPT_ON_OFF_DEF_ON, live: true, kind: ItemKind::Toggle, desc: ["menu.help.stats_specs.1", "menu.help.stats_specs.2", "menu.help.stats_specs.3"] },
+    MenuItem { label: "menu.item.stats_cost", env_key: "VICTORY_PANEL_COST", default_val: "1", options: OPT_ON_OFF_DEF_ON, live: true, kind: ItemKind::Toggle, desc: ["menu.help.stats_cost.1", "menu.help.stats_cost.2", "menu.help.stats_cost.3"] },
+    MenuItem { label: "menu.item.stats_graphs", env_key: "VICTORY_PANEL_GRAPHS", default_val: "1", options: OPT_ON_OFF_DEF_ON, live: true, kind: ItemKind::Toggle, desc: ["menu.help.stats_graphs.1", "menu.help.stats_graphs.2", "menu.help.stats_graphs.3"] },
 ];
 
 static CONTROLS_HEAD: &[MenuItem] = &[
     MenuItem {
-        label: "VEHICLE AUTO-CENTER",
+        label: "menu.item.vehicle_auto_center",
         env_key: "VICTORY_VEHICLE_AUTO_CENTER",
         default_val: "0",
         options: OPT_ON_OFF_DEF_OFF,
         live: true,
-        kind: ItemKind::OptionList,
-        desc: [
-            "Controls camera auto-centering while driving vehicles in mouse mode.",
-            "OFF keeps full manual mouse look without camera fightback.",
-            "Synced live with the F8 hotkey.",
-        ],
+        kind: ItemKind::Toggle,
+        desc: ["menu.help.vehicle_auto_center.1", "menu.help.vehicle_auto_center.2", "menu.help.vehicle_auto_center.3"],
     },
     MenuItem {
-        label: "MENU GAMEPAD ACCESS",
+        label: "menu.item.menu_pad",
         env_key: "VICTORY_MENU_PAD",
         default_val: "1",
-        options: &[("1", "L3 + R3 TOGGLE & NAV"), ("menu", "NAVIGATE WHEN OPEN"), ("0", "OFF")],
+        options: &[("1", "L3 + R3 TOGGLE & NAV"), ("menu", "NAV WHEN OPEN"), ("0", "menu.value.off")],
         live: false,
         kind: ItemKind::OptionList,
-        desc: [
-            "Configures gamepad shortcut (L3+R3) and D-pad navigation for F1.",
-            "Useful when couch-playing before touching the mouse or keyboard.",
-            "Takes effect on next launch.",
-        ],
+        desc: ["menu.help.menu_pad.1", "menu.help.menu_pad.2", "menu.help.menu_pad.3"],
     },
 ];
 
 static TOOLS_ITEMS: &[MenuItem] = &[
-    MenuItem {
-        label: "PRELOAD / WARM SHADERS",
-        env_key: "",
-        default_val: "",
-        options: &[],
-        live: false,
-        kind: ItemKind::Action(ACT_PRELOAD_SHADERS),
-        desc: [
-            "Restarts via victory shaders precompiler on the title folder before",
-            "entering the game, translating shaders upfront to cut hitches.",
-            "Requires relaunch; saves current settings automatically.",
-        ],
-    },
-    MenuItem {
-        label: "CLEAR SHADER CACHE",
-        env_key: "",
-        default_val: "",
-        options: &[],
-        live: false,
-        kind: ItemKind::Action(ACT_CLEAR_CACHE),
-        desc: [
-            "Clears translated shader caches, vkback shader-db entries, and",
-            "Vulkan pipeline caches cleanly on restart.",
-            "Helpful after driver updates or graphical glitches.",
-        ],
-    },
-    MenuItem {
-        label: "EXPORT SAVE (ZIP)",
-        env_key: "",
-        default_val: "",
-        options: &[],
-        live: true,
-        kind: ItemKind::Action(ACT_EXPORT_SAVE),
-        desc: [
-            "Zips the active saves and storage into the game's Saves folder",
-            "live without restarting (excluding SettingsProfileSettings).",
-            "Ready to back up or share cleanly.",
-        ],
-    },
-    MenuItem {
-        label: "IMPORT SAVE (ZIP)",
-        env_key: "",
-        default_val: "",
-        options: &[],
-        live: false,
-        kind: ItemKind::Action(ACT_IMPORT_SAVE),
-        desc: [
-            "Stages the newest save zip/folder from the Saves folder and",
-            "restarts cleanly to swap it in while preserving profile settings.",
-            "Automatically backs up your existing save first.",
-        ],
-    },
-    MenuItem {
-        label: "RESET ALL TO DEFAULTS",
-        env_key: "",
-        default_val: "",
-        options: &[],
-        live: true,
-        kind: ItemKind::Action(ACT_RESET_DEFAULTS),
-        desc: [
-            "Restores every option in victory-settings.txt back to its default",
-            "value and applies all live switches immediately.",
-            "Restart afterward for startup-only options.",
-        ],
-    },
-    MenuItem {
-        label: "SAVE AND RESTART NOW",
-        env_key: "",
-        default_val: "",
-        options: &[],
-        live: false,
-        kind: ItemKind::Action(ACT_RESTART_NOW),
-        desc: [
-            "Writes victory-settings.txt, suspends the title cleanly, and",
-            "relaunches victory with all updated startup settings.",
-            "Recommended whenever * or restart-required items were changed.",
-        ],
-    },
-    MenuItem {
-        label: "SAVE AND CLOSE GAME",
-        env_key: "",
-        default_val: "",
-        options: &[],
-        live: false,
-        kind: ItemKind::Action(ACT_CLOSE_NOW),
-        desc: [
-            "Writes victory-settings.txt and cleanly suspends & exits the title",
-            "without force-killing save or shader caches.",
-            "",
-        ],
-    },
+    MenuItem { label: "menu.option.autodetect.run", env_key: "", default_val: "", options: &[], live: true, kind: ItemKind::Action(ACT_AUTODETECT), desc: ["Re-runs hardware detection and previews changes with Undo.", "", ""] },
+    MenuItem { label: "menu.action.preload_shaders", env_key: "", default_val: "", options: &[], live: false, kind: ItemKind::Action(ACT_PRELOAD_SHADERS), desc: ["menu.help.preload.1", "menu.help.preload.2", "menu.help.preload.3"] },
+    MenuItem { label: "menu.action.clear_shaders", env_key: "", default_val: "", options: &[], live: false, kind: ItemKind::Action(ACT_CLEAR_CACHE), desc: ["menu.help.clear.1", "menu.help.clear.2", "menu.help.clear.3"] },
+    MenuItem { label: "menu.action.export_save", env_key: "", default_val: "", options: &[], live: true, kind: ItemKind::Action(ACT_EXPORT_SAVE), desc: ["menu.help.export.1", "menu.help.export.2", "menu.help.export.3"] },
+    MenuItem { label: "menu.action.import_save", env_key: "", default_val: "", options: &[], live: false, kind: ItemKind::Action(ACT_IMPORT_SAVE), desc: ["menu.help.import.1", "menu.help.import.2", "menu.help.import.3"] },
+    MenuItem { label: "menu.action.reset_defaults", env_key: "", default_val: "", options: &[], live: true, kind: ItemKind::Action(ACT_RESET_DEFAULTS), desc: ["Restores defaults in victory-settings.txt and applies live switches.", "", ""] },
+    MenuItem { label: "menu.action.save_and_restart", env_key: "", default_val: "", options: &[], live: false, kind: ItemKind::Action(ACT_RESTART_NOW), desc: ["Writes settings cleanly and relaunches victory.", "", ""] },
+    MenuItem { label: "menu.action.save_and_close", env_key: "", default_val: "", options: &[], live: false, kind: ItemKind::Action(ACT_CLOSE_NOW), desc: ["Writes settings and suspends cleanly without killing save caches.", "", ""] },
 ];
 
 static ADVANCED_ITEMS: &[MenuItem] = &[
-    MenuItem {
-        label: "SHADER COMPILE LINE",
-        env_key: "VKB_SHADER_OVERLAY",
-        default_val: "1",
-        options: OPT_ON_OFF_DEF_ON,
-        live: false,
-        kind: ItemKind::OptionList,
-        desc: [
-            "Shows the bottom-left shader compilation progress line during",
-            "pipeline waits while keeping the F1/F2/F3 Vulkan HUD available.",
-            "Takes effect on next launch.",
-        ],
-    },
-    MenuItem {
-        label: "ARCHIVE INTEGRITY CHECK",
-        env_key: "VICTORY_ARCHIVE_CHECK",
-        default_val: "1",
-        options: OPT_ON_OFF_DEF_ON,
-        live: false,
-        kind: ItemKind::OptionList,
-        desc: [
-            "Verifies .rpf archives and headers next to the game on startup.",
-            "Turn OFF only if testing intentionally trimmed test packages.",
-            "Takes effect on next launch.",
-        ],
-    },
-    MenuItem {
-        label: "ALLOW MODDED EXECUTABLE",
-        env_key: "VICTORY_ALLOW_MODDED",
-        default_val: "0",
-        options: OPT_ON_OFF_DEF_OFF,
-        live: false,
-        kind: ItemKind::OptionList,
-        desc: [
-            "Allows running modified game executables that do not match the",
-            "known stock executable hash (address-sensitive hooks stay cautious).",
-            "Takes effect on next launch.",
-        ],
-    },
-    MenuItem {
-        label: "NATIVE RESOLUTION OVERRIDE",
-        env_key: "VICTORY_NATIVE_SIZE",
-        default_val: "",
-        options: &[
-            ("", "AUTO"),
-            ("1920x1080", "1920 x 1080"),
-            ("2560x1440", "2560 x 1440"),
-            ("3840x2160", "3840 x 2160"),
-        ],
-        live: false,
-        kind: ItemKind::OptionList,
-        desc: [
-            "Explicitly passes VICTORY_NATIVE_SIZE WxH patching targets for",
-            "custom desktop or ultrawide setups.",
-            "Takes effect on next launch.",
-        ],
-    },
-    MenuItem {
-        label: "NATIVE ULTRAWIDE / WIDE",
-        env_key: "VICTORY_NATIVE_WIDE",
-        default_val: "0",
-        options: OPT_ON_OFF_DEF_OFF,
-        live: false,
-        kind: ItemKind::OptionList,
-        desc: [
-            "Enables experimental widescreen/ultrawide scaling support for",
-            "custom aspect ratios via native resolution patching.",
-            "Takes effect on next launch.",
-        ],
-    },
-    MenuItem {
-        label: "KEEP OLD SHADERS",
-        env_key: "VICTORY_KEEP_OLD_SHADERS",
-        default_val: "0",
-        options: OPT_ON_OFF_DEF_OFF,
-        live: false,
-        kind: ItemKind::OptionList,
-        desc: [
-            "Prevents automatic cleanup of older translator shader caches when",
-            "upgrading victory builds.",
-            "Takes effect on next launch.",
-        ],
-    },
-    MenuItem {
-        label: "QUIET WATCHDOG",
-        env_key: "VICTORY_QUIET_WATCHDOG",
-        default_val: "0",
-        options: OPT_ON_OFF_DEF_OFF,
-        live: false,
-        kind: ItemKind::OptionList,
-        desc: [
-            "Reduces verbose periodic title watchdog diagnostics in logs during",
-            "normal gaming sessions.",
-            "Takes effect on next launch.",
-        ],
-    },
+    MenuItem { label: "menu.item.shader_overlay", env_key: "VKB_SHADER_OVERLAY", default_val: "1", options: OPT_ON_OFF_DEF_ON, live: false, kind: ItemKind::Toggle, desc: ["Shows the bottom-left shader compilation bar during pipeline waits.", "Takes effect on next launch.", ""] },
+    MenuItem { label: "menu.item.archive_check", env_key: "VICTORY_ARCHIVE_CHECK", default_val: "1", options: OPT_ON_OFF_DEF_ON, live: false, kind: ItemKind::Toggle, desc: ["Verifies game archive headers on startup.", "Takes effect on next launch.", ""] },
+    MenuItem { label: "menu.item.allow_modded", env_key: "VICTORY_ALLOW_MODDED", default_val: "0", options: OPT_ON_OFF_DEF_OFF, live: false, kind: ItemKind::Toggle, desc: ["Allows modified game executables.", "Takes effect on next launch.", ""] },
+    MenuItem { label: "menu.item.native_size", env_key: "VICTORY_NATIVE_SIZE", default_val: "", options: &[("", "AUTO"), ("1920x1080", "1920x1080"), ("2560x1440", "2560x1440"), ("3840x2160", "3840x2160")], live: false, kind: ItemKind::OptionList, desc: ["Overrides VICTORY_NATIVE_SIZE target dimensions.", "Takes effect on next launch.", ""] },
+    MenuItem { label: "menu.item.native_wide", env_key: "VICTORY_NATIVE_WIDE", default_val: "0", options: OPT_ON_OFF_DEF_OFF, live: false, kind: ItemKind::Toggle, desc: ["Enables experimental ultrawide scaling support.", "Takes effect on next launch.", ""] },
+    MenuItem { label: "menu.item.keep_old_shaders", env_key: "VICTORY_KEEP_OLD_SHADERS", default_val: "0", options: OPT_ON_OFF_DEF_OFF, live: false, kind: ItemKind::Toggle, desc: ["Retains older translated shader caches across updates.", "Takes effect on next launch.", ""] },
+    MenuItem { label: "menu.item.quiet_watchdog", env_key: "VICTORY_QUIET_WATCHDOG", default_val: "0", options: OPT_ON_OFF_DEF_OFF, live: false, kind: ItemKind::Toggle, desc: ["Reduces verbose periodic watchdog messages in run logs.", "Takes effect on next launch.", ""] },
+    MenuItem { label: "menu.item.leave_out", env_key: "VICTORY_LEAVE_OUT", default_val: "", options: &[("", "menu.value.none"), ("clear", "CLEAR")], live: false, kind: ItemKind::OptionList, desc: ["Bridges shader/pipeline skip hashes to vkback.", "Takes effect on next launch.", ""] },
 ];
 
-/// Builds all rows for `page` (Controls appends bindable `bindings.ini` rows cleanly).
 pub fn items_for(page: Page) -> Vec<MenuItem> {
     match page {
         Page::Picture => PICTURE_ITEMS.to_vec(),
@@ -723,11 +497,7 @@ pub fn items_for(page: Page) -> Vec<MenuItem> {
                     options: &[],
                     live: true,
                     kind: ItemKind::BindRow(idx),
-                    desc: [
-                        "Live MNK binding saved immediately to bindings.ini and",
-                        "reloaded in-game with zero restart (Left/Right tweaks sensitivity).",
-                        "Press Enter or Click to bind a new key/mouse button (Esc cancels).",
-                    ],
+                    desc: ["Live MNK binding saved to bindings.ini.", "Left/Right adjusts sensitivity.", "Enter/Click rebinds (Esc cancels)."],
                 });
             }
             out
@@ -735,10 +505,12 @@ pub fn items_for(page: Page) -> Vec<MenuItem> {
     }
 }
 
-/// Every persisted setting key reset by TOOLS -> RESET ALL TO DEFAULTS.
 pub const ALL_SETTING_KEYS: &[&str] = &[
     "VICTORY_MENU_CONSOLE",
     "VICTORY_MENU_RES",
+    "VICTORY_MENU_DLSS",
+    "VICTORY_SHARPEN",
+    "VICTORY_MENU_RT",
     "VICTORY_MENU_FPS",
     "VICTORY_SHADOW_LIFT",
     "VICTORY_SKIP_MOVIES",
@@ -751,6 +523,9 @@ pub const ALL_SETTING_KEYS: &[&str] = &[
     "VICTORY_KEEP_RAM_GB",
     "VICTORY_SHADER_CACHE_DAYS",
     "VICTORY_LEAVE_OUT",
+    "VICTORY_MENU_LANGUAGE",
+    "VICTORY_UI_PCT",
+    "VICTORY_HUD_SIDE",
     "VICTORY_DISPLAY",
     "VICTORY_FULLSCREEN",
     "VICTORY_FPS_LINE",
@@ -760,6 +535,15 @@ pub const ALL_SETTING_KEYS: &[&str] = &[
     "VICTORY_SHOW_KEYS",
     "VICTORY_MENU_PAD",
     "VICTORY_PANEL_SECTIONS",
+    "VICTORY_PANEL_FPS",
+    "VICTORY_PANEL_GAME",
+    "VICTORY_PANEL_PICTURE",
+    "VICTORY_PANEL_GPU",
+    "VICTORY_PANEL_MEMORY",
+    "VICTORY_PANEL_CPU",
+    "VICTORY_PANEL_SPECS",
+    "VICTORY_PANEL_COST",
+    "VICTORY_PANEL_GRAPHS",
     "VICTORY_VEHICLE_AUTO_CENTER",
     "VKB_SHADER_OVERLAY",
     "VICTORY_ARCHIVE_CHECK",

@@ -22,6 +22,7 @@ mod lazy;
 mod mapping;
 mod os;
 pub mod loud;
+pub mod streamline;
 pub mod timeline;
 mod vram;
 
@@ -476,6 +477,9 @@ pub fn warn(line: &str) {
 
 impl Memory {
     pub fn new(cfg: Config) -> Result<Memory> {
+        if cfg.full_features {
+            streamline::preinit();
+        }
         unsafe {
             let entry = ash::Entry::load().map_err(|e| Error::Setup(format!("vulkan loader: {e}")))?;
             let app = vk::ApplicationInfo::default().api_version(vk::API_VERSION_1_3);
@@ -498,6 +502,14 @@ impl Memory {
             let has_debug_utils = debug_utils_wanted && ihas(ash::ext::debug_utils::NAME);
             let va_report = bindlog::on() && has_debug_utils;
             if has_debug_utils { iexts.push(ash::ext::debug_utils::NAME.as_ptr()); }
+            let sl_iexts = streamline::extra_instance_exts();
+            for bytes in &sl_iexts {
+                if let Ok(cs) = std::ffi::CStr::from_bytes_with_nul(bytes) {
+                    if ihas(cs) && !iexts.contains(&cs.as_ptr()) {
+                        iexts.push(cs.as_ptr());
+                    }
+                }
+            }
             let instance = entry.create_instance(&vk::InstanceCreateInfo::default().application_info(&app).enabled_extension_names(&iexts), None)?;
             if va_report { bindlog::attach(&entry, &instance); }
             let pdevs = instance.enumerate_physical_devices()?;
@@ -638,6 +650,14 @@ impl Memory {
                     g2 = g2.push_next(&mut mesh);
                 }
                 let mut report_ci = vk::DeviceDeviceMemoryReportCreateInfoEXT::default().pfn_user_callback(Some(memreport::callback));
+                let sl_dexts = streamline::extra_device_exts();
+                for bytes in &sl_dexts {
+                    if let Ok(cs) = std::ffi::CStr::from_bytes_with_nul(bytes) {
+                        if has(cs) {
+                            exts.push(cs.as_ptr());
+                        }
+                    }
+                }
                 let mut dci = vk::DeviceCreateInfo::default().queue_create_infos(&qci).enabled_extension_names(&exts).push_next(&mut g2);
                 if va_report { dci = dci.push_next(&mut vaf); }
                 if report { dci = dci.push_next(&mut report_ci); }
@@ -654,6 +674,9 @@ impl Memory {
             let fdx = ash::khr::external_memory_fd::Device::new(&instance, &device);
             #[cfg(windows)]
             let emh = ash::ext::external_memory_host::Device::new(&instance, &device);
+            if cfg.full_features {
+                streamline::attach_vulkan(instance.handle(), pdev, device.handle(), qf);
+            }
             let device_fault = has_device_fault.then(|| ash::ext::device_fault::Device::new(&instance, &device));
 
             if !sparse_ok || (use_capture_replay && !capture_replay) {
@@ -1429,6 +1452,9 @@ impl Drop for Memory {
             self.order.destroy(&self.device);
             self.vram.destroy(&self.device);
             drop(st);
+            if self.cfg.full_features {
+                streamline::shutdown();
+            }
             self.device.destroy_device(None);
             bindlog::detach(&self.instance);
             self.instance.destroy_instance(None);

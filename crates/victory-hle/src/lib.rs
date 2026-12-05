@@ -28,6 +28,7 @@ macro_rules! assert_layout {
     }};
 }
 
+pub mod awake;
 mod host;
 mod image_watch;
 pub mod loud;

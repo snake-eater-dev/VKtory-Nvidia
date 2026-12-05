@@ -5,7 +5,8 @@
 #>
 param(
     [string]$BinDir = "",
-    [switch]$NoLocalConfig
+    [switch]$NoLocalConfig,
+    [switch]$Progress
 )
 
 $ErrorActionPreference = "Stop"
@@ -37,6 +38,7 @@ $env:VKB_TRANSLATE_DIR = $TranslateDir
 $env:VKB_DXIL_PROBE = $Probe
 if (-not $env:VICTORY_SHADER_LOOP_LIMIT) { $env:VICTORY_SHADER_LOOP_LIMIT = "4096" }
 if (-not $env:VICTORY_HOST_GPU) { $env:VICTORY_HOST_GPU = "nvidia" }
+if ($Progress) { $env:VKB_PROGRESS = "1" }
 
 & $VkStore warm
 exit $LASTEXITCODE

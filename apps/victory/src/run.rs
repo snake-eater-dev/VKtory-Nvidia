@@ -6,6 +6,21 @@ use crate::{Console, Unimplemented};
 
 #[path = "native_1440p.rs"]
 mod native_1440p;
+#[path = "heap_budget.rs"]
+mod heap_budget;
+
+fn image_folder_with(images: &Path, suffix: &str) -> Result<std::path::PathBuf> {
+    let name = images
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let dir = images
+        .parent()
+        .unwrap_or(images)
+        .join(format!("{name}-{suffix}"));
+    std::fs::create_dir_all(&dir)?;
+    Ok(dir)
+}
 
 #[cfg(any(windows, test))]
 const SKIP_CPU_CHECK_ENV: &str = "VICTORY_SKIP_CPU_CHECK";
@@ -275,7 +290,13 @@ pub fn run(
     use victory_loader::{BindReport, UnimplementedPolicy, WithTitleDlls};
 
     if execute {
+        victory_hle::modules::xmem::reserve_title_spare();
         check_cpu_features()?;
+        if victory_hle::modules::audio::output::has_playback_device() == Some(false) {
+            for (i, line) in victory_hle::modules::audio::output::NO_OUTPUT_NOTICE.iter().enumerate() {
+                println!("{}{line}", if i == 0 { "audio          " } else { "               " });
+            }
+        }
     }
     // A title that relaunched itself: the old process must be gone first.
     victory_hle::modules::lifecycle::wait_for_previous();
@@ -283,7 +304,16 @@ pub fn run(
         // SAFETY: startup main thread before title execution.
         unsafe { std::env::remove_var("VICTORY_PRELOAD_SHADERS") };
         let scan_dir = if exe.is_dir() { exe } else { exe.parent().unwrap_or(Path::new(".")) };
-        crate::translate::precompile(vec![scan_dir.to_owned()], None, None)?;
+        let self_exe = std::env::current_exe()?;
+        match crate::preload_ui::run(&self_exe, Some(scan_dir), None) {
+            crate::preload_ui::Outcome::Quit => return Ok(()),
+            crate::preload_ui::Outcome::PlayNow => {}
+            crate::preload_ui::Outcome::Finished(res) => {
+                if let Err(e) = res {
+                    eprintln!("shader preload warning: {e}");
+                }
+            }
+        }
     }
     // At the CRT's exit, no thread may be left inside the unix library when the others end
     // (victory_gpu::unixgate).
@@ -318,7 +348,20 @@ pub fn run(
     // patched image goes to a folder of its own, beside the stock one.
     let render_1080p = std::env::var("VICTORY_RENDER_1080P").as_deref() == Ok("1");
     let native_1440p = render_1080p || std::env::var("VICTORY_NATIVE_1440P").as_deref() == Ok("1");
-    let images = if native_1440p {
+    let mut dlss_sub = String::new();
+    if victory_hle::modules::fidelityfx::active()
+        && let Ok(dlss_mode) = std::env::var("VICTORY_DLSS_MODE")
+        && !dlss_mode.trim().is_empty()
+        && !dlss_mode.trim().eq_ignore_ascii_case("off")
+    {
+        if matches!(native_1440p::prepare_upscaler(&mut prepared, &dlss_mode), Ok(())) {
+            dlss_sub = format!("-dlss-{}", dlss_mode.trim().to_ascii_lowercase());
+            println!("upscaler       FidelityFX -> Vulkan Streamline DLSS ({})", dlss_mode.trim());
+        }
+    }
+    let images = if !dlss_sub.is_empty() && !native_1440p {
+        cfg.cache_subdir(&format!("images/stock{}", dlss_sub))?
+    } else if native_1440p {
         anyhow::ensure!(
             matches!(console, Console::SeriesX),
             "1440p output needs the Series X profile"
@@ -339,14 +382,75 @@ pub fn run(
         }
         println!("display        {out_w}x{out_h} SDR, scene {w}x{h}");
         let sub = match (render_1080p, (out_w, out_h)) {
-            (true, (2560, 1440)) => "images/1080p-to-1440p-sdr".to_owned(),
-            (false, (2560, 1440)) => "images/native-1440p-sdr".to_owned(),
-            (true, _) => format!("images/1080p-to-{out_w}x{out_h}-sdr"),
-            (false, _) => format!("images/native-{out_w}x{out_h}-sdr"),
+            (true, (2560, 1440)) => format!("images/1080p-to-1440p-sdr{dlss_sub}"),
+            (false, (2560, 1440)) => format!("images/native-1440p-sdr{dlss_sub}"),
+            (true, _) => format!("images/1080p-to-{out_w}x{out_h}-sdr{dlss_sub}"),
+            (false, _) => format!("images/native-{out_w}x{out_h}-sdr{dlss_sub}"),
         };
         cfg.cache_subdir(&sub)?
     } else {
         cfg.cache_subdir("images")?
+    };
+    let series_x = matches!(console, Console::SeriesX);
+    let rt_heap = if series_x { &heap_budget::SERIES_X } else { &heap_budget::SERIES_S };
+    let images = match heap_budget::rt_heap_asked(rt_heap) {
+        Some(bytes) => match heap_budget::prepare_rt_heap(&mut prepared, rt_heap, bytes) {
+            Ok(()) => {
+                println!(
+                    "memory         render-target heap {} MB (stock {} MB)",
+                    bytes >> 20,
+                    rt_heap.stock_heap >> 20
+                );
+                image_folder_with(&images, &format!("rtheap{}", bytes >> 20))?
+            }
+            Err(e) => {
+                println!("memory         render-target heap kept stock ({e})");
+                images
+            }
+        },
+        None => images,
+    };
+    let images = match heap_budget::scene_pool_s_asked().filter(|_| !series_x) {
+        Some(units) => match heap_budget::prepare_scene_pool_s(&mut prepared, units) {
+            Ok(()) => {
+                println!("memory         scene pool {} MB (stock 297 MB)", units / 16);
+                image_folder_with(&images, &format!("scenepool{}", units / 16))?
+            }
+            Err(e) => {
+                println!("memory         scene pool kept stock ({e})");
+                images
+            }
+        },
+        None => images,
+    };
+    let images = match heap_budget::scene_pool_asked().filter(|_| series_x) {
+        Some(units) => match heap_budget::prepare_scene_pool(&mut prepared, units) {
+            Ok(array) => {
+                println!(
+                    "memory         scene pool {} MB (stock 710 MB), its array of units in a new section at +{array:#x}",
+                    units / 16
+                );
+                image_folder_with(&images, &format!("scenepool{}", units / 16))?
+            }
+            Err(e) => {
+                println!("memory         scene pool kept stock ({e})");
+                images
+            }
+        },
+        None => images,
+    };
+    let images = match heap_budget::tile_heap_asked().filter(|_| series_x) {
+        Some(mb) => match heap_budget::prepare_tile_heap(&mut prepared, mb) {
+            Ok(()) => {
+                println!("memory         streaming heap {mb} MiB (stock 6236 MiB)");
+                image_folder_with(&images, &format!("tileheap{mb}"))?
+            }
+            Err(e) => {
+                println!("memory         streaming heap kept stock ({e})");
+                images
+            }
+        },
+        None => images,
     };
     let named_cache = std::env::var_os("VICTORY_CACHE_DIR").is_some_and(|v| !v.is_empty());
     clear_stale_shaders(&cfg.cache_dir, named_cache);
@@ -445,6 +549,7 @@ pub fn run(
         dlls: &dlls,
     };
     let with_dlls = victory_hle::modules::bink::SkipMovies { inner: &with_dlls };
+    let with_dlls = victory_hle::modules::fidelityfx::Interpose { inner: &with_dlls };
     let show = |name: &str, report: BindReport| {
         println!(
             "bound          {name}: {} hle, {} host, {} title, {} missing",
@@ -536,6 +641,14 @@ pub fn run(
     victory_hle::runtime::set_title_dll_loader(Box::new(move |file| {
         late.load(file, show).map_err(|e| format!("{e:#}"))
     }));
+    let _awake = if victory_hle::awake::asked() {
+        victory_hle::awake::hold().inspect(|_| {
+            println!("display        the screen stays on while the title runs");
+        })
+    } else {
+        println!("display        the power plan's own screen timeout (VICTORY_KEEP_AWAKE=0)");
+        None
+    };
     // SAFETY: imports are bound; from here on we run title code.
     let main = unsafe { Arc::new(image).spawn_main(dlls)? };
     let code = main

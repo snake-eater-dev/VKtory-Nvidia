@@ -6,7 +6,9 @@ members = ["vicrec", "frame", "vkback", "umem"]
 exclude = ["wine"]
 
 [profile.release]
-debug = false
+debug = "line-tables-only"
+lto = "thin"
+codegen-units = 1
 
 # The clippy table of the root workspace (Cargo.toml), copied: each workspace needs its own, and
 # xtask's `lint_tables_match` test keeps them equal. The root's rustc lints (unsafe_op_in_unsafe_fn,

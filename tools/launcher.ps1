@@ -193,6 +193,11 @@ function Get-DefaultSettings {
         ShaderStore        = ""
         Console            = "series-x"
         RenderPatch        = "render-1080p"
+        RayTracing         = "on"
+        Dlss               = "off"
+        Sharpen            = "0"
+        Backend            = "vulkan"
+        DarnerPath         = "F:\darner"
         DisplayMode        = ""
         WindowDisplay      = ""
         NativeSize         = ""
@@ -299,6 +304,18 @@ function Apply-LocalConfToSettings([System.Collections.IDictionary]$s, [string]$
     if ($envMap.ContainsKey("VKTORY_CONSOLE") -and $envMap["VKTORY_CONSOLE"] -in @("series-x", "series-s")) {
         $s.Console = $envMap["VKTORY_CONSOLE"]; $known["VKTORY_CONSOLE"] = $true
     }
+    if ($envMap.ContainsKey("VICTORY_MENU_RT")) {
+        $rtVal = $envMap["VICTORY_MENU_RT"].Trim().ToLowerInvariant()
+        $s.RayTracing = if ($rtVal -in @("off", "0", "false")) { "off" } else { "on" }
+        $known["VICTORY_MENU_RT"] = $true
+    } elseif ($envMap.ContainsKey("VKB_RT_OFF") -and $envMap["VKB_RT_OFF"] -eq "1") {
+        $s.RayTracing = "off"
+        $known["VKB_RT_OFF"] = $true
+    }
+    if ($envMap.ContainsKey("VICTORY_MENU_DLSS")) { $s.Dlss = $envMap["VICTORY_MENU_DLSS"].Trim().ToLowerInvariant(); $known["VICTORY_MENU_DLSS"] = $true }
+    if ($envMap.ContainsKey("VICTORY_SHARPEN"))   { $s.Sharpen = $envMap["VICTORY_SHARPEN"].Trim(); $known["VICTORY_SHARPEN"] = $true }
+    if ($envMap.ContainsKey("VKTORY_BACKEND"))    { $s.Backend = $envMap["VKTORY_BACKEND"].Trim().ToLowerInvariant(); $known["VKTORY_BACKEND"] = $true }
+    if ($envMap.ContainsKey("VKTORY_DARNER_PATH")) { $s.DarnerPath = $envMap["VKTORY_DARNER_PATH"].Trim(); $known["VKTORY_DARNER_PATH"] = $true }
     if ($envMap.ContainsKey("VICTORY_RENDER_1080P") -and $envMap["VICTORY_RENDER_1080P"] -eq "1") {
         $s.RenderPatch = "render-1080p"; $known["VICTORY_RENDER_1080P"] = $true
     } elseif ($envMap.ContainsKey("VICTORY_NATIVE_1440P") -and $envMap["VICTORY_NATIVE_1440P"] -eq "1") {
@@ -554,7 +571,8 @@ function Build-LaunchSpec([System.Collections.IDictionary]$s) {
     $managedClear = @(
         "VKTORY_GAME_DIR", "VKTORY_TITLE_EXE", "VICTORY_BCPACK_TABLES", "VICTORY_HOME",
         "VKTORY_BIN", "VKTORY_DATA", "VKTORY_RUNS", "VKB_DXIL_PROBE", "VKB_SHADER_STORE",
-        "VKTORY_CONSOLE", "VICTORY_RENDER_1080P", "VICTORY_NATIVE_1440P",
+        "VKTORY_CONSOLE", "VICTORY_MENU_RT", "VKB_RT_OFF", "VICTORY_BVH_MISS", "VICTORY_BVH_BUILDER",
+        "VICTORY_RENDER_1080P", "VICTORY_NATIVE_1440P",
         "VICTORY_NATIVE_SIZE", "VICTORY_NATIVE_WIDE",
         "VICTORY_DISPLAY_MODE", "VICTORY_DISPLAY", "VICTORY_FRAME_INTERVAL_MS", "VICTORY_FRAME_INTERVAL_DRAWS",
         "VKB_SHADER_OVERLAY", "VICTORY_CONTROLS", "VICTORY_MENU_PAD", "VICTORY_SKIP_BINK",
@@ -595,6 +613,21 @@ function Build-LaunchSpec([System.Collections.IDictionary]$s) {
     & $setIfNonEmpty "VKB_SHADER_STORE"      $s.ShaderStore
 
     & $setIfNonEmpty "VKTORY_CONSOLE"        $s.Console
+    $rtMode = if ($s.RayTracing -eq "off") { "off" } else { "on" }
+    $envSet["VICTORY_MENU_RT"] = $rtMode
+    if ($rtMode -eq "off") {
+        $envSet["VKB_RT_OFF"] = "1"
+        $envSet["VICTORY_BVH_MISS"] = "1"
+    } else {
+        $envSet["VICTORY_BVH_BUILDER"] = "1"
+    }
+    $dlssMode = if ($s.Dlss) { [string]$s.Dlss } else { "off" }
+    $envSet["VICTORY_MENU_DLSS"] = $dlssMode
+    if ($dlssMode -notin @("", "off", "0")) {
+        $envSet["VICTORY_DLSS"] = "1"
+        $envSet["VICTORY_DLSS_MODE"] = $dlssMode
+    }
+    & $setIfNonEmpty "VICTORY_SHARPEN" $s.Sharpen
     if ($s.RenderPatch -eq "render-1080p") {
         $envSet["VICTORY_RENDER_1080P"] = "1"
     } elseif ($s.RenderPatch -eq "native-1440p") {
@@ -672,47 +705,71 @@ function Build-LaunchSpec([System.Collections.IDictionary]$s) {
         }
     }
 
+    $useDarner = ($s.Backend -eq "darner-d3d12")
+    $darnerDir = if ($s.DarnerPath) { [string]$s.DarnerPath } else { "F:\darner" }
     $playPath = Join-Path $ToolsDir "play.ps1"
     $parts = New-Object System.Collections.Generic.List[string]
-    $parts.Add("& $(Quote-PsSingle $playPath)")
-    $parts.Add("-NoLocalConfig")
-    $parts.Add("-BinDir $(Quote-PsSingle $eff.BinDir)")
-    if ($eff.TitlePath) {
-        $parts.Add("-TitleExe $(Quote-PsSingle $eff.TitlePath)")
-    }
-    if ($runSecsInt -gt 0) {
-        $parts.Add("-RunSecs $runSecsInt")
-    }
-    if ($s.Console) {
-        $parts.Add("-Console $(Quote-PsSingle $s.Console)")
-    }
-    if ($s.Unimplemented) {
-        $parts.Add("-Unimplemented $(Quote-PsSingle $s.Unimplemented)")
-    }
-    if ([bool]$s.StrictHle) {
-        $parts.Add("-Strict")
-    }
-    if (-not [bool]$s.WarmStore) {
-        $parts.Add("-NoStoreWarm")
-    }
-    if (-not [bool]$s.AutoPress) {
-        $parts.Add("-NoAutoPress")
-    }
-    if ([bool]$s.VkbDebugUtils) {
-        $parts.Add("-DebugUtils")
-    }
-    if ($s.VkValidate -in @("standard", "sync")) {
-        $parts.Add("-Validate $(Quote-PsSingle $s.VkValidate)")
-    }
-    switch ($s.CaptureTool) {
-        "renderdoc" { $parts.Add("-RenderDoc") }
-        "nsight"    { $parts.Add("-Nsight") }
-        "nsys"      { $parts.Add("-Nsys") }
-    }
-    $titleArgs = Split-TitleArgs $s.TitleArgs
-    if ($titleArgs.Count -gt 0) {
-        $quotedArgs = ($titleArgs | ForEach-Object { Quote-PsSingle $_ }) -join ", "
-        $parts.Add("-TitleArgs @($quotedArgs)")
+    if ($useDarner) {
+        $darnerPlay = Join-Path $darnerDir "scripts\play-nvidia.ps1"
+        $darnerExe = Join-Path $darnerDir "target\release\darner.exe"
+        $envSet["DARNER_MENU_CONSOLE"] = $(if ($s.Console) { [string]$s.Console } else { "series-x" })
+        $envSet["DARNER_MENU_RT"]      = $rtMode
+        $envSet["DARNER_MENU_DLSS"]    = $dlssMode
+        if ($s.Sharpen) { $envSet["DARNER_SHARPEN"] = [string]$s.Sharpen }
+        if (Test-Path $darnerPlay) {
+            $parts.Add("& $(Quote-PsSingle $darnerPlay)")
+            if ($eff.TitlePath) { $parts.Add($(Quote-PsSingle $eff.TitlePath)) }
+        } else {
+            $parts.Add("& $(Quote-PsSingle $darnerExe) play $(Quote-PsSingle $eff.TitlePath)")
+        }
+    } else {
+        $parts.Add("& $(Quote-PsSingle $playPath)")
+        $parts.Add("-NoLocalConfig")
+        $parts.Add("-BinDir $(Quote-PsSingle $eff.BinDir)")
+        if ($eff.TitlePath) {
+            $parts.Add("-TitleExe $(Quote-PsSingle $eff.TitlePath)")
+        }
+        if ($runSecsInt -gt 0) {
+            $parts.Add("-RunSecs $runSecsInt")
+        }
+        if ($s.Console) {
+            $parts.Add("-Console $(Quote-PsSingle $s.Console)")
+        }
+        $parts.Add("-RayTracing $(Quote-PsSingle $(if ($s.RayTracing -eq 'off') { 'off' } else { 'on' }))")
+        if ($dlssMode) {
+            $parts.Add("-Dlss $(Quote-PsSingle $dlssMode)")
+        }
+        if ($s.Sharpen -and $s.Sharpen -ne "0") {
+            $parts.Add("-Sharpen $(Quote-PsSingle $s.Sharpen)")
+        }
+        if ($s.Unimplemented) {
+            $parts.Add("-Unimplemented $(Quote-PsSingle $s.Unimplemented)")
+        }
+        if ([bool]$s.StrictHle) {
+            $parts.Add("-Strict")
+        }
+        if (-not [bool]$s.WarmStore) {
+            $parts.Add("-NoStoreWarm")
+        }
+        if (-not [bool]$s.AutoPress) {
+            $parts.Add("-NoAutoPress")
+        }
+        if ([bool]$s.VkbDebugUtils) {
+            $parts.Add("-DebugUtils")
+        }
+        if ($s.VkValidate -in @("standard", "sync")) {
+            $parts.Add("-Validate $(Quote-PsSingle $s.VkValidate)")
+        }
+        switch ($s.CaptureTool) {
+            "renderdoc" { $parts.Add("-RenderDoc") }
+            "nsight"    { $parts.Add("-Nsight") }
+            "nsys"      { $parts.Add("-Nsys") }
+        }
+        $titleArgs = Split-TitleArgs $s.TitleArgs
+        if ($titleArgs.Count -gt 0) {
+            $quotedArgs = ($titleArgs | ForEach-Object { Quote-PsSingle $_ }) -join ", "
+            $parts.Add("-TitleArgs @($quotedArgs)")
+        }
     }
 
     $scriptCmd = ($parts -join " ") + "; exit `$LASTEXITCODE"
@@ -747,6 +804,11 @@ function Format-LocalConfScript([System.Collections.IDictionary]$s) {
     & $addVar "VKB_DXIL_PROBE"         $s.DxilProbe
     & $addVar "VKB_SHADER_STORE"       $s.ShaderStore
     & $addVar "VKTORY_CONSOLE"         $s.Console
+    & $addVar "VICTORY_MENU_RT"        $(if ($s.RayTracing -eq "off") { "off" } else { "on" })
+    & $addVar "VICTORY_MENU_DLSS"      $s.Dlss
+    & $addVar "VICTORY_SHARPEN"        $s.Sharpen
+    & $addVar "VKTORY_BACKEND"         $s.Backend
+    & $addVar "VKTORY_DARNER_PATH"     $s.DarnerPath
     if ($s.RenderPatch -eq "render-1080p") {
         & $addVar "VICTORY_RENDER_1080P" "1"
     } elseif ($s.RenderPatch -eq "native-1440p") {
@@ -989,6 +1051,10 @@ $WindowXaml = @"
                                 <RowDefinition Height="Auto"/>
                                 <RowDefinition Height="Auto"/>
                                 <RowDefinition Height="Auto"/>
+                                <RowDefinition Height="Auto"/>
+                                <RowDefinition Height="Auto"/>
+                                <RowDefinition Height="Auto"/>
+                                <RowDefinition Height="Auto"/>
                             </Grid.RowDefinitions>
 
                             <Label Grid.Row="0" Grid.Column="0" Content="Game Folder (VKTORY_GAME_DIR)"/>
@@ -1059,6 +1125,11 @@ $WindowXaml = @"
                                 <RowDefinition Height="Auto"/>
                                 <RowDefinition Height="Auto"/>
                                 <RowDefinition Height="Auto"/>
+                                <RowDefinition Height="Auto"/>
+                                <RowDefinition Height="Auto"/>
+                                <RowDefinition Height="Auto"/>
+                                <RowDefinition Height="Auto"/>
+                                <RowDefinition Height="Auto"/>
                             </Grid.RowDefinitions>
 
                             <Label Grid.Row="0" Grid.Column="0" Content="Console Profile (VKTORY_CONSOLE)"/>
@@ -1079,23 +1150,29 @@ $WindowXaml = @"
                                            Text="1440p output patches require the Series X profile (victory.exe rejects Series S + 1440p). Switch Console to Series X or Resolution to Console Native."/>
                             </Border>
 
-                            <Label Grid.Row="3" Grid.Column="0" Content="Display Mode (VICTORY_DISPLAY_MODE)"/>
-                            <ComboBox x:Name="CmbDisplayMode" Grid.Row="3" Grid.Column="1" Margin="4" IsEditable="True" ToolTip="Leave blank for 3840x2160 (or 2560x1440 under 1440p patch)">
+                            <Label Grid.Row="3" Grid.Column="0" Content="Ray Tracing (VICTORY_MENU_RT)"/>
+                            <ComboBox x:Name="CmbRayTracing" Grid.Row="3" Grid.Column="1" Margin="4" ToolTip="On runs the software BVH builder and ray traversal; Off skips RT builds for higher FPS">
+                                <ComboBoxItem Content="On — Software RT BVH + Ray Traversal (default)" Tag="on"/>
+                                <ComboBoxItem Content="Off — Skip RT Builds + Ray Misses (faster)" Tag="off"/>
+                            </ComboBox>
+
+                            <Label Grid.Row="4" Grid.Column="0" Content="Display Mode (VICTORY_DISPLAY_MODE)"/>
+                            <ComboBox x:Name="CmbDisplayMode" Grid.Row="4" Grid.Column="1" Margin="4" IsEditable="True" ToolTip="Leave blank for 3840x2160 (or 2560x1440 under 1440p patch)">
                                 <ComboBoxItem Content="(Default — 3840x2160)" Tag=""/>
                                 <ComboBoxItem Content="2560x1440" Tag="2560x1440"/>
                                 <ComboBoxItem Content="1920x1080" Tag="1920x1080"/>
                                 <ComboBoxItem Content="1280x720" Tag="1280x720"/>
                             </ComboBox>
 
-                            <Label Grid.Row="4" Grid.Column="0" Content="Window Mode (VICTORY_DISPLAY)"/>
-                            <ComboBox x:Name="CmbWindowDisplay" Grid.Row="4" Grid.Column="1" Margin="4" ToolTip="Default maximizes window to screen; borderless/fullscreen handled by lifecycle.rs">
+                            <Label Grid.Row="5" Grid.Column="0" Content="Window Mode (VICTORY_DISPLAY)"/>
+                            <ComboBox x:Name="CmbWindowDisplay" Grid.Row="5" Grid.Column="1" Margin="4" ToolTip="Default maximizes window to screen; borderless/fullscreen handled by lifecycle.rs">
                                 <ComboBoxItem Content="(Default — Windowed / Maximized)" Tag=""/>
                                 <ComboBoxItem Content="Borderless Fullscreen (borderless)" Tag="borderless"/>
                                 <ComboBoxItem Content="Fullscreen (fullscreen)" Tag="fullscreen"/>
                             </ComboBox>
 
-                            <Label Grid.Row="5" Grid.Column="0" Content="Frame Pacing (VICTORY_FRAME_INTERVAL_MS)"/>
-                            <ComboBox x:Name="CmbFrameInterval" Grid.Row="5" Grid.Column="1" Margin="4" IsEditable="True" ToolTip="Milliseconds per frame (or empty for title default)">
+                            <Label Grid.Row="6" Grid.Column="0" Content="Frame Pacing (VICTORY_FRAME_INTERVAL_MS)"/>
+                            <ComboBox x:Name="CmbFrameInterval" Grid.Row="6" Grid.Column="1" Margin="4" IsEditable="True" ToolTip="Milliseconds per frame (or empty for title default)">
                                 <ComboBoxItem Content="(Title Default)" Tag=""/>
                                 <ComboBoxItem Content="33.333 (30 FPS)" Tag="33.333"/>
                                 <ComboBoxItem Content="25 (40 FPS)" Tag="25"/>
@@ -1104,25 +1181,54 @@ $WindowXaml = @"
                                 <ComboBoxItem Content="0 (Uncapped)" Tag="0"/>
                             </ComboBox>
 
-                            <Label Grid.Row="6" Grid.Column="0" Content="Gamertag (VICTORY_GAMERTAG)"/>
-                            <TextBox x:Name="TxtGamertag" Grid.Row="6" Grid.Column="1" Margin="4" ToolTip="Blank = Player"/>
+                            <Label Grid.Row="7" Grid.Column="0" Content="Gamertag (VICTORY_GAMERTAG)"/>
+                            <TextBox x:Name="TxtGamertag" Grid.Row="7" Grid.Column="1" Margin="4" ToolTip="Blank = Player"/>
 
-                            <Label Grid.Row="7" Grid.Column="0" Content="Audio DSP Gain (VICTORY_DSP_GAIN)"/>
-                            <TextBox x:Name="TxtDspGain" Grid.Row="7" Grid.Column="1" Margin="4" ToolTip="Blank = 1"/>
+                            <Label Grid.Row="8" Grid.Column="0" Content="Audio DSP Gain (VICTORY_DSP_GAIN)"/>
+                            <TextBox x:Name="TxtDspGain" Grid.Row="8" Grid.Column="1" Margin="4" ToolTip="Blank = 1"/>
 
-                            <Label Grid.Row="8" Grid.Column="0" Content="Custom Native Size (VICTORY_NATIVE_SIZE)"/>
-                            <ComboBox x:Name="CmbNativeSize" Grid.Row="8" Grid.Column="1" Margin="4" IsEditable="True" ToolTip="WxH multiples of 8 (1280..7680 x 720..4320); blank = 2560x1440">
+                            <Label Grid.Row="9" Grid.Column="0" Content="Custom Native Size (VICTORY_NATIVE_SIZE)"/>
+                            <ComboBox x:Name="CmbNativeSize" Grid.Row="9" Grid.Column="1" Margin="4" IsEditable="True" ToolTip="WxH multiples of 8 (1280..7680 x 720..4320); blank = 2560x1440">
                                 <ComboBoxItem Content="(Default — 2560x1440)" Tag=""/>
                                 <ComboBoxItem Content="2560x1440" Tag="2560x1440"/>
                                 <ComboBoxItem Content="3440x1440" Tag="3440x1440"/>
                                 <ComboBoxItem Content="1920x1080" Tag="1920x1080"/>
                             </ComboBox>
 
-                            <Label Grid.Row="9" Grid.Column="0" Content="Frame Interval Draw Gate (VICTORY_FRAME_INTERVAL_DRAWS)"/>
-                            <ComboBox x:Name="CmbFrameIntervalDraws" Grid.Row="9" Grid.Column="1" Margin="4" IsEditable="True" ToolTip="Keep intros/menus at 30 FPS until a frame runs >= N draws (500 recommended)">
+                            <Label Grid.Row="10" Grid.Column="0" Content="Frame Interval Draw Gate (VICTORY_FRAME_INTERVAL_DRAWS)"/>
+                            <ComboBox x:Name="CmbFrameIntervalDraws" Grid.Row="10" Grid.Column="1" Margin="4" IsEditable="True" ToolTip="Keep intros/menus at 30 FPS until a frame runs >= N draws (500 recommended)">
                                 <ComboBoxItem Content="(Off — Apply Interval Always)" Tag=""/>
                                 <ComboBoxItem Content="500 (World Frames Only)" Tag="500"/>
                             </ComboBox>
+
+                            <Label Grid.Row="11" Grid.Column="0" Content="DLSS Super Resolution (VICTORY_MENU_DLSS)"/>
+                            <ComboBox x:Name="CmbDlss" Grid.Row="11" Grid.Column="1" Margin="4" ToolTip="Uses NVIDIA Streamline Vulkan DLSS when Get-NVIDIA-DLSS.cmd DLLs are installed">
+                                <ComboBoxItem Content="Off (Title Default)" Tag="off"/>
+                                <ComboBoxItem Content="Quality (67%)" Tag="quality"/>
+                                <ComboBoxItem Content="Balanced (58%)" Tag="balanced"/>
+                                <ComboBoxItem Content="Performance (50%)" Tag="performance"/>
+                                <ComboBoxItem Content="Ultra Performance (33%)" Tag="ultraperformance"/>
+                                <ComboBoxItem Content="DLAA (100% Native)" Tag="dlaa"/>
+                            </ComboBox>
+
+                            <Label Grid.Row="12" Grid.Column="0" Content="CAS Sharpening (VICTORY_SHARPEN)"/>
+                            <ComboBox x:Name="CmbSharpen" Grid.Row="12" Grid.Column="1" Margin="4" IsEditable="True" ToolTip="5-tap linear-light CAS sharpening in Vulkan present_scale.comp">
+                                <ComboBoxItem Content="0% (Off)" Tag="0"/>
+                                <ComboBoxItem Content="20%" Tag="20"/>
+                                <ComboBoxItem Content="40%" Tag="40"/>
+                                <ComboBoxItem Content="60%" Tag="60"/>
+                                <ComboBoxItem Content="80%" Tag="80"/>
+                                <ComboBoxItem Content="100%" Tag="100"/>
+                            </ComboBox>
+
+                            <Label Grid.Row="13" Grid.Column="0" Content="Renderer Backend"/>
+                            <ComboBox x:Name="CmbBackend" Grid.Row="13" Grid.Column="1" Margin="4" ToolTip="Built-in direct Vulkan backend or external darner D3D12 runner">
+                                <ComboBoxItem Content="Vulkan (Built-in — Default)" Tag="vulkan"/>
+                                <ComboBoxItem Content="D3D12 (External darner)" Tag="darner-d3d12"/>
+                            </ComboBox>
+
+                            <Label Grid.Row="14" Grid.Column="0" Content="External darner Path"/>
+                            <TextBox x:Name="TxtDarnerPath" Grid.Row="14" Grid.Column="1" Margin="4" ToolTip="Root directory of external darner checkout (default F:\darner)"/>
                         </Grid>
 
                         <CheckBox x:Name="ChkNativeWide" Content="Follow ultrawide monitor aspect at 1440p height (VICTORY_NATIVE_WIDE=1)" Margin="4,10,4,2"/>
@@ -1187,6 +1293,10 @@ $WindowXaml = @"
                                 <ColumnDefinition Width="*"/>
                             </Grid.ColumnDefinitions>
                             <Grid.RowDefinitions>
+                                <RowDefinition Height="Auto"/>
+                                <RowDefinition Height="Auto"/>
+                                <RowDefinition Height="Auto"/>
+                                <RowDefinition Height="Auto"/>
                                 <RowDefinition Height="Auto"/>
                                 <RowDefinition Height="Auto"/>
                                 <RowDefinition Height="Auto"/>
@@ -1358,6 +1468,10 @@ $WindowXaml = @"
         <!-- Output Log -->
         <GroupBox Grid.Row="2" Header="Live Output" Margin="0,8,0,8" Padding="6">
             <DockPanel>
+                <StackPanel x:Name="PanelWarmProgress" DockPanel.Dock="Top" Margin="0,0,0,6" Visibility="Collapsed">
+                    <TextBlock x:Name="TxtWarmProgress" Text="" Foreground="#67E8F9" FontSize="11.5" Margin="0,0,0,3"/>
+                    <ProgressBar x:Name="PbWarm" Height="8" Minimum="0" Maximum="100" Value="0" Background="#0F172A" Foreground="#22D3EE" BorderBrush="#334155"/>
+                </StackPanel>
                 <Button x:Name="BtnClearLog" DockPanel.Dock="Right" Content="Clear Log" VerticalAlignment="Top" Margin="6,0,0,0"/>
                 <TextBox x:Name="TxtOutput" IsReadOnly="True" AcceptsReturn="True" TextWrapping="NoWrap"
                          VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Auto"
@@ -1371,6 +1485,7 @@ $WindowXaml = @"
                 <Button x:Name="BtnLaunch" Content="Launch Game" Background="#16A34A" BorderBrush="#22C55E" FontWeight="Bold" Margin="0,0,6,0"/>
                 <Button x:Name="BtnStop" Content="Stop" Background="#991B1B" BorderBrush="#DC2626" IsEnabled="False" Margin="0,0,6,0"/>
                 <Button x:Name="BtnWarm" Content="Warm Shaders" Margin="0,0,6,0"/>
+                <Button x:Name="BtnPreload" Content="Precompile All" ToolTip="Scan title shaders and precompile with a progress window" Margin="0,0,6,0"/>
                 <Button x:Name="BtnBuild" Content="Rebuild" Margin="0,0,6,0"/>
                 <Button x:Name="BtnOpenRun" Content="Open Latest Run" Margin="0,0,6,0"/>
             </StackPanel>
@@ -1395,7 +1510,7 @@ function New-LauncherUi {
         "TxtDataDir", "BtnBrowseDataDir", "TxtRunsDir", "BtnBrowseRunsDir",
         "TxtDxilProbe", "BtnBrowseDxilProbe", "TxtShaderStore", "BtnBrowseShaderStore", "TxtVictoryHome", "BtnBrowseVictoryHome",
         "BtnRefreshPrereqs", "TxtPrereqs",
-        "CmbConsole", "CmbRenderPatch", "BorderSeriesSWarning", "TxtSeriesSWarning",
+        "CmbConsole", "CmbRenderPatch", "CmbRayTracing", "CmbDlss", "CmbSharpen", "CmbBackend", "TxtDarnerPath", "BorderSeriesSWarning", "TxtSeriesSWarning",
         "CmbDisplayMode", "CmbWindowDisplay", "CmbNativeSize", "CmbFrameInterval", "CmbFrameIntervalDraws", "TxtGamertag", "TxtDspGain", "ChkNativeWide", "ChkShaderOverlay",
         "CmbControls", "CmbMenuPad", "CmbSkipBink", "ChkMnk", "ChkNativeMouse", "ChkMenuMouse", "ChkVehicleAutoCenter", "ChkDualsense", "ChkFullscreenBars",
         "CmbHostGpu", "CmbLazyCommitMb", "TxtGttBudgetGb", "TxtLazyUnbindMs",
@@ -1404,8 +1519,8 @@ function New-LauncherUi {
         "ChkWarmStore", "ChkAutoPress", "ChkStrictHle", "ChkAllowModded", "ChkSkipFileCheck", "ChkSkipArchiveCheck", "ChkKeepTitleWatchdog", "TxtRunSecs", "CmbUnimplemented", "TxtTitleArgs",
         "ChkVkbStats", "ChkVkbStrict", "ChkUmemStrict", "ChkVkbSyncOps", "ChkVkbSync",
         "ChkVkbNoPipeCache", "ChkVkbLat", "ChkUmemMemreport", "ChkVkbDebugUtils", "CmbRustLog", "CmbVkValidate", "CmbCaptureTool", "TxtExtraEnv",
-        "BtnClearLog", "TxtOutput",
-        "BtnLaunch", "BtnStop", "BtnWarm", "BtnBuild", "BtnOpenRun",
+        "PanelWarmProgress", "TxtWarmProgress", "PbWarm", "BtnClearLog", "TxtOutput",
+        "BtnLaunch", "BtnStop", "BtnWarm", "BtnPreload", "BtnBuild", "BtnOpenRun",
         "BtnSave", "BtnLoadLocal", "BtnExportLocal", "BtnReset"
     )
     $ctrl = @{}
@@ -1462,6 +1577,11 @@ function Set-UiFromSettings($ctrl, [System.Collections.IDictionary]$s) {
 
     Set-ComboValue $ctrl.CmbConsole $s.Console
     Set-ComboValue $ctrl.CmbRenderPatch $s.RenderPatch
+    Set-ComboValue $ctrl.CmbRayTracing $(if ($s.RayTracing -eq "off") { "off" } else { "on" })
+    Set-ComboValue $ctrl.CmbDlss $(if ($s.Dlss) { $s.Dlss } else { "off" })
+    Set-ComboValue $ctrl.CmbSharpen $(if ($s.Sharpen) { $s.Sharpen } else { "0" })
+    Set-ComboValue $ctrl.CmbBackend $(if ($s.Backend) { $s.Backend } else { "vulkan" })
+    $ctrl.TxtDarnerPath.Text          = [string]$s.DarnerPath
     Set-ComboValue $ctrl.CmbDisplayMode $s.DisplayMode
     Set-ComboValue $ctrl.CmbWindowDisplay $s.WindowDisplay
     Set-ComboValue $ctrl.CmbNativeSize $s.NativeSize
@@ -1535,6 +1655,11 @@ function Get-SettingsFromUi($ctrl) {
         VictoryHome        = $ctrl.TxtVictoryHome.Text.Trim()
         Console            = (Get-ComboValue $ctrl.CmbConsole)
         RenderPatch        = (Get-ComboValue $ctrl.CmbRenderPatch)
+        RayTracing         = (Get-ComboValue $ctrl.CmbRayTracing)
+        Dlss               = (Get-ComboValue $ctrl.CmbDlss)
+        Sharpen            = (Get-ComboValue $ctrl.CmbSharpen)
+        Backend            = (Get-ComboValue $ctrl.CmbBackend)
+        DarnerPath         = $ctrl.TxtDarnerPath.Text.Trim()
         DisplayMode        = (Get-ComboValue $ctrl.CmbDisplayMode)
         WindowDisplay      = (Get-ComboValue $ctrl.CmbWindowDisplay)
         NativeSize         = (Get-ComboValue $ctrl.CmbNativeSize)
@@ -1633,12 +1758,19 @@ function Invoke-SelfTest {
     $s2.TitleExe    = "game_scarlett_master.exe"
     $s2.Console     = "series-s"
     $s2.RenderPatch = "default"
+    $s2.RayTracing  = "off"
     $s2.LazyUnbind  = $true
     $s2.ExtraEnv    = "# comment`nVICTORY_TEST_CUSTOM=hello=world"
     $s2.TitleArgs   = "--flag `"with space`""
     $spec2 = Build-LaunchSpec $s2
     if ($spec2.Errors.Count -ne 0) { throw "Case 2 unexpected errors: $($spec2.Errors -join '; ')" }
     if ($spec2.EnvSet["VKTORY_CONSOLE"] -ne "series-s") { throw "Case 2 missing series-s" }
+    if ($spec2.EnvSet["VICTORY_MENU_RT"] -ne "off" -or $spec2.EnvSet["VKB_RT_OFF"] -ne "1" -or $spec2.EnvSet["VICTORY_BVH_MISS"] -ne "1") {
+        throw "Case 2 missing RT off env vars"
+    }
+    if ($spec2.CommandPreview -notmatch "-RayTracing 'off'") {
+        throw "Case 2 missing -RayTracing 'off': $($spec2.CommandPreview)"
+    }
     if ($spec2.EnvSet["UMEM_LAZY_UNBIND"] -ne "1") { throw "Case 2 missing UMEM_LAZY_UNBIND=1" }
     if ($spec2.EnvSet["VICTORY_TEST_CUSTOM"] -ne "hello=world") { throw "Case 2 missing custom env var" }
     if ($spec2.EnvSet.ContainsKey("VICTORY_RENDER_1080P") -or $spec2.EnvSet.ContainsKey("VICTORY_NATIVE_1440P")) {
@@ -1664,9 +1796,23 @@ function Invoke-SelfTest {
     $s3.SkipFileCheck      = $true
     $s3.SkipArchiveCheck   = $true
     $s3.KeepTitleWatchdog  = $true
+    $s3.Dlss               = "quality"
+    $s3.Sharpen            = "40"
     Set-UiFromSettings $ctrl $s3
     $rt3 = Get-SettingsFromUi $ctrl
     $spec3 = Build-LaunchSpec $rt3
+    if ($spec3.EnvSet["VICTORY_DLSS"] -ne "1" -or $spec3.EnvSet["VICTORY_DLSS_MODE"] -ne "quality" -or $spec3.EnvSet["VICTORY_SHARPEN"] -ne "40") {
+        throw "Case 3 missing DLSS/Sharpen env vars"
+    }
+    $s3d = Get-DefaultSettings
+    $s3d.GameDir = "K:\Games\THEGAME\Game"
+    $s3d.TitleExe = "game_scarlett_master.exe"
+    $s3d.Backend = "darner-d3d12"
+    $s3d.DarnerPath = "F:\darner"
+    $spec3d = Build-LaunchSpec $s3d
+    if ($spec3d.CommandPreview -notmatch 'darner') {
+        throw "Case 3d missing darner command: $($spec3d.CommandPreview)"
+    }
     if ($spec3.EnvSet["VICTORY_HOME"] -ne "D:\vktory-home") { throw "Case 3 VICTORY_HOME mismatch" }
     if ($spec3.EnvSet["VICTORY_ADAPTER"] -ne "RTX 3070") { throw "Case 3 VICTORY_ADAPTER mismatch" }
     if ($spec3.EnvSet["VICTORY_VRAM_BUDGET_MB"] -ne "7168") { throw "Case 3 VICTORY_VRAM_BUDGET_MB mismatch" }
@@ -1786,9 +1932,10 @@ $setStatus = {
 
 $syncControlsState = {
     $busy = $runner.IsRunning
-    $ctrl.BtnLaunch.IsEnabled = (-not $busy)
-    $ctrl.BtnWarm.IsEnabled   = (-not $busy)
-    $ctrl.BtnBuild.IsEnabled  = (-not $busy)
+    $ctrl.BtnLaunch.IsEnabled  = (-not $busy)
+    $ctrl.BtnWarm.IsEnabled    = (-not $busy)
+    $ctrl.BtnPreload.IsEnabled = (-not $busy)
+    $ctrl.BtnBuild.IsEnabled   = (-not $busy)
     $ctrl.BtnStop.IsEnabled   = $busy
     if (-not $busy) {
         & $setStatus "Idle" "#1E293B" "#475569" "#E2E8F0"
@@ -1913,9 +2060,10 @@ $startTask = {
     try {
         $script:ActiveMode = $modeName
         $runner.Start($fileName, $arguments, $RootDir, $envSet, $envRemove)
-        $ctrl.BtnLaunch.IsEnabled = $false
-        $ctrl.BtnWarm.IsEnabled   = $false
-        $ctrl.BtnBuild.IsEnabled  = $false
+        $ctrl.BtnLaunch.IsEnabled  = $false
+        $ctrl.BtnWarm.IsEnabled    = $false
+        $ctrl.BtnPreload.IsEnabled = $false
+        $ctrl.BtnBuild.IsEnabled   = $false
         $ctrl.BtnStop.IsEnabled   = $true
         & $setStatus "$modeName (PID $($runner.Pid))" $bg $border $fg
     } catch {
@@ -2009,10 +2157,37 @@ $ctrl.BtnWarm.Add_Click({
     $warmEnv = @{}
     foreach ($k in $spec.EnvSet.Keys) { $warmEnv[$k] = $spec.EnvSet[$k] }
     $warmEnv["STORE_WARM"] = "1"
+    $warmEnv["VKB_PROGRESS"] = "1"
     $warmScript = Join-Path $ToolsDir "store-warm.ps1"
-    $cmd = "& $(Quote-PsSingle $warmScript) -BinDir $(Quote-PsSingle $eff.BinDir) -NoLocalConfig; exit `$LASTEXITCODE"
+    $cmd = "& $(Quote-PsSingle $warmScript) -BinDir $(Quote-PsSingle $eff.BinDir) -NoLocalConfig -Progress; exit `$LASTEXITCODE"
+    $ctrl.PbWarm.Minimum = 0
+    $ctrl.PbWarm.Maximum = 100
+    $ctrl.PbWarm.Value = 0
+    $ctrl.TxtWarmProgress.Text = "Starting shader warm-up..."
+    $ctrl.PanelWarmProgress.Visibility = [System.Windows.Visibility]::Visible
     & $appendLog "=== Warming shader store ==="
     & $startTask "Warming" "#713F12" "#EAB308" "#FEF9C3" "powershell.exe" (Build-PowerShellEncodedArgs $cmd) $warmEnv $spec.EnvRemove
+})
+
+$ctrl.BtnPreload.Add_Click({
+    $s = Get-SettingsFromUi $ctrl
+    $spec = Build-LaunchSpec $s
+    $eff = $spec.EffectivePaths
+    if (-not (Test-Path $eff.Victory)) {
+        [System.Windows.MessageBox]::Show("Missing $($eff.Victory). Run Rebuild first.", "Precompile Shaders", "OK", "Warning") | Out-Null
+        return
+    }
+    $scanDir = if ($s.GameDir -and (Test-Path $s.GameDir)) { $s.GameDir } elseif ($eff.TitlePath) { Split-Path $eff.TitlePath -Parent } else { "" }
+    $preloadEnv = @{}
+    foreach ($k in $spec.EnvSet.Keys) { $preloadEnv[$k] = $spec.EnvSet[$k] }
+    $preloadEnv["VKTORY_BIN"] = $eff.BinDir
+    $preloadEnv["VKB_DXIL_PROBE"] = $eff.Probe
+    $cmdArgs = New-Object System.Collections.Generic.List[string]
+    $cmdArgs.Add("preload")
+    if ($scanDir) { $cmdArgs.Add($(Quote-PsSingle $scanDir)) }
+    $cmd = "& $(Quote-PsSingle $eff.Victory) " + ($cmdArgs -join " ") + "; exit `$LASTEXITCODE"
+    & $appendLog "=== Precompiling shaders (progress window) ==="
+    & $startTask "Precompiling" "#164E63" "#22D3EE" "#ECFEFF" "powershell.exe" (Build-PowerShellEncodedArgs $cmd) $preloadEnv $spec.EnvRemove
 })
 
 $ctrl.BtnBuild.Add_Click({
@@ -2047,6 +2222,18 @@ $timer.Add_Tick({
     if ($lines -and $lines.Length -gt 0) {
         $ctrl.TxtOutput.AppendText(($lines -join [Environment]::NewLine) + [Environment]::NewLine)
         $ctrl.TxtOutput.ScrollToEnd()
+        foreach ($ln in $lines) {
+            if ($ln -match 'vk-store progress step=(\d+) done=(\d+) total=(\d+)') {
+                $st = [int]$Matches[1]
+                $dn = [int]$Matches[2]
+                $tot = [int]$Matches[3]
+                $label = switch ($st) { 1 { "Scanning files" } 2 { "Translating DXIL" } 3 { "Compiling SPIR-V" } default { "Working" } }
+                $ctrl.PanelWarmProgress.Visibility = [System.Windows.Visibility]::Visible
+                $ctrl.PbWarm.Maximum = [Math]::Max(1, $tot)
+                $ctrl.PbWarm.Value = [Math]::Min($dn, [Math]::Max(1, $tot))
+                $ctrl.TxtWarmProgress.Text = "${label}: $dn / $tot"
+            }
+        }
     }
     if ($script:ActiveMode -ne "Idle" -and $runner.HasExited) {
         $rc = $runner.ExitCode
@@ -2055,6 +2242,7 @@ $timer.Add_Tick({
             $ctrl.TxtOutput.AppendText(($finalLines -join [Environment]::NewLine) + [Environment]::NewLine)
             $ctrl.TxtOutput.ScrollToEnd()
         }
+        $ctrl.PanelWarmProgress.Visibility = [System.Windows.Visibility]::Collapsed
         & $appendLog "=== $script:ActiveMode finished with exit code $rc ==="
         $script:ActiveMode = "Idle"
         & $syncControlsState

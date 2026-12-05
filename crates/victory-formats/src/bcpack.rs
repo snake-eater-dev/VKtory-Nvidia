@@ -72,6 +72,55 @@ struct Bc7Ep {
     rows: [[u16; 8]; 3],
 }
 
+const SPREAD4: [u8; 16] = {
+    let mut t = [0u8; 16];
+    let mut v = 0usize;
+    while v < 16 {
+        let mut out = 0u8;
+        let mut k = 0;
+        while k < 4 {
+            out |= (((v >> k) & 1) as u8) << (2 * k);
+            k += 1;
+        }
+        t[v] = out;
+        v += 1;
+    }
+    t
+};
+
+#[derive(Clone, Copy, Default)]
+#[repr(C)]
+struct BucketEntry {
+    recip: u64,
+    eff_start: u16,
+    eff_freq: u16,
+    last_slot: u16,
+    base_sym: u8,
+    _pad: u8,
+}
+
+#[derive(Clone, Copy)]
+#[repr(C, align(64))]
+struct ModelTable {
+    buckets: [BucketEntry; 16],
+    window: [u8; 256],
+}
+
+impl Default for ModelTable {
+    fn default() -> Self {
+        Self { buckets: [BucketEntry::default(); 16], window: [0; 256] }
+    }
+}
+
+fn alloc_boxed_array<T: Default, const N: usize>() -> Box<[T; N]> {
+    let mut v = Vec::with_capacity(N);
+    v.resize_with(N, T::default);
+    match v.into_boxed_slice().try_into() {
+        Ok(boxed) => boxed,
+        Err(_) => unreachable!(),
+    }
+}
+
 #[derive(Clone, Copy, Default)]
 struct Bc7Ix {
     bits: [u8; 2],
@@ -80,15 +129,18 @@ struct Bc7Ix {
 
 /// The format's constant tables.
 pub struct Tables {
+    /// Per model, cache-packed 512-byte table for branchless rANS decode.
+    models: Box<[ModelTable; MODELS]>,
+    #[cfg_attr(not(test), allow(dead_code))]
     freq: [[u32; BUCKETS]; MODELS],
     /// Each bucket's first slot; 65536 past the model's last, and one more
     /// 65536 at the end so a bucket always has a next start.
+    #[cfg_attr(not(test), allow(dead_code))]
     start: [[u32; BUCKETS + 1]; MODELS],
     /// Per model, the bucket of the first slot of each 256-slot window: the
     /// search for a slot's bucket starts there and seldom moves on.
+    #[cfg_attr(not(test), allow(dead_code))]
     bucket: Box<[[u8; 256]; MODELS]>,
-    /// ceil(2^32 / freq): exact division for the offsets inside a bucket.
-    recip: [[u64; BUCKETS]; MODELS],
     rank1: [u8; 256],
     rank3a: [u8; 64],
     rank3c: [u8; 256],
@@ -145,6 +197,7 @@ impl Tables {
             return Err(Error("table file has the wrong size"));
         }
         let mut r = Reader(bytes);
+        let mut models = alloc_boxed_array::<ModelTable, MODELS>();
         let mut freq = [[0u32; BUCKETS]; MODELS];
         let mut start = [[0u32; BUCKETS + 1]; MODELS];
         let mut bucket = Box::new([[0u8; 256]; MODELS]);
@@ -172,6 +225,29 @@ impl Tables {
                 let first = (window as u32) << 8;
                 *b = start[m][1..].iter().filter(|&&s| s <= first).count() as u8;
             }
+            let mt = &mut models[m];
+            mt.buckets[0] = BucketEntry {
+                recip: 0,
+                eff_start: 1,
+                eff_freq: (freq[m][0] - 1) as u16,
+                last_slot: (start[m][1] - 1) as u16,
+                base_sym: 0,
+                _pad: 0,
+            };
+            for b in 1..used {
+                mt.buckets[b] = BucketEntry {
+                    recip: recip[m][b],
+                    eff_start: start[m][b] as u16,
+                    eff_freq: freq[m][b] as u16,
+                    last_slot: (start[m][b + 1] - 1) as u16,
+                    base_sym: (1u32 << (b - 1)) as u8,
+                    _pad: 0,
+                };
+            }
+            for b in used..16 {
+                mt.buckets[b].last_slot = u16::MAX;
+            }
+            mt.window = bucket[m];
         }
         let rank1 = r.bytes();
         let rank3a = r.bytes();
@@ -241,10 +317,10 @@ impl Tables {
             })
             .collect();
         Ok(Tables {
+            models,
             freq,
             start,
             bucket,
-            recip,
             rank1,
             rank3a,
             rank3c,
@@ -375,24 +451,9 @@ impl Lane {
         }
         self.need = self.left != 0 && self.latch.is_none();
         if x > LOW {
-            let freq = &t.freq[usize::from(self.model)];
-            let start = &t.start[usize::from(self.model)];
-            let slot = x & 0xffff;
-            // The bucket: starts are ascending, and 65536 past the model's last.
-            let b = bucket_of(t, self.model, slot);
-            // Bucket 0 holds symbol 0, which owns slots 1 .. f[0] - 1 (slot 0
-            // is never used). Bucket b > 0 holds 2^(b-1) symbols of frequency
-            // f[b] from start[b] on; offset and frequency are below 2^16, where
-            // the reciprocal divides exactly.
-            let (sym, f, rem) = if b == 0 {
-                (0, freq[0] - 1, slot.wrapping_sub(1))
-            } else {
-                let offset = slot - start[b];
-                let q = ((u64::from(offset) * t.recip[usize::from(self.model)][b]) >> 32) as u32;
-                ((1u32 << (b - 1)) + q, freq[b], offset - q * freq[b])
-            };
-            self.x = (x >> 16).wrapping_mul(f).wrapping_add(rem);
-            self.out = Some(sym as u8);
+            let (sym, next) = decode_symbol(&t.models[usize::from(self.model)], x);
+            self.x = next;
+            self.out = Some(sym);
         } else if self.left != 0 {
             // At exactly 2^24 the lane neither reads nor decodes again; only a
             // lane that has delivered its symbols may end up there.
@@ -409,9 +470,25 @@ impl Lane {
     }
 }
 
+#[inline(always)]
+fn decode_symbol(model: &ModelTable, x: u32) -> (u8, u32) {
+    let slot16 = x as u16;
+    let mut b = usize::from(model.window[(slot16 >> 8) as usize]) & 15;
+    while model.buckets[b].last_slot < slot16 {
+        b = (b + 1) & 15;
+    }
+    let entry = &model.buckets[b];
+    let offset = u32::from(slot16).wrapping_sub(u32::from(entry.eff_start));
+    let q = ((u64::from(offset) * entry.recip) >> 32) as u32;
+    let sym = (u32::from(entry.base_sym) + q) as u8;
+    let f = u32::from(entry.eff_freq);
+    (sym, (x >> 16).wrapping_sub(q).wrapping_mul(f).wrapping_add(offset))
+}
+
 /// The bucket holding `slot` (below 65536): the last whose start is at or
 /// below it. The window table gives the bucket of the window's first slot;
 /// later buckets that start inside the window are stepped over.
+#[cfg_attr(not(test), allow(dead_code))]
 #[inline]
 fn bucket_of(t: &Tables, model: u8, slot: u32) -> usize {
     let start = &t.start[usize::from(model)];
@@ -506,9 +583,9 @@ fn references(s: &[u8], paired: bool) -> (usize, usize) {
 }
 
 /// Two 4-bit symbols, the first on the even bits.
+#[inline(always)]
 fn interleave(a: u8, b: u8) -> u8 {
-    let spread = |v: u8| (0..4).fold(0, |acc, k| acc | (v >> k & 1) << (2 * k));
-    spread(a) | spread(b) << 1
+    SPREAD4[usize::from(a & 15)] | (SPREAD4[usize::from(b & 15)] << 1)
 }
 
 /// Block `i`'s reference `r`: 0 none, else `r` blocks back, before the first

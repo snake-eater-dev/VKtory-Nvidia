@@ -17,6 +17,7 @@ layout(push_constant) uniform P {
     uint flags;       // base: bit 0 = UNORM (decode sRGB), bit 1 = encode result
     uint ov_flags;    // overlay: bit 0 = UNORM (decode sRGB), bit 1 = encode result
     float shadow_lift; // display-space dark lift [0.0..0.3], matching VICTORY_SHADOW_LIFT
+    float sharpen;     // CAS sharpening strength [0.0..1.0], matching VICTORY_SHARPEN
 } p;
 
 vec3 decode(vec3 c) {
@@ -70,6 +71,19 @@ void main() {
     ivec2 pos = ivec2(gl_GlobalInvocationID.xy);
     if (any(greaterThanEqual(pos, p.dst_size))) return;
     vec4 r = sample_tex(src, pos, p.src_size, p.dst_size, p.flags, false);
+    if (p.sharpen > 0.0) {
+        vec3 n = sample_tex(src, clamp(pos + ivec2(0, -1), ivec2(0), p.dst_size - 1), p.src_size, p.dst_size, p.flags, false).rgb;
+        vec3 s = sample_tex(src, clamp(pos + ivec2(0,  1), ivec2(0), p.dst_size - 1), p.src_size, p.dst_size, p.flags, false).rgb;
+        vec3 w = sample_tex(src, clamp(pos + ivec2(-1, 0), ivec2(0), p.dst_size - 1), p.src_size, p.dst_size, p.flags, false).rgb;
+        vec3 e = sample_tex(src, clamp(pos + ivec2( 1, 0), ivec2(0), p.dst_size - 1), p.src_size, p.dst_size, p.flags, false).rgb;
+        vec3 mn = min(r.rgb, min(min(n, s), min(w, e)));
+        vec3 mx = max(r.rgb, max(max(n, s), max(w, e)));
+        vec3 amp = clamp(min(mn, 1.0 - mx) / max(mx, vec3(1e-4)), 0.0, 1.0);
+        float k = -0.16 * p.sharpen;
+        vec3 wt = sqrt(amp) * k;
+        vec3 sharp = (r.rgb + (n + s + w + e) * wt) / max(1.0 + 4.0 * wt, vec3(1e-4));
+        r.rgb = clamp(sharp, 0.0, 1.0);
+    }
     if (p.ov_size.x > 0 && p.ov_size.y > 0) {
         if (p.shadow_lift > 0.0) {
             bool enc = (p.flags & 2u) != 0u;

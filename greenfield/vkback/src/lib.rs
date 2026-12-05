@@ -16,7 +16,9 @@ macro_rules! envc {
 }
 
 pub mod collect;
+mod compilemem;
 pub mod tape;
+mod tdr;
 mod cbpool;
 mod dbgutils;
 mod desccheck;
@@ -31,6 +33,7 @@ mod triggers;
 mod remade;
 mod selfread;
 pub mod present;
+pub mod streamline;
 pub mod hotkey;
 pub mod texwatch;
 pub mod backoff;
@@ -166,15 +169,15 @@ const STAGE_SIZE: u64 = 192 << 20;
 const INDIRECT_CLASS: &str = "op: indirect (clamp + draw/dispatch)";
 
 #[derive(Clone, Copy)]
-struct Img {
-    image: vk::Image,
-    mem: vk::DeviceMemory,
-    desc: ResourceDesc,
-    fmt: vk::Format,
+pub(crate) struct Img {
+    pub(crate) image: vk::Image,
+    pub(crate) mem: vk::DeviceMemory,
+    pub(crate) desc: ResourceDesc,
+    pub(crate) fmt: vk::Format,
     bpp: u32,
-    layers: u32,
-    mips: u32,
-    depth: bool,
+    pub(crate) layers: u32,
+    pub(crate) mips: u32,
+    pub(crate) depth: bool,
     /// The title's level that is the image's level 0: placed textures read from a level other than 0
     /// get images of those levels only (`TextureInfo::base_level`, `held_from`), as victory-gpu's host
     /// copies (resource.rs `base_level`, `Made::base`). 0 for every other image.
@@ -330,6 +333,7 @@ pub struct VulkanBackend {
     /// The view heaps' (start, end) addresses, for `slot_index` (a lookup per slot read).
     pub(crate) view_heaps: Vec<(u64, u64)>,
     pub(crate) primary_view_heap: (u64, u64),
+    dlss: streamline::VkDlss,
     // state
     pub tm: Option<tmem::TitleMemory>,
     tex: Option<TexProvider>,
@@ -507,6 +511,8 @@ pub struct VulkanBackend {
     pub(crate) probe: Option<pixprobe::Probe>,
     /// Pipelines of the ray-tracing structure builder (victory-gpu's decision, `Call::PipelineBuilder`).
     builders: HashSet<u64>,
+    /// Skip compiling and dispatching software RT structure builder pipelines (`VKB_RT_OFF=1`).
+    rt_off: bool,
     /// Compute shader hashes whose pipelines are dropped (VKB_NO_RTBUILD: the structure builder).
     pub skip_hashes: HashSet<String>,
     cur_seq: u64,
@@ -690,6 +696,7 @@ impl VulkanBackend {
     }
 
     pub fn with_dev(cfg: Config, d: Dev, tm: Option<tmem::TitleMemory>) -> Result<VulkanBackend, String> {
+        crate::tdr::log();
         // VKB_VALDUMP: the intermediate-value buffer, before any pipeline is made (valdump.rs).
         valdump::init(&d);
         let host_path = cfg.capture.join("host.bin");
@@ -775,6 +782,7 @@ impl VulkanBackend {
                 heaps: HashMap::new(),
                 view_heaps: Vec::new(),
                 primary_view_heap: (0, 0),
+                dlss: streamline::VkDlss::new(),
                 tm,
                 tex: None,
                 placed_ids: HashMap::new(),
@@ -916,6 +924,7 @@ impl VulkanBackend {
                 refreshed: (0, 0),
                 skip_hashes: HashSet::new(),
                 builders: HashSet::default(),
+                rt_off: crate::envc!("VKB_RT_OFF").is_ok_and(|v| v == "1"),
                 prof: Default::default(),
                 prof_open: Default::default(),
                 aside: Default::default(),
@@ -2995,6 +3004,10 @@ impl VulkanBackend {
             self.note("pipeline skipped (skip list)", || format!("{id:#x}"));
             return;
         }
+        if self.rt_off && self.builders.contains(&id) {
+            self.note("pipeline skipped (RT off)", || format!("{id:#x}"));
+            return;
+        }
         if let Err(e) = self.build_pipeline(id) {
             self.fail("compute pipeline unavailable", || e.to_string());
             return;
@@ -4186,6 +4199,7 @@ impl Drop for VulkanBackend {
                 let _ = self.d.dev.queue_wait_idle(self.d.queue);
             }
             self.vk.shutdown();
+            self.dlss.free(&self.d.dev);
             for (_, p) in self.built.drain() {
                 self.d.dev.destroy_pipeline(p.pipeline, None);
                 self.d.dev.destroy_pipeline_layout(p.layout, None);

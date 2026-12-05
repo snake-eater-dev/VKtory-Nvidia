@@ -12,6 +12,11 @@ param(
     [int]$RunSecs = 0,
     [ValidateSet("", "series-x", "series-s")]
     [string]$Console = "",
+    [ValidateSet("", "on", "off")]
+    [string]$RayTracing = "",
+    [ValidateSet("", "off", "quality", "balanced", "performance", "ultraperformance", "dlaa")]
+    [string]$Dlss = "",
+    [string]$Sharpen = "",
     [ValidateSet("", "trap", "zero")]
     [string]$Unimplemented = "",
     [switch]$Strict,
@@ -21,6 +26,7 @@ param(
     [switch]$NoAutoPress,
     [switch]$NoMenu,
     [switch]$ClearShaders,
+    [switch]$Preload,
     [switch]$DebugUtils,
     [ValidateSet("", "standard", "sync")]
     [string]$Validate = "",
@@ -131,7 +137,49 @@ New-Item -ItemType Directory -Force -Path $RunDir | Out-Null
 $CommitFile = Join-Path $BinDir "commit.txt"
 if (Test-Path $CommitFile) { Copy-Item -Force $CommitFile (Join-Path $RunDir "build.txt") }
 
-if (-not $NoStoreWarm -and $env:STORE_WARM -ne "0") {
+if (-not $Console -and $env:VKTORY_CONSOLE) { $Console = $env:VKTORY_CONSOLE }
+if ($Console -and $Console -notin @("series-x", "series-s")) {
+    throw "Invalid VKTORY_CONSOLE / -Console value '$Console' (expected 'series-x' or 'series-s')"
+}
+
+$ResolvedRt = if ($RayTracing) { $RayTracing }
+              elseif ($env:VICTORY_MENU_RT) { $env:VICTORY_MENU_RT.Trim().ToLowerInvariant() }
+              else { "on" }
+if ($ResolvedRt -in @("off", "0", "false")) {
+    $env:VICTORY_MENU_RT = "off"
+    $env:VKB_RT_OFF = "1"
+    $env:VICTORY_BVH_MISS = "1"
+    Remove-Item Env:VICTORY_BVH_BUILDER -ErrorAction SilentlyContinue
+    if (-not $env:VICTORY_SHADOW_LIFT) { $env:VICTORY_SHADOW_LIFT = "25" }
+} else {
+    if (-not $env:VICTORY_MENU_RT) { $env:VICTORY_MENU_RT = "on" }
+    $env:VICTORY_BVH_BUILDER = "1"
+    Remove-Item Env:VKB_RT_OFF -ErrorAction SilentlyContinue
+    Remove-Item Env:VICTORY_BVH_MISS -ErrorAction SilentlyContinue
+}
+
+$ResolvedDlss = if ($Dlss) { $Dlss.Trim().ToLowerInvariant() }
+                elseif ($env:VICTORY_MENU_DLSS) { $env:VICTORY_MENU_DLSS.Trim().ToLowerInvariant() }
+                else { "off" }
+if ($ResolvedDlss -in @("", "off", "0")) {
+    $env:VICTORY_MENU_DLSS = "off"
+    Remove-Item Env:VICTORY_DLSS -ErrorAction SilentlyContinue
+    Remove-Item Env:VICTORY_DLSS_MODE -ErrorAction SilentlyContinue
+} else {
+    $env:VICTORY_MENU_DLSS = $ResolvedDlss
+    $env:VICTORY_DLSS = "1"
+    $env:VICTORY_DLSS_MODE = $ResolvedDlss
+    $defaultSl = Join-Path $DataDir "streamline\bin\x64"
+    if (-not $env:VICTORY_STREAMLINE_DIR -and (Test-Path (Join-Path $defaultSl "sl.interposer.dll"))) {
+        $env:VICTORY_STREAMLINE_DIR = $defaultSl
+    }
+}
+if ($Sharpen) {
+    $env:VICTORY_SHARPEN = $Sharpen
+}
+
+$PreloadRequested = $Preload -or ($env:VICTORY_PRELOAD_SHADERS -eq "1")
+if (-not $PreloadRequested -and -not $NoStoreWarm -and $env:STORE_WARM -ne "0") {
     $WarmLog = Join-Path $RunDir "store-warm.txt"
     $prevEap = $ErrorActionPreference
     $ErrorActionPreference = "Continue"
@@ -186,13 +234,10 @@ if (-not $NoAutoPress -and $env:AUTOPRESS -ne "0") {
     Remove-Item Env:VICTORY_KEYS_FILE
 }
 
-if (-not $Console -and $env:VKTORY_CONSOLE) { $Console = $env:VKTORY_CONSOLE }
-if ($Console -and $Console -notin @("series-x", "series-s")) {
-    throw "Invalid VKTORY_CONSOLE / -Console value '$Console' (expected 'series-x' or 'series-s')"
-}
-
 $RawVictoryArgs = @("run", $TitleExe, "--execute")
+if ($Preload) { $RawVictoryArgs += "--preload" }
 if ($Console) { $RawVictoryArgs += @("--console", $Console) }
+if ($RayTracing) { $RawVictoryArgs += @("--rt", $RayTracing) }
 if ($Unimplemented) { $RawVictoryArgs += @("--unimplemented", $Unimplemented) }
 if ($Strict) { $RawVictoryArgs += "--strict" }
 $CleanTitleArgs = @($TitleArgs | Where-Object { $_ -ne $null -and $_ -ne "" })
@@ -212,6 +257,9 @@ $MenuArgParts.Add("-BinDir $(Quote-MenuArg $BinDir)")
 $MenuArgParts.Add("-TitleExe $(Quote-MenuArg $TitleExe)")
 if ($RunSecs -gt 0) { $MenuArgParts.Add("-RunSecs $RunSecs") }
 if ($Console) { $MenuArgParts.Add("-Console $(Quote-MenuArg $Console)") }
+if ($RayTracing) { $MenuArgParts.Add("-RayTracing $(Quote-MenuArg $RayTracing)") }
+if ($Dlss)       { $MenuArgParts.Add("-Dlss $(Quote-MenuArg $Dlss)") }
+if ($Sharpen)    { $MenuArgParts.Add("-Sharpen $(Quote-MenuArg $Sharpen)") }
 if ($Unimplemented) { $MenuArgParts.Add("-Unimplemented $(Quote-MenuArg $Unimplemented)") }
 if ($Strict) { $MenuArgParts.Add("-Strict") }
 if ($NoStoreWarm) { $MenuArgParts.Add("-NoStoreWarm") }

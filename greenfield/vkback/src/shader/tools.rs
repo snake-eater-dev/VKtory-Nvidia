@@ -3,9 +3,10 @@
 use super::*;
 use crate::fx::{FxMap, FxSet};
 use crate::shaderdb::{self, Kind, Write};
+use std::io::{BufRead, BufReader, Write as _};
 use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 /// A lock of `Mem`'s, whatever panicked while holding it: its tables are single inserts and
@@ -444,6 +445,24 @@ impl Tools {
         }
     }
 
+    fn preload_jobs() -> usize {
+        if let Ok(v) = crate::envc!("VKB_PRELOAD_JOBS") {
+            if let Ok(n) = v.trim().parse::<usize>() {
+                if n > 0 {
+                    return n.min(32);
+                }
+            }
+        }
+        std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(8)
+            .clamp(2, 12)
+    }
+
+    fn progress_on() -> bool {
+        crate::envc!("VKB_PROGRESS").is_ok_and(|v| v == "1")
+    }
+
     /// Translates many shaders at once: translate-dir over a folder (parallel), then dxil-probe in
     /// threads; written by this process, some shaders a transaction, so another process's writes
     /// get their turn and a kill loses little. How many were made.
@@ -453,6 +472,7 @@ impl Tools {
         if todo.is_empty() {
             return 0;
         }
+        let progress = Self::progress_on();
         let Ok(dir) = self.scratch_new("batch") else { return 0 };
         let (tin, tout) = (dir.join("in"), dir.join("out"));
         std::fs::create_dir_all(&tin).unwrap();
@@ -464,7 +484,32 @@ impl Tools {
                 }
             }
         }
-        let _ = Command::new(&self.translate_dir).arg(&tin).arg(&tout).output();
+        if progress {
+            println!("vk-store progress step=2 done=0 total={}", stage_of.len());
+            let _ = std::io::stdout().flush();
+            if let Ok(mut child) = Command::new(&self.translate_dir)
+                .arg(&tin)
+                .arg(&tout)
+                .env("VKB_PROGRESS", "1")
+                .stdout(Stdio::piped())
+                .spawn()
+            {
+                if let Some(out) = child.stdout.take() {
+                    for line in BufReader::new(out).lines().map_while(Result::ok) {
+                        if let Some(rest) = line.strip_prefix("PROGRESS translate ") {
+                            let mut parts = rest.split_whitespace();
+                            if let (Some(d), Some(t)) = (parts.next(), parts.next()) {
+                                println!("vk-store progress step=2 done={d} total={t}");
+                                let _ = std::io::stdout().flush();
+                            }
+                        }
+                    }
+                }
+                let _ = child.wait();
+            }
+        } else {
+            let _ = Command::new(&self.translate_dir).arg(&tin).arg(&tout).output();
+        }
         // (dir, hash) of every translated shader
         let mut found = vec![];
         for d in std::fs::read_dir(&tout).into_iter().flatten().flatten() {
@@ -474,8 +519,14 @@ impl Tools {
                 }
             }
         }
-        let next = std::sync::atomic::AtomicUsize::new(0);
-        let ok = std::sync::atomic::AtomicUsize::new(0);
+        let next = AtomicUsize::new(0);
+        let probed = AtomicUsize::new(0);
+        let found_len = found.len();
+        if progress && found_len > 0 {
+            println!("vk-store progress step=3 done=0 total={found_len}");
+            let _ = std::io::stdout().flush();
+        }
+        let ok = AtomicUsize::new(0);
         let waiting: Mutex<Vec<Write>> = Mutex::new(vec![]);
         let write = |batch: Vec<Write>| match self.write_now(&batch) {
             Ok(()) => {
@@ -483,8 +534,9 @@ impl Tools {
             }
             Err(e) => db_error(&e),
         };
+        let workers = Self::preload_jobs();
         std::thread::scope(|sc| {
-            for _ in 0..8 {
+            for _ in 0..workers {
                 sc.spawn(|| loop {
                     let i = next.fetch_add(1, Relaxed);
                     let Some((d, hash)) = found.get(i) else { break };
@@ -497,6 +549,13 @@ impl Tools {
                     let spv = dir.join(format!("{hash}.b{base}.spv"));
                     let made = self.probe_one((stage, hash, base), d, meta, &container, &spv);
                     let _ = std::fs::remove_file(&spv);
+                    if progress {
+                        let p = probed.fetch_add(1, Relaxed) + 1;
+                        if p % 25 == 0 || p == found_len {
+                            println!("vk-store progress step=3 done={p} total={found_len}");
+                            let _ = std::io::stdout().flush();
+                        }
+                    }
                     let Ok(made) = made else { continue };
                     let batch = {
                         let mut w = lk(&waiting);

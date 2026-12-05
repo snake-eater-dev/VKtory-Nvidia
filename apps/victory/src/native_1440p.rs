@@ -18,7 +18,7 @@ use victory_loader::PreparedImage;
 /// Whether `bytes` are the stock ones whose BLAKE3 hash (hex) is `hash`.
 /// The stock bytes of each place patched are kept as their hash only: no
 /// bytes of the title are in this repository.
-fn same(bytes: &[u8], hash: &str) -> bool {
+pub(super) fn same(bytes: &[u8], hash: &str) -> bool {
     blake3::hash(bytes).to_hex().as_str() == hash
 }
 
@@ -154,6 +154,49 @@ pub(super) fn prepare(image: &mut PreparedImage, render_1080p: bool) -> Result<(
     let displacement = (SDR_MODE as i32) - (UI_VIEWPORT_LOAD as i32 + 8);
     viewport[4..].copy_from_slice(&displacement.to_le_bytes());
     Ok((render_width, render_height))
+}
+
+const RENDERER_SELECTION: u32 = 0x007e_9421;
+const STOCK_RENDERER_SELECTION: &str = "f0633abf37df17124108b1e37be64645bd4b2412b0524c2f89334f22bd948464";
+const UPSCALER_SIZING: u32 = 0x028e_f69a;
+const STOCK_UPSCALER_SIZING: &str = "2ae2ac102d12ca003cb218413ef018e4dba68fc2003654a30c1743e13a820ffd";
+const NATIVE_LOAD: u32 = 0x028e_f6a8;
+const STOCK_NATIVE_LOAD: &str = "2579c24601d173b086a8136edf54ffd82720e6bf186f9139274bb09a45ddadf5";
+const SCALED_LOAD: u32 = 0x028e_f6b2;
+const STOCK_SCALED_LOAD: &str = "e218882c95d2e16163a409d55b3451519414eb87c4d6220785dc09852d4e14f4";
+const UPSCALER_SCALE: u32 = 0x0615_d95c;
+
+/// Configures FidelityFX renderer selection and render scale for Streamline DLSS modes.
+pub(super) fn prepare_upscaler(image: &mut PreparedImage, mode: &str) -> Result<()> {
+    let (ffx_mode, scale): (u8, f32) = match mode.trim().to_ascii_lowercase().as_str() {
+        "dlaa" | "native" => (0, 1.0),
+        "quality" => (1, 2.0 / 3.0),
+        "balanced" => (2, 0.58),
+        "performance" => (3, 0.5),
+        "ultraperformance" | "ultra-performance" | "ultra_performance" => (4, 1.0 / 3.0),
+        _ => anyhow::bail!("unknown DLSS mode {mode:?}"),
+    };
+    ensure!(
+        allow_modded() || image.original_hash.to_hex().as_str() == RETAIL_BUILD,
+        "the upscaler path is only known for the retail build {RETAIL_BUILD}"
+    );
+    ensure!(same(&field::<8>(image, RENDERER_SELECTION)?[..], STOCK_RENDERER_SELECTION), "unexpected renderer selection");
+    ensure!(same(&field::<14>(image, UPSCALER_SIZING)?[..], STOCK_UPSCALER_SIZING), "unexpected upscaler sizing");
+    ensure!(same(&field::<10>(image, NATIVE_LOAD)?[..], STOCK_NATIVE_LOAD), "unexpected upscaler native load");
+    ensure!(same(&field::<8>(image, SCALED_LOAD)?[..], STOCK_SCALED_LOAD), "unexpected upscaler scaled load");
+    ensure!(*field::<4>(image, UPSCALER_SCALE)? == (2.0f32 / 3.0).to_le_bytes(), "unexpected upscaler scale");
+    let temporal = f32::from_le_bytes(*field::<4>(image, TEMPORAL_SCALE)?);
+    ensure!(temporal == 2.0 / 3.0 || temporal == 1.0, "unexpected temporal scene scale {temporal}");
+    *field::<8>(image, RENDERER_SELECTION)? = [0xb8, 7, 0, 0, 0, 0x90, 0x90, 0x90];
+    *field::<14>(image, UPSCALER_SIZING)? = [0xb8, ffx_mode, 0, 0, 0, 0x41, 0x89, 0x86, 0x90, 0, 0, 0, 0xeb, 0x0a];
+    if ffx_mode != 1 {
+        let literal = NATIVE_LOAD + 4;
+        *field::<4>(image, literal)? = scale.to_le_bytes();
+        let displacement = literal as i32 - (SCALED_LOAD as i32 + 8);
+        *field::<4>(image, SCALED_LOAD + 4)? = displacement.to_le_bytes();
+    }
+    *field::<4>(image, TEMPORAL_SCALE)? = scale.to_le_bytes();
+    Ok(())
 }
 
 fn field<const N: usize>(image: &mut PreparedImage, rva: u32) -> Result<&mut [u8; N]> {

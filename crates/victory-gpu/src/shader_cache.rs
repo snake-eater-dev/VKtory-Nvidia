@@ -20,7 +20,7 @@
 //! must be added to `encode` and `decode` too, and [`FORMAT`] bumped.
 
 use std::path::PathBuf;
-use std::sync::OnceLock;
+use std::sync::{Condvar, Mutex, OnceLock};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 /// The encoding of entries ([`encode`]), part of the key.
@@ -172,6 +172,61 @@ fn build() -> [u8; 32] {
 }
 
 
+const TITLE_THREADS: usize = 14;
+
+struct Turns {
+    limit: usize,
+    busy: Mutex<usize>,
+    free: Condvar,
+}
+
+struct Turn<'a>(&'a Turns);
+
+impl Turns {
+    fn new(limit: usize) -> Self {
+        Self { limit: limit.max(1), busy: Mutex::new(0), free: Condvar::new() }
+    }
+
+    fn take(&self) -> Turn<'_> {
+        let mut busy = self.busy.lock().unwrap_or_else(|e| e.into_inner());
+        while *busy >= self.limit {
+            busy = self.free.wait(busy).unwrap_or_else(|e| e.into_inner());
+        }
+        *busy += 1;
+        Turn(self)
+    }
+}
+
+impl Drop for Turn<'_> {
+    fn drop(&mut self) {
+        *self.0.busy.lock().unwrap_or_else(|e| e.into_inner()) -= 1;
+        self.0.free.notify_one();
+    }
+}
+
+/// Limits concurrent shader translations on background worker threads when
+/// `VICTORY_TRANSLATE_JOBS` (`n` or `auto`) is set.
+fn worker_turn() -> Option<Turn<'static>> {
+    static TURNS: OnceLock<Option<Turns>> = OnceLock::new();
+    if !std::thread::current()
+        .name()
+        .is_some_and(|n| n.starts_with("victory-pipelines-") || n.starts_with("vkback-pipe"))
+    {
+        return None;
+    }
+    let turns = TURNS.get_or_init(|| {
+        let asked = std::env::var("VICTORY_TRANSLATE_JOBS").ok()?;
+        let processors = std::thread::available_parallelism().map_or(2, |n| n.get());
+        let limit = match asked.trim() {
+            "auto" => processors.saturating_sub(TITLE_THREADS),
+            n => n.parse().ok()?,
+        };
+        tracing::info!(limit = limit.max(1), "translations at once on pipeline workers (VICTORY_TRANSLATE_JOBS)");
+        Some(Turns::new(limit))
+    });
+    turns.as_ref().map(Turns::take)
+}
+
 /// Puts the translation of `container` into the cache before any title asks
 /// for it (`victory shaders`): whether it was there already, or why it does
 /// not translate.
@@ -190,6 +245,7 @@ pub fn precompile(container: &[u8]) -> Result<bool, String> {
 /// The translation of a console shader container, from the cache when
 /// there is one.
 pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
+    let _turn = worker_turn();
     let translate = |c: &[u8]| victory_shader::emit::translate(c).map_err(|e| e.to_string());
     match CACHE.get() {
         Some(cache) => cached(cache, &build(), container, translate, refresh_in_runs()),

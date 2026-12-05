@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU32, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU16, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
 
 /// Swapchain present mode selected by `VKB_PRESENT_MODE`.
@@ -44,7 +44,45 @@ impl PresentModeChoice {
     }
 }
 
-/// Bitmask of enabled sections on the F3 Stats Panel (`VICTORY_PANEL_SECTIONS`).
+/// HUD placement corner (`VICTORY_HUD_SIDE`).
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HudCorner {
+    TopLeft = 0,
+    TopRight = 1,
+    BottomLeft = 2,
+    BottomRight = 3,
+}
+
+impl HudCorner {
+    pub fn parse(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "right" | "top-right" => Self::TopRight,
+            "bottom-left" => Self::BottomLeft,
+            "bottom-right" => Self::BottomRight,
+            _ => Self::TopLeft,
+        }
+    }
+
+    pub fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::TopRight,
+            2 => Self::BottomLeft,
+            3 => Self::BottomRight,
+            _ => Self::TopLeft,
+        }
+    }
+
+    pub fn is_right(self) -> bool {
+        matches!(self, Self::TopRight | Self::BottomRight)
+    }
+
+    pub fn is_bottom(self) -> bool {
+        matches!(self, Self::BottomLeft | Self::BottomRight)
+    }
+}
+
+/// Legacy bitmask constants preserved for existing callers (`SEC_*`).
 pub const SEC_TIMING: u8 = 1 << 0;
 pub const SEC_VULKAN: u8 = 1 << 1;
 pub const SEC_MEMORY: u8 = 1 << 2;
@@ -52,15 +90,44 @@ pub const SEC_SYSTEM: u8 = 1 << 3;
 pub const SEC_GRAPHS: u8 = 1 << 4;
 pub const SEC_ALL: u8 = SEC_TIMING | SEC_VULKAN | SEC_MEMORY | SEC_SYSTEM | SEC_GRAPHS;
 
+/// 9 individual F3 Stats Panel part flags matching `darner`'s 9 toggles (`VICTORY_PANEL_*`).
+pub const PART_FPS: u16 = 1 << 0;
+pub const PART_GAME: u16 = 1 << 1;
+pub const PART_PICTURE: u16 = 1 << 2;
+pub const PART_GPU: u16 = 1 << 3;
+pub const PART_MEMORY: u16 = 1 << 4;
+pub const PART_CPU: u16 = 1 << 5;
+pub const PART_SPECS: u16 = 1 << 6;
+pub const PART_COST: u16 = 1 << 7;
+pub const PART_GRAPHS: u16 = 1 << 8;
+pub const PART_ALL: u16 =
+    PART_FPS | PART_GAME | PART_PICTURE | PART_GPU | PART_MEMORY | PART_CPU | PART_SPECS | PART_COST | PART_GRAPHS;
+
+pub const PART_KEYS: [(u16, &str); 9] = [
+    (PART_FPS, "VICTORY_PANEL_FPS"),
+    (PART_GAME, "VICTORY_PANEL_GAME"),
+    (PART_PICTURE, "VICTORY_PANEL_PICTURE"),
+    (PART_GPU, "VICTORY_PANEL_GPU"),
+    (PART_MEMORY, "VICTORY_PANEL_MEMORY"),
+    (PART_CPU, "VICTORY_PANEL_CPU"),
+    (PART_SPECS, "VICTORY_PANEL_SPECS"),
+    (PART_COST, "VICTORY_PANEL_COST"),
+    (PART_GRAPHS, "VICTORY_PANEL_GRAPHS"),
+];
+
 static INIT_ONCE: OnceLock<()> = OnceLock::new();
 static MENU_OPEN: AtomicBool = AtomicBool::new(false);
 static ADVISOR_OPEN: AtomicBool = AtomicBool::new(false);
 static PANEL_OPEN: AtomicBool = AtomicBool::new(false);
 static FPS_LINE_ON: AtomicBool = AtomicBool::new(false);
 static PRESENT_MODE: AtomicU8 = AtomicU8::new(0);
+static HUD_SIDE: AtomicU8 = AtomicU8::new(1); // default top-right for stats panel
 static OPACITY_PCT: AtomicU32 = AtomicU32::new(25);
 static SHADOW_LIFT_PCT: AtomicU32 = AtomicU32::new(0);
+static SHARPEN_PCT: AtomicU32 = AtomicU32::new(0);
+static UI_SCALE_PCT: AtomicU32 = AtomicU32::new(0); // 0 = auto
 static PANEL_SECTIONS: AtomicU8 = AtomicU8::new(SEC_ALL);
+static PANEL_PARTS: AtomicU16 = AtomicU16::new(PART_ALL);
 static AUTO_CENTER_DIRTY: AtomicBool = AtomicBool::new(false);
 static AUTO_CENTER_ON: AtomicBool = AtomicBool::new(false);
 static PAD_TOGGLE_PENDING: AtomicBool = AtomicBool::new(false);
@@ -76,6 +143,7 @@ static WHEEL_DELTA: AtomicI32 = AtomicI32::new(0);
 
 pub(crate) fn init_from_env() {
     INIT_ONCE.get_or_init(|| {
+        super::i18n::initialize();
         if let Ok(v) = std::env::var("VKB_PRESENT_MODE") {
             PRESENT_MODE.store(PresentModeChoice::parse(&v) as u8, Relaxed);
         }
@@ -83,6 +151,9 @@ pub(crate) fn init_from_env() {
         ADVISOR_OPEN.store(env_bool("VICTORY_ADVISOR", false), Relaxed);
         PANEL_OPEN.store(env_bool("VICTORY_PANEL", false), Relaxed);
         AUTO_CENTER_ON.store(env_bool("VICTORY_VEHICLE_AUTO_CENTER", false), Relaxed);
+        if let Ok(v) = std::env::var("VICTORY_HUD_SIDE") {
+            HUD_SIDE.store(HudCorner::parse(&v) as u8, Relaxed);
+        }
         if let Ok(v) = std::env::var("VICTORY_OVERLAY_OPACITY")
             && let Ok(n) = v.trim().trim_end_matches('%').parse::<u32>()
         {
@@ -93,9 +164,37 @@ pub(crate) fn init_from_env() {
         {
             SHADOW_LIFT_PCT.store(n.min(100), Relaxed);
         }
-        if let Ok(v) = std::env::var("VICTORY_PANEL_SECTIONS") {
-            PANEL_SECTIONS.store(parse_sections(&v), Relaxed);
+        if let Ok(v) = std::env::var("VICTORY_SHARPEN")
+            && let Ok(n) = v.trim().trim_end_matches('%').parse::<u32>()
+        {
+            SHARPEN_PCT.store(n.min(100), Relaxed);
         }
+        if let Ok(v) = std::env::var("VICTORY_UI_PCT")
+            && let Ok(n) = v.trim().parse::<u32>()
+            && n >= 50
+        {
+            UI_SCALE_PCT.store(n.clamp(50, 400), Relaxed);
+        }
+        let mut parts = PART_ALL;
+        if let Ok(v) = std::env::var("VICTORY_PANEL_SECTIONS") {
+            let sec = parse_sections(&v);
+            PANEL_SECTIONS.store(sec, Relaxed);
+            if sec & SEC_TIMING == 0 { parts &= !(PART_FPS | PART_GAME | PART_PICTURE); }
+            if sec & SEC_VULKAN == 0 { parts &= !(PART_GPU | PART_COST); }
+            if sec & SEC_MEMORY == 0 { parts &= !PART_MEMORY; }
+            if sec & SEC_SYSTEM == 0 { parts &= !(PART_CPU | PART_SPECS); }
+            if sec & SEC_GRAPHS == 0 { parts &= !PART_GRAPHS; }
+        }
+        for (bit, key) in PART_KEYS {
+            if let Ok(v) = std::env::var(key) {
+                if matches!(v.trim(), "0" | "off" | "false") {
+                    parts &= !bit;
+                } else if matches!(v.trim(), "1" | "on" | "true") {
+                    parts |= bit;
+                }
+            }
+        }
+        PANEL_PARTS.store(parts, Relaxed);
         if let Ok(v) = std::env::var("VICTORY_MENU_FPS") {
             apply_live_fps_str(&v);
         }
@@ -211,9 +310,25 @@ pub fn overlay_opacity_pct() -> u32 {
     OPACITY_PCT.load(Relaxed).min(75)
 }
 
+pub fn hud_corner() -> HudCorner {
+    init_from_env();
+    HudCorner::from_u8(HUD_SIDE.load(Relaxed))
+}
+
+pub fn ui_scale_pct() -> Option<u32> {
+    init_from_env();
+    let n = UI_SCALE_PCT.load(Relaxed);
+    (n >= 50).then_some(n)
+}
+
 pub fn panel_sections() -> u8 {
     init_from_env();
     PANEL_SECTIONS.load(Relaxed)
+}
+
+pub fn panel_parts() -> u16 {
+    init_from_env();
+    PANEL_PARTS.load(Relaxed)
 }
 
 pub fn live_present_mode() -> PresentModeChoice {
@@ -225,6 +340,12 @@ pub fn live_present_mode() -> PresentModeChoice {
 pub fn live_shadow_lift() -> f32 {
     init_from_env();
     (SHADOW_LIFT_PCT.load(Relaxed).min(100) as f32 / 100.0) * 0.30
+}
+
+/// Compute sharpening strength `0.0..=1.0` (from `VICTORY_SHARPEN` `0..=100`%).
+pub fn live_sharpen() -> f32 {
+    init_from_env();
+    (SHARPEN_PCT.load(Relaxed).min(100) as f32) / 100.0
 }
 
 pub fn auto_center_on() -> bool {
@@ -248,6 +369,18 @@ pub fn apply_live_fps_str(v: &str) {
     }
 }
 
+/// Checks and consumes the one-time per-build 60s F2 Advisor intro flag (`VICTORY_ADVISOR_FIRST`).
+pub fn claim_first_start_advisor() -> bool {
+    let mut map = load_settings_map();
+    let build = super::start_notice::BUILD;
+    if map.get("VICTORY_ADVISOR_FIRST").is_some_and(|v| v == build) {
+        return false;
+    }
+    map.insert("VICTORY_ADVISOR_FIRST".to_owned(), build.to_owned());
+    let _ = save_settings_map(&map);
+    true
+}
+
 pub fn set_live_env_value(key: &str, val: &str) {
     init_from_env();
     match key {
@@ -256,6 +389,12 @@ pub fn set_live_env_value(key: &str, val: &str) {
         "VICTORY_FPS_LINE" => FPS_LINE_ON.store(val.trim() == "1", Relaxed),
         "VICTORY_ADVISOR" => ADVISOR_OPEN.store(val.trim() == "1", Relaxed),
         "VICTORY_PANEL" => PANEL_OPEN.store(val.trim() == "1", Relaxed),
+        "VICTORY_HUD_SIDE" => HUD_SIDE.store(HudCorner::parse(val) as u8, Relaxed),
+        "VICTORY_MENU_LANGUAGE" => super::i18n::set_language(val),
+        "VICTORY_UI_PCT" => {
+            let n = val.trim().parse::<u32>().unwrap_or(0);
+            UI_SCALE_PCT.store(if n >= 50 { n.clamp(50, 400) } else { 0 }, Relaxed);
+        }
         "VICTORY_OVERLAY_OPACITY" => {
             if let Ok(n) = val.trim().trim_end_matches('%').parse::<u32>() {
                 OPACITY_PCT.store(n.min(75), Relaxed);
@@ -266,9 +405,23 @@ pub fn set_live_env_value(key: &str, val: &str) {
                 SHADOW_LIFT_PCT.store(n.min(100), Relaxed);
             }
         }
+        "VICTORY_SHARPEN" => {
+            if let Ok(n) = val.trim().trim_end_matches('%').parse::<u32>() {
+                SHARPEN_PCT.store(n.min(100), Relaxed);
+            }
+        }
         "VICTORY_PANEL_SECTIONS" => PANEL_SECTIONS.store(parse_sections(val), Relaxed),
         "VICTORY_VEHICLE_AUTO_CENTER" => set_auto_center_live(val.trim() == "1"),
-        _ => {}
+        other => {
+            for (bit, k) in PART_KEYS {
+                if k == other {
+                    let on = !matches!(val.trim(), "0" | "off" | "false");
+                    let cur = PANEL_PARTS.load(Relaxed);
+                    PANEL_PARTS.store(if on { cur | bit } else { cur & !bit }, Relaxed);
+                    break;
+                }
+            }
+        }
     }
 }
 
@@ -374,7 +527,32 @@ pub fn settings_file_path() -> Option<PathBuf> {
         .or_else(|| std::env::var_os("HOME").filter(|v| !v.is_empty()).map(|h| PathBuf::from(h).join(".local/share/victory/victory-settings.txt")))
 }
 
-/// Loads `KEY=VALUE` pairs from `victory-settings.txt`.
+/// Lists available `.zip` or save folders in `VICTORY_SAVE_SHARE` for the Import Save picker.
+pub fn list_share_saves() -> Vec<(String, PathBuf)> {
+    let Some(dir) = std::env::var_os("VICTORY_SAVE_SHARE").filter(|v| !v.is_empty()).map(PathBuf::from) else {
+        return Vec::new();
+    };
+    let Ok(rd) = std::fs::read_dir(&dir) else {
+        return Vec::new();
+    };
+    let mut entries: Vec<(std::time::SystemTime, String, PathBuf)> = rd
+        .flatten()
+        .filter_map(|e| {
+            let p = e.path();
+            let name = e.file_name().to_string_lossy().into_owned();
+            let is_zip = p.is_file() && p.extension().is_some_and(|x| x.eq_ignore_ascii_case("zip"));
+            let is_dir = p.is_dir();
+            if !is_zip && !is_dir {
+                return None;
+            }
+            let modified = e.metadata().and_then(|m| m.modified()).unwrap_or(std::time::UNIX_EPOCH);
+            Some((modified, name, p))
+        })
+        .collect();
+    entries.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+    entries.into_iter().map(|(_, n, p)| (n, p)).collect()
+}
+
 pub fn load_settings_map() -> BTreeMap<String, String> {
     let mut map = BTreeMap::new();
     let Some(path) = settings_file_path() else { return map };
@@ -391,7 +569,6 @@ pub fn load_settings_map() -> BTreeMap<String, String> {
     map
 }
 
-/// Saves `map` cleanly to `victory-settings.txt` (skipping blank values).
 pub fn save_settings_map(map: &BTreeMap<String, String>) -> std::io::Result<PathBuf> {
     let path = settings_file_path().ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "no settings path"))?;
     if let Some(parent) = path.parent() {
@@ -419,7 +596,6 @@ fn persist_live_bool(key: &str, on: bool) {
     let _ = save_settings_map(&map);
 }
 
-/// Presets applied cleanly from the `PICTURE` page.
 pub const PRESETS: &[&str] = &["CUSTOM", "ULTRA PERFORMANCE", "LOW", "MEDIUM", "HIGH", "MAX"];
 
 pub fn apply_preset(name: &str, values: &mut BTreeMap<String, String>) {
@@ -515,13 +691,18 @@ impl Binds {
              RT = Mouse1\nLT = Mouse2\nA = Space\nB = Esc\nX = R\nY = F\n\
              LB = Q\nRB = E\nLS = Shift\nRS = C\nMenu = Tab\nView = V\n\
              DpadUp = Up\nDpadDown = Down\nDpadLeft = Left\nDpadRight = Right\n\
-             Sensitivity = 0.135\n".to_owned()
+             Sensitivity = 0.135\n"
+                .to_owned()
         });
         Some(Self { file, text, at: 0, waiting: None })
     }
 
     pub fn value(&self, name: &str) -> String {
-        self.text.lines().find_map(|l| setting_val(l, name)).map(|v| v.trim().to_ascii_uppercase()).unwrap_or_default()
+        self.text
+            .lines()
+            .find_map(|l| setting_val(l, name))
+            .map(|v| v.trim().to_ascii_uppercase())
+            .unwrap_or_default()
     }
 
     pub fn set(&mut self, name: &str, value: &str) -> bool {
@@ -539,7 +720,12 @@ impl Binds {
     }
 
     pub fn sensitivity(&mut self, step: isize) -> Option<String> {
-        let cur = self.value(Self::SENSITIVITY).parse::<f32>().ok().filter(|v| v.is_finite() && *v > 0.0).unwrap_or(0.135);
+        let cur = self
+            .value(Self::SENSITIVITY)
+            .parse::<f32>()
+            .ok()
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or(0.135);
         let next = format!("{:.3}", (cur + 0.015 * step as f32).clamp(0.015, 1.500));
         self.set(Self::SENSITIVITY, &next).then_some(next)
     }
@@ -553,7 +739,9 @@ impl Binds {
     pub fn heard(&mut self) -> Option<u8> {
         let was = self.waiting.as_mut()?;
         let now = held_keys();
-        let key = (1usize..255).find(|&vk| now[vk] && !was[vk] && !matches!(vk, 0x1B | 0x70)).map(|vk| vk as u8);
+        let key = (1usize..255)
+            .find(|&vk| now[vk] && !was[vk] && !matches!(vk, 0x1B | 0x70))
+            .map(|vk| vk as u8);
         *was = now;
         if key.is_some() {
             self.waiting = None;

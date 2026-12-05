@@ -59,12 +59,15 @@ VKB_DBUF0_SENTINEL     debug  1 = keep the old resource descriptor buffer after 
 VKB_REC_THREADS        tune runtime   threads that record taped lists into Vulkan; 1 = every command on the renderer (tape.rs)
 VKB_PIPE_THREADS       tune   pipeline workers during play (default 3; all cores but two while waiting or warming, pipejob.rs)
 VKB_PREAPPLY           debug  vk-replay
+VKB_PRELOAD_JOBS       tune   worker threads for dxil-probe / translate-dir during vk-store warm (shader/tools.rs, translate)
 VKB_PRESENT_CALL       ab     present target from Present, not from the barrier hint
 VKB_PROBE              debug  vk-replay
+VKB_PROGRESS           debug  1 = emit structured line-buffered progress updates from translate-dir / vk-store (shader/tools.rs)
 VKB_PTRACE_ANY         debug  prctl(PR_SET_PTRACER_ANY) for eu-stack
 VKB_REFRESH_MB         tune
 VKB_REFRESH_MS         tune
 VKB_ROOT_VRAM          ab     t254/scratch in BAR VRAM (replay: no difference, one run)
+VKB_RT_OFF             option 1 = disable software RT BVH builder compilation and dispatches (lib.rs)
 VKB_RTCHECK            path   structure check: builder stages, header changes, bad instances per frame, to this file (rtcheck.rs, struct-writer)
 VKB_RTCHECK_OPS        debug  <frames>[:<times>]: per-op frames once a structure header is none for two frames (rtcheck.rs)
 VKB_SHADER_OVERLAY     ab     "Compiling shaders N/M" line while draws wait for pipelines (default on; 0: no line, draws wait either way)
@@ -133,7 +136,9 @@ VKTORY_CONSOLE                           option console hardware profile (series
 # --- crates/victory-gpu
 VICTORY_ASK_NORESET                      gpu
 VICTORY_BVH_BOUNDS                       gpu
+VICTORY_BVH_BUILDER                      option 1 = software RT BVH builder enabled (settings_file.rs)
 VICTORY_BVH_FENCES                       gpu
+VICTORY_BVH_MISS                         option 1 = short-circuit RT ray traversal to miss when RT is off (settings_file.rs)
 VICTORY_COPY_BESIDE                      gpu
 VICTORY_DISPLAY_MODE                     gpu
 VICTORY_F16_NEAREST                      gpu
@@ -205,30 +210,57 @@ VICTORY_WAVE_OWN_BITS                    gpu
 VICTORY_WAVE_WIDE                        gpu
 VICTORY_WRITE_SITES                      gpu
 VICTORY_ADVISOR                          option 1 = show F2 Vulkan Bottleneck Advisor overlay (present/settings.rs)
+VICTORY_ADVISOR_FIRST                    option build version that already auto-showed first-start F2 Advisor (present/settings.rs)
 VICTORY_ALLOW_MODDED                     option 1 = allow modified game executables (present/menu_items.rs)
 VICTORY_ARCHIVE_CHECK                    option 0 = skip .rpf archive header verification on startup (present/menu_items.rs)
 VICTORY_CLEAR_SHADERS                    option 1 = clear shader & pipeline caches once at startup (settings_file.rs)
 VICTORY_DISPLAY                          option startup display mode: borderless default, fullscreen, or windowed (present/menu_items.rs)
+VICTORY_DLSS                             option 1 = enable NVIDIA Streamline DLSS Super Resolution (umem/streamline.rs)
+VICTORY_DLSS_MODE                        option Streamline DLSS quality tier (dlaa, quality, balanced, performance, ultraperformance; streamline/mod.rs)
+VICTORY_DLSS_PRESET                      option Streamline DLSS model preset letter (a..m; streamline/plan.rs)
 VICTORY_FPS_LINE                         option 1 = show compact top-left Vulkan FPS pill (present/settings.rs)
 VICTORY_FULLSCREEN                       option fullscreen aspect mode: keep, fill, or stretch (present/menu_items.rs)
 VICTORY_HOME                             path   root directory for victory-settings.txt & bindings.ini (present/settings.rs, settings_file.rs)
+VICTORY_HUD_SIDE                         option HUD corner: left, right, bottom-left, or bottom-right (present/settings.rs)
 VICTORY_KEEP_OLD_SHADERS                 option 1 = keep older translator shader caches across upgrades (present/menu_items.rs)
 VICTORY_KEEP_RAM_GB                      tune   minimum Windows working-set RAM floor in GiB (present/menu_items.rs)
 VICTORY_MENU_CONSOLE                     option saved console profile for F1 menu (series-x / series-s; settings_file.rs)
+VICTORY_MENU_DLSS                        option saved NVIDIA Streamline DLSS quality mode (off..dlaa; present/menu_items.rs)
 VICTORY_MENU_FILE                        path   explicit path to victory-settings.txt (present/settings.rs, settings_file.rs)
 VICTORY_MENU_FPS                         option live & saved frame rate cap (none, 120, 60, 30; frame.rs, present/settings.rs)
+VICTORY_MENU_LANGUAGE                    option UI & menu display language tag (auto, en, zh-CN; present/i18n.rs)
 VICTORY_MENU_RES                         option saved target render resolution (native, 720p, 1080p, 1440p, 4k; settings_file.rs)
+VICTORY_MENU_RT                          option saved raytracing mode (on / off; settings_file.rs, present/menu_items.rs)
 VICTORY_MNK_BINDINGS                     path   path to bindings.ini edited live by F1 Controls (present/settings.rs)
 VICTORY_NATIVE_SIZE                      option custom WxH target output resolution override (settings_file.rs, present/menu_items.rs)
 VICTORY_NATIVE_WIDE                      option 1 = experimental widescreen scaling support (present/menu_items.rs)
 VICTORY_OVERLAY_OPACITY                  option glass see-through % (0, 25, 50, 75) for Vulkan F1/F2/F3 overlays (present/settings.rs)
 VICTORY_PANEL                            option 1 = show F3 Vulkan Stats Panel & sparkline graphs (present/settings.rs)
-VICTORY_PANEL_SECTIONS                   option comma-separated visible sections on F3 Stats Panel (present/settings.rs)
+VICTORY_PANEL_COST                       option 0 = hide overlay CPU cost line in F3 Stats Panel (present/settings.rs)
+VICTORY_PANEL_CPU                        option 0 = hide CPU & system RAM section in F3 Stats Panel (present/settings.rs)
+VICTORY_PANEL_FPS                        option 0 = hide FPS & timing rows in F3 Stats Panel (present/settings.rs)
+VICTORY_PANEL_GAME                       option 0 = hide draws/dispatches rows in F3 Stats Panel (present/settings.rs)
+VICTORY_PANEL_GPU                        option 0 = hide GPU timing rows in F3 Stats Panel (present/settings.rs)
+VICTORY_PANEL_GRAPHS                     option 0 = hide 2-min graphs & breakdown bars in F3 Stats Panel (present/settings.rs)
+VICTORY_PANEL_MEMORY                     option 0 = hide VRAM & GTT rows in F3 Stats Panel (present/settings.rs)
+VICTORY_PANEL_PICTURE                    option 0 = hide console & resolution rows in F3 Stats Panel (present/settings.rs)
+VICTORY_PANEL_SECTIONS                   option legacy comma-separated F3 Stats Panel sections mask (present/settings.rs)
+VICTORY_PANEL_SPECS                      option 0 = hide PC hardware specs lines in F3 Stats Panel (present/settings.rs)
 VICTORY_PRELOAD_SHADERS                  option 1 = run shader precompile before launching title (settings_file.rs)
 VICTORY_QUIET_WATCHDOG                   option 1 = suppress periodic watchdog noise in logs (present/menu_items.rs)
 VICTORY_SAVE_DATA                        path   active <data>\<title id> save directory (save_share.rs)
 VICTORY_SAVE_SHARE                       path   shared <game>\Saves zip folder for F1 Tools export/import (save_share.rs)
 VICTORY_SHADOW_LIFT                      option live dark-shadow lift percentage 0..=100 in Vulkan present shader (present/settings.rs)
+VICTORY_SHARPEN                          option live present compute sharpening percentage 0..=100 (present/settings.rs)
 VICTORY_SHOW_KEYS                        option 1 = show keyboard key icons in prompts when using MNK (present/menu_items.rs)
 VICTORY_SKIP_MOVIES                      option 1 = skip Bink intro movies on startup (present/menu_items.rs)
+VICTORY_STREAMLINE_DIR                   path   directory containing sl.interposer.dll and DLSS plugins (umem/streamline.rs)
+VICTORY_UI_PCT                           option explicit F1/F2/F3 UI scale percentage >= 50 (present/settings.rs)
 VICTORY_VEHICLE_AUTO_CENTER              option 1 = enable vehicle camera auto-center in mouse mode (synced with F8; present/settings.rs)
+VICTORY_CACHE_CORES                      tune   1 = pin process to larger L3 V-Cache CCD (victory-gpu/src/cores.rs)
+VICTORY_SUBMIT_CORE                      tune   submitting thread dedicated core placement (1, 0, ccd1; victory-gpu/src/cores.rs)
+VICTORY_SMALL_COPY                       tune   SSE2 small-copy byte threshold (default 1024; victory-gpu/src/safecopy.rs)
+VICTORY_TRANSLATE_JOBS                   tune   max concurrent shader translations on workers (n or auto; victory-gpu/src/shader_cache.rs)
+VICTORY_COMPILE_MEMORY                   tune   0 = disable adaptive commit-budget compile admission (compilemem.rs)
+VICTORY_LOW_COMMIT_MB                    tune   available commit warning floor in MiB (default 2048, 0 = off; present/low_commit.rs)
+VICTORY_PRESENT_PACE                     tune   0 = disable EWMA present pacing (present/pace.rs)

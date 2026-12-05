@@ -196,7 +196,8 @@ fn title_export(module: *mut c_void, name: *const u8, found: *mut c_void) -> *mu
         return found;
     };
     let symbol = narrow(name);
-    super::bink::wrap(&dll, &symbol, found as usize) as *mut c_void
+    let addr = super::bink::wrap(&dll, &symbol, found as usize);
+    super::fidelityfx::wrap(&dll, &symbol, addr) as *mut c_void
 }
 
 /// What a host module's `name` (or ordinal) is bound to at import binding
@@ -465,6 +466,30 @@ fn priority_rules(
     }
 }
 
+/// `VICTORY_TITLE_PRIORITY_MAX=n` (-1 to 2, off by default): cap title thread
+/// priorities (preserving TIME_CRITICAL = 15 for audio).
+fn priority_max() -> Option<i32> {
+    static MAX: std::sync::OnceLock<Option<i32>> = std::sync::OnceLock::new();
+    *MAX.get_or_init(|| {
+        let max = std::env::var("VICTORY_TITLE_PRIORITY_MAX")
+            .ok()
+            .and_then(|v| v.trim().parse::<i32>().ok())
+            .map(|n| n.clamp(-1, 2));
+        if let Some(n) = max {
+            tracing::info!(n, "the title's thread priorities are capped (VICTORY_TITLE_PRIORITY_MAX), time critical kept");
+        }
+        max
+    })
+}
+
+fn held_at(given: i32, max: Option<i32>) -> i32 {
+    const TIME_CRITICAL: i32 = 15;
+    match max {
+        Some(max) if given != TIME_CRITICAL => given.min(max),
+        _ => given,
+    }
+}
+
 /// `VICTORY_STARTUP_PRIORITIES`, in seconds.
 fn startup_window() -> Option<std::time::Duration> {
     static WINDOW: std::sync::OnceLock<Option<std::time::Duration>> = std::sync::OnceLock::new();
@@ -585,7 +610,7 @@ pub extern "system" fn SetThreadPriority(thread: *mut c_void, priority: i32) -> 
             raised.push((kept as usize, priority));
         }
     }
-    let given = title_priority(priority, raise, cap);
+    let given = held_at(title_priority(priority, raise, cap), priority_max());
     let mut asked = ASKED.lock().unwrap_or_else(|e| e.into_inner());
     if !asked.contains(&priority) {
         asked.push(priority);

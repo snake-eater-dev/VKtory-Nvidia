@@ -5,6 +5,11 @@
 
 mod census;
 mod inspect;
+#[cfg(windows)]
+mod nvprofile;
+mod preload;
+#[cfg(windows)]
+mod preload_ui;
 mod run;
 mod shader;
 mod translate;
@@ -105,6 +110,17 @@ enum Command {
         #[arg(long)]
         list: Option<PathBuf>,
     },
+    /// Precompile shaders into the Vulkan SQLite shader store with a progress window.
+    Preload {
+        /// Optional title folder to scan and seed containers from before warming.
+        path: Option<PathBuf>,
+        /// Worker threads for DXIL/SPIR-V translation.
+        #[arg(long)]
+        jobs: Option<usize>,
+        /// Run headlessly in the console without spawning the Win32 progress window.
+        #[arg(long)]
+        no_ui: bool,
+    },
     /// Prepare, map and bind a title executable; with --execute, run it.
     Run {
         exe: PathBuf,
@@ -120,6 +136,12 @@ enum Command {
         /// The console model the title sees (device type, memory).
         #[arg(long, value_enum, default_value_t = Console::SeriesX)]
         console: Console,
+        /// Software ray-tracing BVH builder and ray traversal (overrides VICTORY_MENU_RT).
+        #[arg(long, value_enum)]
+        rt: Option<RtMode>,
+        /// Precompile shaders with a progress window before starting the title.
+        #[arg(long)]
+        preload: bool,
         /// Arguments for the title, after `--` (it reads the whole command
         /// line; a title that relaunches itself passes some).
         #[arg(last = true)]
@@ -136,6 +158,22 @@ enum Command {
         #[arg(long, default_value_t = 60)]
         seconds: u64,
     },
+    /// Configure an NVIDIA driver shader-heap profile (`0x001ABC0F`) via NVAPI DRS.
+    #[cfg(windows)]
+    NvProfile {
+        /// The shader heap size in MiB: 1024 or 2048.
+        #[arg(long, default_value_t = 2048)]
+        mb: u32,
+        /// Delete the profile created by this tool instead.
+        #[arg(long, conflicts_with = "status")]
+        remove: bool,
+        /// Only show what the driver applies now (no administrator needed).
+        #[arg(long)]
+        status: bool,
+        /// Additional exe names to apply the setting to.
+        #[arg(long = "exe", value_name = "NAME")]
+        exes: Vec<String>,
+    },
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -150,11 +188,59 @@ enum Console {
     SeriesS,
 }
 
+#[derive(Clone, Copy, ValueEnum)]
+enum RtMode {
+    On,
+    Off,
+}
+
+#[cfg(windows)]
+#[unsafe(no_mangle)]
+#[used]
+#[allow(non_upper_case_globals)]
+pub static D3D12SDKVersion: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(614);
+
+#[cfg(windows)]
+#[repr(transparent)]
+pub struct SdkPath(*const std::ffi::c_char);
+#[cfg(windows)]
+unsafe impl Sync for SdkPath {}
+
+#[cfg(windows)]
+#[unsafe(no_mangle)]
+#[used]
+#[allow(non_upper_case_globals)]
+pub static D3D12SDKPath: SdkPath = SdkPath(c".\\D3D12\\".as_ptr());
+
+fn agility_version(dll: &[u8]) -> Option<u32> {
+    let sig = 0xFEEF_04BD_u32.to_le_bytes();
+    let at = dll.windows(4).position(|w| w == sig)?;
+    let most = u32::from_le_bytes(dll.get(at + 8..at + 12)?.try_into().ok()?);
+    let (major, minor) = (most >> 16, most & 0xffff);
+    (major == 1 && minor >= 600).then_some(minor)
+}
+
+#[cfg(windows)]
+fn match_d3d12_core() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let Some(core) = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.join("D3D12").join("D3D12Core.dll"))) else {
+        return;
+    };
+    if let Ok(bytes) = std::fs::read(&core)
+        && let Some(v) = agility_version(&bytes)
+    {
+        D3D12SDKVersion.store(v, Relaxed);
+    }
+}
+
 fn main() -> Result<()> {
+    #[cfg(windows)]
+    match_d3d12_core();
     victory_core::logging::init("info");
     #[cfg(windows)]
     victory_hle::modules::lifecycle::wait_for_previous();
     victory_gpu::settings_file::load_startup_env();
+    victory_core::i18n::initialize(None);
     if std::env::var_os("VICTORY_CLEAR_SHADERS").is_some_and(|v| v == "1") {
         // SAFETY: startup main thread before spawning workers.
         unsafe { std::env::remove_var("VICTORY_CLEAR_SHADERS") };
@@ -203,14 +289,35 @@ fn main() -> Result<()> {
             translate::run(paths, validate, pipelines, list, jobs)
         }
         Command::Shaders { paths, jobs, list } => translate::precompile(paths, jobs, list),
+        Command::Preload { path, jobs, no_ui } => preload::run(path, jobs, no_ui),
         Command::Run {
             exe,
             unimplemented,
             strict,
             execute,
             mut console,
+            rt,
+            preload,
             title_args,
         } => {
+            if preload {
+                // SAFETY: startup main thread before spawning workers.
+                unsafe { std::env::set_var("VICTORY_PRELOAD_SHADERS", "1") };
+            }
+            if let Some(mode) = rt {
+                let val = match mode {
+                    RtMode::On => "on",
+                    RtMode::Off => "off",
+                };
+                // SAFETY: startup main thread before spawning workers.
+                unsafe {
+                    std::env::set_var("VICTORY_MENU_RT", val);
+                    std::env::remove_var("VKB_RT_OFF");
+                    std::env::remove_var("VICTORY_BVH_MISS");
+                    std::env::remove_var("VICTORY_BVH_BUILDER");
+                }
+                victory_gpu::settings_file::translate_menu_rt();
+            }
             let cli_console = std::env::args_os().any(|a| {
                 let s = a.to_string_lossy();
                 s == "--console" || s.starts_with("--console=")
@@ -232,6 +339,25 @@ fn main() -> Result<()> {
         Command::Pads { seconds } => {
             victory_hle::modules::gameinput::monitor_pads(seconds);
             Ok(())
+        }
+        #[cfg(windows)]
+        Command::NvProfile {
+            mb,
+            remove,
+            status,
+            exes,
+        } => {
+            let own = std::env::current_exe()
+                .ok()
+                .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()));
+            let exes = nvprofile::exe_names(own.as_deref(), &exes);
+            if remove {
+                nvprofile::remove()
+            } else if status {
+                nvprofile::status(&exes)
+            } else {
+                nvprofile::install(mb, &exes)
+            }
         }
     }
 }
@@ -266,6 +392,19 @@ fn show_config() -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod agility_tests {
+    #[test]
+    fn parses_vs_fixedfileinfo_agility_version() {
+        let mut blob = vec![0u8; 64];
+        blob[12..16].copy_from_slice(&0xFEEF_04BD_u32.to_le_bytes());
+        let ver = (1u32 << 16) | 614;
+        blob[20..24].copy_from_slice(&ver.to_le_bytes());
+        assert_eq!(super::agility_version(&blob), Some(614));
+        assert_eq!(super::agility_version(&[0; 12]), None);
+    }
 }
 
 /// Paths given on the command line, or the configured game + test titles.

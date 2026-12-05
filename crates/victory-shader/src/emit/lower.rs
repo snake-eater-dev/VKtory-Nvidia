@@ -133,6 +133,88 @@ enum Stop {
     Fail(ShaderError),
 }
 
+/// `VICTORY_VMEM_ALIGN4=0`: disable clearing the two low bits of dword+ buffer byte addresses.
+/// Part of the translation: the shader cache keys on it.
+pub(crate) fn vmem_align4() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_VMEM_ALIGN4").is_none_or(|v| v != "0"))
+}
+
+/// `VICTORY_QUAD_DIVERGENT=0`: disable per-lane guard for divergent pixel quad reads.
+/// Part of the translation: the shader cache keys on it.
+pub(super) fn quad_divergent_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_QUAD_DIVERGENT").is_none_or(|v| v != "0"))
+}
+
+/// 25 facial-animation and blend-shape shaders that legitimately index LDS past their header size.
+const FACE_PROGRAMS: [&str; 25] = [
+    "38a65783327c30b6", "60c4f9d76c3aed89", "3eed5349508763fb", "25c0eac2493ca478",
+    "f8425d3c03df62a0", "44679bc29abcf17a", "d603b4c3b6505026", "3931481a3e2ff49f",
+    "7031554d409c394f", "e72489e94f2e167a", "e52a6557e730c889", "c41ee78453b1eed8",
+    "fcbb2e25040a325b", "24a83bd1f400880f", "6b1ec09dad51d662", "95efe597345a9e17",
+    "e45172602f6280b6", "0709e8356abd9082", "e4576c6eca0f8ce3", "6831220e1ed5878f",
+    "433e7b2c5496ceea", "7de0f9db96ddd295", "3d65925d7cd4a39a", "7ae4af7c4309b836",
+    "e4a7e088c7780ce8",
+];
+
+thread_local! {
+    static PROGRAM: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+}
+
+/// Runs `f` with `hash` (16 hex digits of container BLAKE3) set for per-program exemptions.
+pub(super) fn with_program<T>(hash: &str, f: impl FnOnce() -> T) -> T {
+    struct Restore(String);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            PROGRAM.with_borrow_mut(|p| p.clone_from(&self.0));
+        }
+    }
+    let _restore = Restore(PROGRAM.with_borrow_mut(|p| {
+        let outer = p.clone();
+        hash.clone_into(p);
+        outer
+    }));
+    f()
+}
+
+pub(super) fn exempt_list(value: Option<&str>) -> (Vec<String>, Vec<String>) {
+    let Some(value) = value else {
+        return (FACE_PROGRAMS.map(String::from).into(), Vec::new());
+    };
+    value
+        .split(',')
+        .map(|h| h.trim().to_ascii_lowercase())
+        .filter(|h| !h.is_empty() && h != "0")
+        .partition(|h| h == "all" || (h.len() == 16 && h.bytes().all(|b| b.is_ascii_hexdigit())))
+}
+
+pub(super) fn exempt(list: &[String], program: &str) -> bool {
+    !program.is_empty() && list.iter().any(|h| h == "all" || program.eq_ignore_ascii_case(h))
+}
+
+fn lds_bounds_exempt() -> bool {
+    static LIST: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    let list = LIST.get_or_init(|| {
+        let value = std::env::var("VICTORY_LDS_BOUNDS_EXEMPT").ok();
+        let (list, ignored) = exempt_list(value.as_deref());
+        if !ignored.is_empty() {
+            eprintln!("VICTORY_LDS_BOUNDS_EXEMPT: ignored {ignored:?} (expected 16 hex digits, `all`, or `0`)");
+        }
+        list
+    });
+    PROGRAM.with_borrow(|p| exempt(list, p))
+}
+
+pub(super) fn lds_bounds() -> bool {
+    !std::env::var("VICTORY_LDS_BOUNDS").is_ok_and(|v| v.trim() == "0") && !lds_bounds_exempt()
+}
+
+pub(super) fn lds_mesh_free() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LDS_MESH_FREE").is_some_and(|v| v == "1"))
+}
+
 pub(crate) fn lower(parts: &Parts) -> Result<Lowered, ShaderError> {
     lower_counted(parts, counted_in_threads(parts))
 }
@@ -5208,6 +5290,13 @@ impl<'a> Lower<'a> {
             // memory if mesh programs turn out to need these.
             return Err("a cross-lane operation in a mesh shader");
         }
+        if self.s.pixel
+            && quad
+            && !quad_divergent_on()
+            && !all_lane_blocks(self.x.st).is_some_and(|all| all[self.cur_ir])
+        {
+            return Err("a pixel quad read inside divergent control flow");
+        }
         if self.s.threads.is_none() && !(quad && self.s.pixel) {
             return Err("a cross-lane operation outside compute");
         }
@@ -5444,7 +5533,58 @@ impl<'a> Lower<'a> {
                 }
             });
         }
-        r.unwrap_or(x)
+        let r = r.unwrap_or(x);
+        self.quad_read_guarded(x, r, lanes)
+    }
+
+    fn quad_read_guarded(&mut self, x: V, r: V, lanes: [u8; 4]) -> V {
+        if !self.s.pixel
+            || !quad_divergent_on()
+            || all_lane_blocks(self.x.st).is_some_and(|all| all[self.cur_ir])
+        {
+            return r;
+        }
+        let c = self.cur;
+        let i32t = self.s.t.i32;
+        let host_lane = self.s.op(c, "waveGetLaneIndex", Attr::ReadOnly, i32t, 111, &[]);
+        let (three, one, not3) = (self.s.m.i32(3), self.s.m.i32(1), self.s.m.i32(!3));
+        let pattern = lanes.iter().enumerate().fold(0u32, |p, (i, &l)| p | u32::from(l) << (2 * i));
+        let pattern = self.s.m.i32(pattern);
+        let pos = self.s.m.bin(c, Bin::And, host_lane, three);
+        let sh = self.s.m.bin(c, Bin::Shl, pos, one);
+        let pick = self.s.m.bin(c, Bin::LShr, pattern, sh);
+        let pick = self.s.m.bin(c, Bin::And, pick, three);
+        let base = self.s.m.bin(c, Bin::And, host_lane, not3);
+        let src = self.s.m.bin(c, Bin::Or, base, pick);
+        let four = self.s.m.named_struct("dx.types.fouri32", vec![i32t; 4]);
+        let yes = self.s.m.bool(true);
+        let ballot = self.s.op(c, "waveActiveBallot", Attr::NoUnwind, four, 116, &[yes]);
+        let (lo, hi) = (self.s.m.extract(c, ballot, 0), self.s.m.extract(c, ballot, 1));
+        let ok = self.lane_bit_of(c, src, lo, hi);
+        self.s.m.select(c, ok, r, x)
+    }
+
+    fn lane_bit_of(&mut self, at: usize, lane: V, lo: V, hi: V) -> V {
+        let (k31, k32, one, z) = (
+            self.s.m.i32(31),
+            self.s.m.i32(32),
+            self.s.m.i32(1),
+            self.s.m.i32(0),
+        );
+        let low = self.s.m.cmp(at, pred::IULT, lane, k32);
+        let word = self.s.m.select(at, low, lo, hi);
+        let sh = self.s.m.bin(at, Bin::And, lane, k31);
+        let t = self.s.m.bin(at, Bin::LShr, word, sh);
+        let t = self.s.m.bin(at, Bin::And, t, one);
+        self.s.m.cmp(at, pred::NE, t, z)
+    }
+
+    fn align4(&mut self, byte: V) -> V {
+        if let Some(k) = self.s.m.int_value(byte) {
+            return if k & 3 == 0 { byte } else { self.s.m.i32(k as u32 & !3) };
+        }
+        let mask = self.s.m.i32(!3);
+        self.s.m.bin(self.cur, Bin::And, byte, mask)
     }
 
     /// `x` in the first lane of this host wave where `guard` holds, and whether it has such a
@@ -5672,30 +5812,43 @@ impl<'a> Lower<'a> {
         // tiles, 256 threads a group): a counting sort over 256 bins in LDS addressed by the
         // thread's number in the whole dispatch; 31 of 32 groups clear and read up to 32 KiB
         // behind their 2.5 KiB.
-        let limit = self.s.title_lds_dwords;
-        let dword = |l: &mut Self, bytes: u32| -> (V, V) {
+        let limit = if lds_bounds() && !(self.s.mesh.is_some() && lds_mesh_free()) {
+            self.s.title_lds_dwords
+        } else {
+            0
+        };
+        let dword = |l: &mut Self, bytes: u32| -> (V, Option<V>) {
             let c = l.cur;
             let o = l.s.m.i32(bytes);
             let at = l.s.m.bin(c, Bin::Add, a, o);
             let two = l.s.m.i32(2);
             let index = l.s.m.bin(c, Bin::LShr, at, two);
             let lds = l.s.lds();
+            if limit == 0 {
+                return (l.s.m.element(c, lds, index), None);
+            }
             let end = l.s.m.i32(limit);
             let inside = l.s.m.cmp(c, pred::IULT, index, end);
             let last = l.s.m.i32(limit - 1);
             let index = l.s.m.select(c, inside, index, last);
-            (l.s.m.element(c, lds, index), inside)
+            (l.s.m.element(c, lds, index), Some(inside))
         };
         // (a guard and "inside" together; what a read gives outside)
-        let both = |l: &mut Self, guard: Option<V>, inside: V| -> V {
-            match guard {
-                Some(g) => l.s.m.bin(l.cur, Bin::And, g, inside),
-                None => inside,
+        let both = |l: &mut Self, guard: Option<V>, inside: Option<V>| -> Option<V> {
+            match (guard, inside) {
+                (Some(g), Some(i)) => Some(l.s.m.bin(l.cur, Bin::And, g, i)),
+                (g, None) => g,
+                (None, i) => i,
             }
         };
-        let read = |l: &mut Self, x: V, inside: V| -> V {
-            let zero = l.s.m.i32(0);
-            l.s.m.select(l.cur, inside, x, zero)
+        let read = |l: &mut Self, x: V, inside: Option<V>| -> V {
+            match inside {
+                Some(i) => {
+                    let zero = l.s.m.i32(0);
+                    l.s.m.select(l.cur, i, x, zero)
+                }
+                None => x,
+            }
         };
         let width = |n: &str| match n.rsplit('_').next() {
             Some("b64") => 2,
@@ -5783,7 +5936,7 @@ impl<'a> Lower<'a> {
                 let keep = self.s.m.bin(c, Bin::Xor, m, ones);
                 use super::bitcode::Rmw;
                 let guard = both(self, guard, inside);
-                let at = self.begin_guarded(Some(guard));
+                let at = self.begin_guarded(guard);
                 self.s.m.atomic(self.cur, Rmw::And, p, keep);
                 self.s.m.atomic(self.cur, Rmw::Or, p, x);
                 self.end_guarded(at, &[]);
@@ -5829,7 +5982,7 @@ impl<'a> Lower<'a> {
             let at = self.begin_guarded(guard);
             for (off, x) in stores {
                 let (p, inside) = dword(self, off);
-                let here = self.begin_guarded(Some(inside));
+                let here = self.begin_guarded(inside);
                 self.s.m.store(self.cur, p, x);
                 self.end_guarded(here, &[]);
             }
@@ -5867,15 +6020,18 @@ impl<'a> Lower<'a> {
         };
         let (p, inside) = dword(self, offset);
         // (outside the memory nothing is done; a lane that runs gets 0 back, as a read does)
-        let outside = {
-            let zero = self.s.m.i32(0);
-            let missed = match guard {
-                Some(g) => self.s.m.select(self.cur, g, zero, outside),
-                None => zero,
-            };
-            self.s.m.select(self.cur, inside, outside, missed)
+        let outside = match inside {
+            Some(inside) => {
+                let zero = self.s.m.i32(0);
+                let missed = match guard {
+                    Some(g) => self.s.m.select(self.cur, g, zero, outside),
+                    None => zero,
+                };
+                self.s.m.select(self.cur, inside, outside, missed)
+            }
+            None => outside,
         };
-        let guard = Some(both(self, guard, inside));
+        let guard = both(self, guard, inside);
         if let Some(max) = match op.as_str() {
             "max_f32" => Some(true),
             "min_f32" => Some(false),
@@ -12858,6 +13014,15 @@ impl<'a> Lower<'a> {
                 self.write(inst, Reg::V(reg), r, None);
             }
             return Ok(());
+        }
+        if !typed && format.is_none() && vmem_align4() {
+            if let Some(i) = index
+                && used.is_some_and(|u| u.stride == 1)
+            {
+                off = self.s.m.bin(self.cur, Bin::Add, i, off);
+                index = None;
+            }
+            off = self.align4(off);
         }
         if store {
             let regs = if d16 { count.div_ceil(2) } else { count };

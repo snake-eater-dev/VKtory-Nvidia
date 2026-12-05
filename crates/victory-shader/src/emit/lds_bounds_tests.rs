@@ -69,3 +69,17 @@ fn lds_accesses_past_the_program_s_memory_lower_on_both_wave_sizes() {
         }
     }
 }
+
+#[test]
+fn face_programs_exempt_from_lds_bounds() {
+    let (default_list, ignored) = lower::exempt_list(None);
+    assert!(ignored.is_empty());
+    assert_eq!(default_list.len(), 25);
+    assert!(lower::exempt(&default_list, "38a65783327c30b6"));
+    assert!(!lower::exempt(&default_list, "0000000000000000"));
+    let (none_list, _) = lower::exempt_list(Some("0"));
+    assert!(!lower::exempt(&none_list, "38a65783327c30b6"));
+    let (all_list, bad) = lower::exempt_list(Some("all, short"));
+    assert_eq!(bad, vec!["short"]);
+    assert!(lower::exempt(&all_list, "0000000000000000"));
+}

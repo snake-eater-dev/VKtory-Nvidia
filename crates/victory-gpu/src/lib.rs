@@ -67,6 +67,68 @@ pub fn title_window_made(hwnd: usize) {
     #[cfg(not(all(windows, feature = "diagnostics")))]
     let _ = hwnd;
 }
+
+/// victory-hle (fidelityfx): record an external upscaler dispatch (`ExternalUpscale = 52`) when diagnostics are built.
+#[allow(clippy::too_many_arguments)]
+pub fn external_upscale(
+    list: *const (),
+    context: u64,
+    color: u64,
+    depth: u64,
+    mvec: u64,
+    exposure: u64,
+    reactive: u64,
+    output: u64,
+    render_size: [u32; 2],
+    output_size: [u32; 2],
+    jitter: [f32; 2],
+    motion_scale: [f32; 2],
+    near: f32,
+    far: f32,
+    fov_y: f32,
+    sharpness: f32,
+    frame_ms: f32,
+    pre_exposure: f32,
+    reset: u8,
+    flags: u32,
+) {
+    #[cfg(all(windows, feature = "diagnostics"))]
+    record::external_upscale(
+        list,
+        context,
+        color,
+        depth,
+        mvec,
+        exposure,
+        reactive,
+        output,
+        render_size,
+        output_size,
+        jitter,
+        motion_scale,
+        near,
+        far,
+        fov_y,
+        sharpness,
+        frame_ms,
+        pre_exposure,
+        reset,
+        flags,
+    );
+    #[cfg(not(all(windows, feature = "diagnostics")))]
+    let _ = (
+        list, context, color, depth, mvec, exposure, reactive, output, render_size, output_size,
+        jitter, motion_scale, near, far, fov_y, sharpness, frame_ms, pre_exposure, reset, flags,
+    );
+}
+
+/// victory-hle (fidelityfx): record destruction of an external upscaler context (`ExternalUpscalerDestroy = 53`).
+pub fn external_upscaler_destroy(context: u64) {
+    #[cfg(all(windows, feature = "diagnostics"))]
+    record::external_upscaler_destroy(context);
+    #[cfg(not(all(windows, feature = "diagnostics")))]
+    let _ = context;
+}
 pub mod query;
 pub mod queue;
 pub mod resource;

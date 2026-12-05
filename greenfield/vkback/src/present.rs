@@ -13,16 +13,23 @@ use ash::vk;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Condvar, Mutex};
 
+pub mod autodetect;
 mod blend;
 pub mod canvas;
 pub mod hud;
+mod i18n;
 mod line;
+mod low_commit;
 pub mod menu;
 pub mod menu_items;
+mod menu_render;
 mod overlay;
+mod pace;
 mod scale;
 pub mod settings;
 pub(crate) mod shot;
+mod specs;
+pub mod start_notice;
 #[cfg(windows)]
 mod win32;
 #[cfg(unix)]
@@ -220,6 +227,7 @@ struct Presenter {
     present_mode_active: u8,
     hud: hud::HudState,
     menu: menu::MenuState,
+    low_commit: low_commit::Watch,
 }
 
 /// A request file (`<shot>.rdc`) asks for N frames in a row when it holds the number
@@ -316,6 +324,7 @@ impl Presenter {
                 present_mode_active: settings::live_present_mode() as u8,
                 hud: hud::HudState::default(),
                 menu: menu::MenuState::new(d),
+                low_commit: low_commit::Watch::default(),
             };
             // From here on Drop frees what was made.
             #[cfg(unix)]
@@ -545,8 +554,9 @@ impl Presenter {
                     // single-plane same-size or enlargement without lift uses the blit.
                     let shrink = (bw as u32) < w || (bh as u32) < h;
                     let lift = settings::live_shadow_lift();
+                    let sharpen = settings::live_sharpen();
                     let ov_ok = overlay.and_then(|(oimg, ow, oh, ofmt)| scale::flags_for(d, ofmt).map(|of| (oimg, ow, oh, ofmt, of)));
-                    let flags = if shrink || lift > 0.0 || ov_ok.is_some() { scale::flags_for(d, fmt) } else { None };
+                    let flags = if shrink || lift > 0.0 || sharpen > 0.0 || ov_ok.is_some() { scale::flags_for(d, fmt) } else { None };
                     let filter = match (self.scale.as_mut(), flags) {
                         (Some(sc), Some(_)) => match sc.prepare(d, cb, src, fmt, ov_ok.map(|(oimg, _, _, ofmt, _)| (oimg, ofmt)), bw as u32, bh as u32) {
                             Ok(()) => true,
@@ -610,7 +620,7 @@ impl Presenter {
                         }
                     }
                     if filter {
-                        self.scale.as_ref().unwrap().record(cb, (w, h), (bw as u32, bh as u32), ov_ok.map(|(_, ow, oh, _, of)| (ow, oh, of)), flags.unwrap(), lift);
+                        self.scale.as_ref().unwrap().record(cb, (w, h), (bw as u32, bh as u32), ov_ok.map(|(_, ow, oh, _, of)| (ow, oh, of)), flags.unwrap(), lift, sharpen);
                         // The filter's write -> the copies' read, and the clears -> the copies.
                         let b = vk::MemoryBarrier::default()
                             .src_access_mask(vk::AccessFlags::SHADER_WRITE | vk::AccessFlags::TRANSFER_WRITE)
@@ -653,7 +663,7 @@ impl Presenter {
                 let hwnd_opt = Some(self.win.hwnd_raw() as usize);
                 #[cfg(not(windows))]
                 let hwnd_opt = None;
-                self.hud.record_layers(d, cb, idx, dst, self.extent, bl, tel);
+                self.hud.record_layers(d, cb, idx, dst, self.extent, bl, tel, hwnd_opt);
                 self.menu.update_and_draw(d, cb, idx, dst, self.extent, bl, hwnd_opt);
             }
         }
@@ -717,6 +727,7 @@ impl Presenter {
 
     /// Waits until the presents handed over have run (or were dropped with the thread).
     fn settle(&self) {
+        pace::Pacer::global().flush();
         let mut g = lock_out(&self.out.0);
         while g.queued > 0 {
             g = self.out.1.wait(g).unwrap_or_else(|p| p.into_inner());
@@ -795,6 +806,7 @@ impl Presenter {
     }
 
     fn show(&mut self, d: &Dev, run: &dyn Fn(Box<dyn FnOnce() + Send>), what: Source, tel: &FrameTelemetry, log: &mut dyn FnMut(&str)) -> Result<(), ShowError> {
+        self.low_commit.poll();
         // The title frame's source (for a source dump); none for the overlay.
         let (src, w, h, fmt, overlay) = match what {
             Source::Title { src, w, h, fmt, overlay, .. } => (src, w, h, fmt, overlay),
@@ -944,7 +956,8 @@ impl Presenter {
                 fence: self.fence,
                 swapchain: self.swapchain,
                 idx,
-                out: self.out.clone(),
+                skip_pace: settings::live_present_mode() == settings::PresentModeChoice::Fifo,
+                ticket: QueueTicket(self.out.clone()),
             };
             run(Box::new(move || job.run()));
             self.in_flight = true;
@@ -1022,6 +1035,16 @@ struct Out {
     presented: Option<vk::Result>,
 }
 
+struct QueueTicket(Arc<(Mutex<Out>, Condvar)>);
+
+impl Drop for QueueTicket {
+    fn drop(&mut self) {
+        let mut g = lock_out(&self.0.0);
+        g.queued -= 1;
+        self.0.1.notify_all();
+    }
+}
+
 /// One present for the submission thread: the blit's submission, then vkQueuePresent on the
 /// semaphore it signals, both under the queue lock, as `show` did on the renderer before. The
 /// renderer keeps acquire and recording: acquire never waits (timeout 0), and the command buffer,
@@ -1036,7 +1059,8 @@ struct Queued {
     fence: vk::Fence,
     swapchain: vk::SwapchainKHR,
     idx: u32,
-    out: Arc<(Mutex<Out>, Condvar)>,
+    skip_pace: bool,
+    ticket: QueueTicket,
 }
 
 fn lock_out(m: &Mutex<Out>) -> std::sync::MutexGuard<'_, Out> {
@@ -1045,39 +1069,67 @@ fn lock_out(m: &Mutex<Out>) -> std::sync::MutexGuard<'_, Out> {
 
 impl Queued {
     fn run(self) {
-        let waits = [self.acquire];
+        let Queued {
+            dev,
+            swap_fn,
+            queue,
+            cb,
+            acquire,
+            done,
+            fence,
+            swapchain,
+            idx,
+            skip_pace,
+            ticket,
+        } = self;
+        let waits = [acquire];
         let stages = [vk::PipelineStageFlags::TRANSFER];
-        let cbs = [self.cb];
-        let signals = [self.done];
+        let cbs = [cb];
+        let signals = [done];
         let si = vk::SubmitInfo::default().wait_semaphores(&waits).wait_dst_stage_mask(&stages).command_buffers(&cbs).signal_semaphores(&signals);
+        let pacer = pace::Pacer::global();
+        let hold_until = pacer.plan(skip_pace);
         // Not `dev::submit_on`: the blit reads vkback's own image, no title memory, so it
         // needs no sparse-bind wait (and umem's unbinds need not wait for it).
         let q = crate::dev::queue_lock();
-        let r = unsafe { self.dev.queue_submit(self.queue, &[si], self.fence) };
+        let r = unsafe { dev.queue_submit(queue, &[si], fence) };
+        if let Some(deadline) = hold_until.filter(|_| r.is_ok()) {
+            drop(q);
+            {
+                let mut g = lock_out(&ticket.0.0);
+                g.submitted = r.err();
+            }
+            pacer.schedule(
+                deadline,
+                Box::new(move || {
+                    let _q = crate::dev::queue_lock();
+                    let sc = [swapchain];
+                    let ix = [idx];
+                    let wait = [done];
+                    let p = unsafe {
+                        swap_fn.queue_present(queue, &vk::PresentInfoKHR::default().wait_semaphores(&wait).swapchains(&sc).image_indices(&ix))
+                    };
+                    drop(_q);
+                    crate::lat::ev("qpresent", idx as u64, 0);
+                    lock_out(&ticket.0.0).presented = p.err();
+                    drop(ticket);
+                }),
+            );
+            return;
+        }
         let p = r.is_ok().then(|| {
-            let sc = [self.swapchain];
-            let ix = [self.idx];
-            unsafe { self.swap_fn.queue_present(self.queue, &vk::PresentInfoKHR::default().wait_semaphores(&signals).swapchains(&sc).image_indices(&ix)) }
+            let sc = [swapchain];
+            let ix = [idx];
+            unsafe { swap_fn.queue_present(queue, &vk::PresentInfoKHR::default().wait_semaphores(&signals).swapchains(&sc).image_indices(&ix)) }
         });
         drop(q);
-        // Latency trace: when the frame really went to the display (the renderer's "present" is when it
-        // handled the title's Present; this one follows the frame's submissions on the submission thread,
-        // so a stall there, e.g. a long sparse bind flush, shows as a display gap). In-memory buffer, the
-        // trace's writer thread writes it (rule 31); the submission thread only appends a line.
-        crate::lat::ev("qpresent", self.idx as u64, 0);
-        let mut g = lock_out(&self.out.0);
+        if p.as_ref().is_some_and(Result::is_ok) {
+            pacer.note_shown_now();
+        }
+        crate::lat::ev("qpresent", idx as u64, 0);
+        let mut g = lock_out(&ticket.0.0);
         g.submitted = r.err();
-        // Suboptimal (Ok(true)) is shown on as before; out of date makes the swapchain again at the next show.
         g.presented = p.and_then(|p| p.err());
-    }
-}
-
-impl Drop for Queued {
-    /// Run or dropped with the thread: no longer queued either way.
-    fn drop(&mut self) {
-        let mut g = lock_out(&self.out.0);
-        g.queued -= 1;
-        self.out.1.notify_all();
     }
 }
 
